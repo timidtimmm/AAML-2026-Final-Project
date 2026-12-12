@@ -1,0 +1,151 @@
+`timescale 1ns / 1ps
+// NPU 隨機測試：AXI slave 記憶體模型（隨機 ARREADY / RVALID 延遲），
+// 隨機 M/K/lane 數/位址，跑 LOAD_X → (LOAD_W → RUN → READ_C) 並和 testbench 自己算的答案比對。
+module tb_npu;
+    reg clk = 0, rst_n = 0;
+    always #5 clk = ~clk;
+
+    reg  [31:0] rs1, rs2;
+    reg  [3:0]  f3;
+    reg         start;
+    wire [31:0] npu_out;
+    wire        done;
+
+    wire [31:0] araddr;  wire [7:0] arlen;  wire arvalid;  reg arready;
+    reg  [31:0] rdata;   reg rlast, rvalid;  wire rready;
+    wire awvalid, wvalid;
+
+    NPU dut (
+        .clk(clk), .rst_n(rst_n),
+        .rs1_i(rs1), .rs2_i(rs2), .NPU_out(npu_out), .NPU_start(start), .NPU_done(done),
+        .funct3_i(f3), .funct7_i(32'd0),
+        .M_AXI_AWADDR(), .M_AXI_AWLEN(), .M_AXI_AWSIZE(), .M_AXI_AWBURST(), .M_AXI_AWLOCK(),
+        .M_AXI_AWCACHE(), .M_AXI_AWPROT(), .M_AXI_AWQOS(), .M_AXI_AWUSER(),
+        .M_AXI_AWVALID(awvalid), .M_AXI_AWREADY(1'b1),
+        .M_AXI_WDATA(), .M_AXI_WSTRB(), .M_AXI_WLAST(), .M_AXI_WVALID(wvalid), .M_AXI_WREADY(1'b1),
+        .M_AXI_BRESP(2'b00), .M_AXI_BVALID(1'b0), .M_AXI_BREADY(),
+        .M_AXI_ARADDR(araddr), .M_AXI_ARLEN(arlen), .M_AXI_ARSIZE(), .M_AXI_ARBURST(),
+        .M_AXI_ARLOCK(), .M_AXI_ARCACHE(), .M_AXI_ARPROT(), .M_AXI_ARQOS(), .M_AXI_ARUSER(),
+        .M_AXI_ARVALID(arvalid), .M_AXI_ARREADY(arready),
+        .M_AXI_RID(4'd0), .M_AXI_RDATA(rdata), .M_AXI_RRESP(2'b00), .M_AXI_RLAST(rlast),
+        .M_AXI_RVALID(rvalid), .M_AXI_RREADY(rready)
+    );
+
+    // ---- DDR 模型：byte 陣列，256KB ----
+    localparam MEMB = 262144;
+    reg [7:0] mem [0:MEMB-1];
+
+    // AXI read slave：收位址 → 隨機延遲 → 一拍一拍吐資料（RVALID 也會隨機斷）
+    reg [31:0] cur_addr;  reg [8:0] beats_left;  reg busy;
+    integer errors = 0;
+    always @(posedge clk) begin
+        if (!rst_n) begin
+            arready <= 0; rvalid <= 0; rlast <= 0; busy <= 0;
+        end else begin
+            arready <= !busy && ($random & 1);
+            if (arvalid && arready && !busy) begin
+                if ((araddr[11:0] + (arlen + 1) * 4) > 4096) begin
+                    $display("ERROR: burst crosses 4KB: addr=%h len=%d", araddr, arlen); errors = errors + 1;
+                end
+                if (araddr[1:0] != 0) begin $display("ERROR: unaligned AR %h", araddr); errors = errors + 1; end
+                cur_addr <= araddr;  beats_left <= arlen + 1;  busy <= 1;  arready <= 0;
+            end
+            if (busy) begin
+                if (rvalid && rready) begin
+                    cur_addr   <= cur_addr + 4;
+                    beats_left <= beats_left - 1;
+                    if (beats_left == 1) begin busy <= 0; rvalid <= 0; rlast <= 0; end
+                    else begin
+                        rvalid <= ($random % 4) != 0;
+                        rdata  <= {mem[cur_addr+7], mem[cur_addr+6], mem[cur_addr+5], mem[cur_addr+4]};
+                        rlast  <= (beats_left == 2);
+                    end
+                end else if (!rvalid && ($random % 4) != 0) begin
+                    rvalid <= 1;
+                    rdata  <= {mem[cur_addr+3], mem[cur_addr+2], mem[cur_addr+1], mem[cur_addr]};
+                    rlast  <= (beats_left == 1);
+                end
+            end
+        end
+    end
+
+    // ---- 發一個 NPU 指令，等 done ----
+    integer cyc;
+    task npu_op(input [2:0] fn, input [31:0] a, input [31:0] b, output [31:0] res);
+        begin
+            @(negedge clk);  f3 = fn;  rs1 = a;  rs2 = b;  start = 1;
+            @(negedge clk);  start = 0;
+            cyc = 0;
+            while (!done) begin @(negedge clk); cyc = cyc + 1;
+                if (cyc > 2000000) begin $display("ERROR: timeout fn=%0d", fn); $finish; end
+            end
+            res = npu_out;
+            if (awvalid || wvalid) begin $display("ERROR: NPU wrote"); errors = errors + 1; end
+        end
+    endtask
+
+    integer t, M, K, Kw, N, lanes, n0, l, m, k, xa, wa, ones;
+    integer s, sum, sumw;
+    reg [31:0] r;
+    integer run_cycles;
+
+    initial begin
+        start = 0;  f3 = 0;  rs1 = 0;  rs2 = 0;
+        repeat (5) @(negedge clk);
+        rst_n = 1;
+
+        for (t = 0; t < 40; t = t + 1) begin
+            // 隨機尺寸（前幾個固定成邊界情況）
+            case (t)
+                0: begin M = 1;   Kw = 1;   N = 1;  end
+                1: begin M = 3;   Kw = 2;   N = 16; end
+                2: begin M = 125; Kw = 16;  N = 20; end
+                3: begin M = 2;   Kw = 512; N = 3;  end
+                4: begin M = 125; Kw = 32;  N = 125; end
+                default: begin M = 1 + ($random & 32'h7f) % 130; Kw = 1 + ($random & 32'hff) % 64; N = 1 + ($random & 32'h3f); end
+            endcase
+            K = Kw * 4;
+            ones = (t % 3) != 1;
+            // 位址：4 byte 對齊，故意不對齊 1KB / 4KB
+            xa = (($random & 32'h3ff) * 4) + 4096;
+            wa = xa + M * K + (($random & 32'hff) * 4);
+            if (wa + N * K >= MEMB) wa = 4096 * 8;
+            if (xa + M * K >= wa) xa = 0;    // 太大時從 0 開始
+            for (s = 0; s < M * K; s = s + 1) mem[xa + s] = $random;
+            for (s = 0; s < N * K; s = s + 1) mem[wa + s] = $random;
+
+            npu_op(1, xa, M * Kw, r);
+            for (n0 = 0; n0 < N; n0 = n0 + 16) begin
+                lanes = (N - n0 < 16) ? N - n0 : 16;
+                npu_op(2, wa + n0 * K, (lanes << 16) | Kw, r);
+                npu_op(3, M | (ones << 16), Kw, r);
+                run_cycles = cyc;
+                for (l = 0; l < lanes; l = l + 1) begin
+                    for (m = 0; m < M; m = m + 1) begin
+                        sum = 0;
+                        for (k = 0; k < K; k = k + 1)
+                            sum = sum + $signed(mem[xa + m * K + k]) * $signed(mem[wa + (n0 + l) * K + k]);
+                        npu_op(4, m, l, r);
+                        if ($signed(r) !== sum) begin
+                            if (errors < 10) $display("ERROR t=%0d n=%0d m=%0d: got %0d exp %0d", t, n0 + l, m, $signed(r), sum);
+                            errors = errors + 1;
+                        end
+                    end
+                    if (ones) begin
+                        sumw = 0;
+                        for (k = 0; k < K; k = k + 1) sumw = sumw + $signed(mem[wa + (n0 + l) * K + k]);
+                        npu_op(4, M, l, r);
+                        if ($signed(r) !== sumw) begin
+                            if (errors < 10) $display("ERROR t=%0d ones n=%0d: got %0d exp %0d", t, n0 + l, $signed(r), sumw);
+                            errors = errors + 1;
+                        end
+                    end
+                end
+            end
+            $display("test %0d: M=%0d K=%0d N=%0d ones=%0d run=%0d cycles (ideal %0d)  errors=%0d",
+                     t, M, K, N, ones, run_cycles, (M + ones) * Kw, errors);
+        end
+        if (errors == 0) $display("ALL PASS"); else $display("FAILED: %0d errors", errors);
+        $finish;
+    end
+endmodule

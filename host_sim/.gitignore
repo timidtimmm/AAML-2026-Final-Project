@@ -1,0 +1,5 @@
+bert_host
+build.log
+ops.txt
+*.vvp
+*.vcd

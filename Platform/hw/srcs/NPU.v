@@ -1,24 +1,25 @@
 `timescale 1ns / 1ps
-//////////////////////////////////////////////////////////////////////////////////
-// Company: 
-// Engineer: 
-// 
-// Create Date: 2025/09/21 19:38:15
-// Design Name: 
-// Module Name: dcache_axiBus_bridge
-// Project Name: 
-// Target Devices: 
-// Tool Versions: 
-// Description: 
-// 
-// Dependencies: 
-// 
-// Revision:
-// Revision 0.01 - File Created
-// Additional Comments:
-// 
-//////////////////////////////////////////////////////////////////////////////////
-
+// Final project NPU：INT8 GEMM（給 FullyConnected 和 BatchMatMul 用）
+//
+//   C[m][n] = Σ_k W[n][k] * X[m][k]      （W、X 都是 int8，C 是 int32，k 方向在記憶體裡連續）
+//
+// 硬體：16 條 lane，每條 lane 負責 W 的一列（一個輸出 channel n）。
+//   每一拍：X 的一個 word（同一列 m 的 4 個 k）廣播給 16 條 lane，
+//           每條 lane 拿自己 W 的一個 word（同樣 4 個 k）做 4 個乘加 → 一拍 64 個 MAC。
+//   X 整個（M 列 × Kw word）先放進 X_mem；W 一次放 16 列進 W_mem；算完 C 留在 NPU 裡，CPU 用 READ_C 讀。
+//   CPU 讀進來的 X、W 都由 NPU 自己用 AXI burst 從 DDR 讀（CPU 先用 CBO 把 dirty 的 cache line 寫回）。
+//
+// CPU 指令（CUSTOM-0，funct3 決定功能；CPU 會停在 EX 等 NPU_done）：
+//   funct3 = 1  LOAD_X：rs1 = X 位址（4 byte 對齊），rs2 = word 數         → X_mem[0 .. rs2-1]
+//   funct3 = 2  LOAD_W：rs1 = W 位址（4 byte 對齊），rs2[15:0] = Kw（每列幾個 word），
+//                       rs2[20:16] = lane 數（1..16）                       → 第 i 個 word 放 lane i/Kw、第 i%Kw 格
+//   funct3 = 3  RUN   ：rs1[8:0] = M（列數），rs1[16] = 多算一列「全 1」（得到每條 lane 的 ΣW），rs2 = Kw
+//                       → C[lane][m]，m = 0..M-1；若 rs1[16] = 1，C[lane][M] = Σ_k W[lane][k]
+//   funct3 = 4  READ_C：rs1 = m，rs2 = lane → 回傳 C[lane][m]
+//   其他 funct3：直接回 done
+//
+// 容量：X_mem 65536 word（M*Kw ≤ 65536），W_mem 每條 lane 512 word（Kw ≤ 512，K ≤ 2048），
+//       C 每條 lane 512 格（M+1 ≤ 512）
 
 module NPU (
     input clk,
@@ -84,6 +85,7 @@ module NPU (
     input M_AXI_RVALID,
     output M_AXI_RREADY
 );
+    // ---- AXI 固定值：NPU 只讀不寫，AW / W 永遠不發 ----
     assign M_AXI_AWLEN   = 8'h00;
     assign M_AXI_AWSIZE  = 3'b010;
     assign M_AXI_AWBURST = 2'b01;
@@ -95,53 +97,268 @@ module NPU (
     assign M_AXI_WSTRB   = 4'b1111;
     assign M_AXI_BREADY  = 1'b1;
 
-    assign M_AXI_ARLEN   = 8'h00;
-    assign M_AXI_ARSIZE  = 3'b010;
-    assign M_AXI_ARBURST = 2'b01;
+    assign M_AXI_ARSIZE  = 3'b010;     // 一個 beat 4 bytes
+    assign M_AXI_ARBURST = 2'b01;      // INCR
     assign M_AXI_ARLOCK  = 1'b0;
     assign M_AXI_ARCACHE = 4'b0011;
     assign M_AXI_ARPROT  = 3'b000;
     assign M_AXI_ARQOS   = 4'b0000;
     assign M_AXI_ARUSER  = 16'h0000;
-    assign M_AXI_RREADY  = 1'b1;
 
-    localparam STATE_IDLE = 3'd0;
-    localparam STATE_COMP = 3'd1;
-    localparam STATE_DONE = 3'd2;
+    localparam LANES = 16;
 
-    reg [2:0] state_r;
+    localparam F3_LOAD_X = 3'd1;
+    localparam F3_LOAD_W = 3'd2;
+    localparam F3_RUN    = 3'd3;
+    localparam F3_READ_C = 3'd4;
 
+    localparam S_IDLE   = 4'd0;
+    localparam S_PREP   = 4'd1;   // 算這次 burst 讀幾個
+    localparam S_AR     = 4'd2;
+    localparam S_R      = 4'd3;
+    localparam S_RNEXT  = 4'd4;   // 還要再讀一段嗎？
+    localparam S_RUN    = 4'd5;   // 每拍送一組 X/W 位址進管線
+    localparam S_DRAIN  = 4'd6;   // 等管線最後一組寫進 C
+    localparam S_RC1    = 4'd7;   // READ_C：C_mem 讀出中
+    localparam S_RC2    = 4'd8;   // READ_C：選 lane
+    localparam S_DONE   = 4'd9;
+
+    reg [3:0]  state;
+
+    // ===================== ① AXI burst 讀（LOAD_X / LOAD_W 共用）=====================
+    reg        to_X;          // 讀進來的放 X_mem（1）還是 W_mem（0）
+    reg [16:0] rd_left;       // 還要讀幾個 word（最多 65536）
+    reg [8:0]  burst_beats;   // 這次 burst 讀幾個（1～256）
+
+    // 到下一個 1KB 邊界還剩幾個 word（1～256）→ burst 不會跨 4KB
+    wire [8:0] beats_to_1k = 9'd256 - M_AXI_ARADDR[9:2];
+    wire [8:0] plan_beats  = (rd_left < beats_to_1k) ? rd_left[8:0] : beats_to_1k;
+
+    assign M_AXI_ARLEN  = burst_beats - 1'b1;
+    assign M_AXI_RREADY = (state == S_R);
+
+    // X 寫入位置
+    reg [15:0] x_widx;
+    // W 寫入位置：第幾條 lane、第幾格
+    reg [3:0]  w_lane;
+    reg [8:0]  w_row;
+    reg [9:0]  Kw_r;          // 每列幾個 word（1..512）
+
+    // ===================== ② 計算（RUN）=====================
+    reg [8:0]  M_r;           // 要算幾列（含全 1 那列）
+    reg        ones_r;        // 最後一列是全 1
+    reg [8:0]  run_m;         // 目前送的是第幾列
+    reg [8:0]  run_q;         // 這列的第幾個 word
+    reg [15:0] run_xa;        // X_mem 位址（= m*Kw + q，照順序 +1）
+
+    // 管線的「標籤」：跟著資料往下走，告訴後面這拍的資料是什麼
+    //   v：有效   f：這列第一個 word（acc 從 0 開始）   l：這列最後一個 word（要寫 C）
+    //   one：這列是全 1 列     m：第幾列
+    reg        v1, v2, v3, v4;
+    reg        f1, f2, f3, f4;
+    reg        l1, l2, l3, l4;
+    reg        o1, o2;
+    reg [8:0]  m1, m2, m3, m4;
+    reg [2:0]  drain_cnt;
+
+    // ===================== ③ READ_C =====================
+    reg [8:0]  rc_m;
+    reg [3:0]  rc_lane;
+
+    // ---- 記憶體 ----
+    reg [31:0] X_mem [0:65535];
+    reg [31:0] xr1, xr2;      // X 讀出（2 拍，讓 Vivado 用 BRAM 的 output register）
+    wire [31:0] x_use = o2 ? 32'h01010101 : xr2;
+
+    wire x_we = M_AXI_RVALID && M_AXI_RREADY && to_X;
+    wire w_we = M_AXI_RVALID && M_AXI_RREADY && !to_X;
+
+    always @(posedge clk) begin
+        if (x_we) X_mem[x_widx] <= M_AXI_RDATA;
+        xr1 <= X_mem[run_xa];
+        xr2 <= xr1;
+    end
+
+    // 每條 lane 自己的 W_mem、乘法、累加、C_mem
+    wire [31:0] c_rd [0:LANES-1];
+
+    genvar g;
+    generate
+        for (g = 0; g < LANES; g = g + 1) begin : lane
+            reg [31:0] W_mem [0:511];
+            reg [31:0] wr1, wr2;
+            reg signed [15:0] p0, p1, p2, p3;
+            reg signed [31:0] acc;
+            reg [31:0] C_mem [0:511];
+            reg [31:0] c_q;
+
+            always @(posedge clk) begin
+                if (w_we && w_lane == g) W_mem[w_row] <= M_AXI_RDATA;
+                wr1 <= W_mem[run_q];
+                wr2 <= wr1;
+
+                // 第 3 拍：4 個乘法（byte 0 是 k 最小的那個，little endian）
+                p0 <= $signed(x_use[ 7: 0]) * $signed(wr2[ 7: 0]);
+                p1 <= $signed(x_use[15: 8]) * $signed(wr2[15: 8]);
+                p2 <= $signed(x_use[23:16]) * $signed(wr2[23:16]);
+                p3 <= $signed(x_use[31:24]) * $signed(wr2[31:24]);
+
+                // 第 4 拍：加起來、累加
+                if (v3) acc <= (f3 ? 32'sd0 : acc) + p0 + p1 + p2 + p3;
+
+                // 第 5 拍：這列做完 → 寫 C
+                if (v4 && l4) C_mem[m4] <= acc;
+
+                // READ_C
+                c_q <= C_mem[rc_m];
+            end
+            assign c_rd[g] = c_q;
+        end
+    endgenerate
+
+    // ===================== 控制 =====================
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
-            state_r  <= STATE_IDLE;
-            NPU_out  <= 32'd0;
-            NPU_done <= 1'b0;
+            state <= S_IDLE;  NPU_done <= 1'b0;  NPU_out <= 32'd0;
+            M_AXI_ARADDR <= 32'd0;  M_AXI_ARVALID <= 1'b0;
+            M_AXI_AWADDR <= 32'd0;  M_AXI_AWVALID <= 1'b0;
+            M_AXI_WDATA  <= 32'd0;  M_AXI_WVALID  <= 1'b0;  M_AXI_WLAST <= 1'b0;
+            to_X <= 1'b0;  rd_left <= 17'd0;  burst_beats <= 9'd0;
+            x_widx <= 16'd0;  w_lane <= 4'd0;  w_row <= 9'd0;  Kw_r <= 10'd1;
+            M_r <= 9'd0;  ones_r <= 1'b0;  run_m <= 9'd0;  run_q <= 9'd0;  run_xa <= 16'd0;
+            v1 <= 1'b0; v2 <= 1'b0; v3 <= 1'b0; v4 <= 1'b0;
+            f1 <= 1'b0; f2 <= 1'b0; f3 <= 1'b0; f4 <= 1'b0;
+            l1 <= 1'b0; l2 <= 1'b0; l3 <= 1'b0; l4 <= 1'b0;
+            o1 <= 1'b0; o2 <= 1'b0;
+            m1 <= 9'd0; m2 <= 9'd0; m3 <= 9'd0; m4 <= 9'd0;
+            drain_cnt <= 3'd0;
+            rc_m <= 9'd0;  rc_lane <= 4'd0;
         end else begin
             NPU_done <= 1'b0;
-            case (state_r)
-                STATE_IDLE: begin
-                    NPU_done <= 1'b0;
-                    if (NPU_start) begin
-                        if (funct3_i[2:0] == 3'b000) begin
-                            state_r <= STATE_COMP;
-                        end else begin
-                            state_r <= STATE_DONE;
+
+            // ---- 管線標籤：每拍往下推一格（S_RUN 才會送有效的）----
+            v1 <= (state == S_RUN);
+            f1 <= (run_q == 9'd0);
+            l1 <= (run_q == Kw_r - 1'b1);
+            o1 <= ones_r && (run_m == M_r - 1'b1);
+            m1 <= run_m;
+            v2 <= v1;  f2 <= f1;  l2 <= l1;  o2 <= o1;  m2 <= m1;
+            v3 <= v2;  f3 <= f2;  l3 <= l2;              m3 <= m2;
+            v4 <= v3;  f4 <= f3;  l4 <= l3;              m4 <= m3;
+
+            case (state)
+                S_IDLE: if (NPU_start) begin
+                    case (funct3_i[2:0])
+                        F3_LOAD_X: begin
+                            M_AXI_ARADDR <= rs1_i;
+                            rd_left      <= rs2_i[16:0];
+                            to_X         <= 1'b1;
+                            x_widx       <= 16'd0;
+                            state        <= (rs2_i[16:0] == 17'd0) ? S_DONE : S_PREP;
                         end
+                        F3_LOAD_W: begin
+                            M_AXI_ARADDR <= rs1_i;
+                            Kw_r         <= rs2_i[9:0];
+                            rd_left      <= rs2_i[9:0] * rs2_i[20:16];   // Kw × lane 數
+                            to_X         <= 1'b0;
+                            w_lane       <= 4'd0;
+                            w_row        <= 9'd0;
+                            state        <= (rs2_i[9:0] == 10'd0 || rs2_i[20:16] == 5'd0) ? S_DONE : S_PREP;
+                        end
+                        F3_RUN: begin
+                            M_r          <= rs1_i[8:0] + rs1_i[16];      // 全 1 列也算一列
+                            ones_r       <= rs1_i[16];
+                            Kw_r         <= rs2_i[9:0];
+                            run_m        <= 9'd0;
+                            run_q        <= 9'd0;
+                            run_xa       <= 16'd0;
+                            state        <= (rs2_i[9:0] == 10'd0 || (rs1_i[8:0] + rs1_i[16]) == 9'd0) ? S_DONE : S_RUN;
+                        end
+                        F3_READ_C: begin
+                            rc_m         <= rs1_i[8:0];
+                            rc_lane      <= rs2_i[3:0];
+                            state        <= S_RC1;
+                        end
+                        default: state <= S_DONE;
+                    endcase
+                end
+
+                // ===== AXI burst 讀：每段最多 256 個 word，切在 1KB 邊界 =====
+                S_PREP: begin
+                    burst_beats   <= plan_beats;
+                    M_AXI_ARVALID <= 1'b1;
+                    state         <= S_AR;
+                end
+
+                S_AR: begin
+                    if (M_AXI_ARVALID && M_AXI_ARREADY) begin
+                        M_AXI_ARVALID <= 1'b0;
+                        state         <= S_R;
                     end
                 end
 
-                STATE_COMP: begin
-                    NPU_out <= rs1_i + rs2_i + funct7_i;
-                    state_r <= STATE_DONE;
+                S_R: begin
+                    if (M_AXI_RVALID && M_AXI_RREADY) begin
+                        if (to_X) begin
+                            x_widx <= x_widx + 1'b1;
+                        end else if (w_row == Kw_r - 1'b1) begin   // 這條 lane 滿了，換下一條
+                            w_row  <= 9'd0;
+                            w_lane <= w_lane + 1'b1;
+                        end else begin
+                            w_row  <= w_row + 1'b1;
+                        end
+                        if (M_AXI_RLAST) state <= S_RNEXT;
+                    end
                 end
 
-                STATE_DONE: begin
+                S_RNEXT: begin
+                    if (rd_left > burst_beats) begin
+                        rd_left      <= rd_left - burst_beats;
+                        M_AXI_ARADDR <= M_AXI_ARADDR + {burst_beats, 2'b00};
+                        state        <= S_PREP;
+                    end else begin
+                        state <= S_DONE;
+                    end
+                end
+
+                // ===== 計算：每拍送一組位址（X_mem[run_xa]、W_mem[run_q]）=====
+                S_RUN: begin
+                    run_xa <= run_xa + 1'b1;
+                    if (run_q == Kw_r - 1'b1) begin
+                        run_q <= 9'd0;
+                        run_m <= run_m + 1'b1;
+                        if (run_m == M_r - 1'b1) begin   // 最後一組送出去了
+                            drain_cnt <= 3'd0;
+                            state     <= S_DRAIN;
+                        end
+                    end else begin
+                        run_q <= run_q + 1'b1;
+                    end
+                end
+
+                // 最後一組：送出 → 1 拍 v1 → v2 → v3 → v4 寫 C。等 v4 那拍寫完再回 done
+                S_DRAIN: begin
+                    drain_cnt <= drain_cnt + 1'b1;
+                    if (drain_cnt == 3'd5) state <= S_DONE;
+                end
+
+                // ===== READ_C：C_mem 讀出要 1 拍，再選 lane =====
+                S_RC1: state <= S_RC2;
+
+                S_RC2: begin
+                    NPU_out  <= c_rd[rc_lane];
                     NPU_done <= 1'b1;
-                    state_r  <= STATE_IDLE;
+                    state    <= S_IDLE;
                 end
 
-                default: state_r <= STATE_IDLE;
+                S_DONE: begin
+                    NPU_done <= 1'b1;
+                    state    <= S_IDLE;
+                end
+
+                default: state <= S_IDLE;
             endcase
         end
     end
+
 endmodule

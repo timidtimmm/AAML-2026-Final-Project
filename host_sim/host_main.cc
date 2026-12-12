@@ -1,0 +1,107 @@
+// Host (x86) harness: runs the BERT model with the same TFLM sources/patches
+// as the board, so kernel changes can be checked in minutes instead of hours.
+//   ./bert_host dump        -> list every op with tensor shapes / types
+//   ./bert_host run [N...]  -> run samples (default all 5) and check golden
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <vector>
+#include <chrono>
+
+#include "model_io.h"
+#include "tensorflow/lite/micro/micro_interpreter.h"
+#include "tensorflow/lite/schema/schema_generated.h"
+#include "tflm_ops.h"
+
+extern void reset_profile_state();
+extern void print_profile_summary();
+extern void npu_model_report();
+
+static std::vector<uint8_t> load_file(const char* path) {
+  FILE* f = fopen(path, "rb");
+  if (!f) { perror(path); exit(1); }
+  fseek(f, 0, SEEK_END);
+  long n = ftell(f);
+  fseek(f, 0, SEEK_SET);
+  std::vector<uint8_t> buf(n + 16);
+  // keep 16-byte alignment like the board build
+  size_t off = (16 - ((uintptr_t)buf.data() & 15)) & 15;
+  if (fread(buf.data() + off, 1, n, f) != (size_t)n) { perror("read"); exit(1); }
+  fclose(f);
+  if (off) memmove(buf.data(), buf.data() + off, n);  // vector data is already aligned on glibc
+  buf.resize(n);
+  return buf;
+}
+
+static void print_tensor(const tflite::SubGraph* sg, int idx) {
+  if (idx < 0) { printf("  -"); return; }
+  auto* t = sg->tensors()->Get(idx);
+  printf("  [%s", tflite::EnumNameTensorType(t->type()));
+  if (t->shape()) for (auto d : *t->shape()) printf(" %d", d);
+  printf("]");
+  auto* q = t->quantization();
+  if (q && q->scale() && q->scale()->size() > 0) {
+    printf(" q(n=%u zp=%lld)", q->scale()->size(),
+           q->zero_point() && q->zero_point()->size() ? (long long)q->zero_point()->Get(0) : 0LL);
+  }
+}
+
+static void dump(const tflite::Model* model) {
+  auto* sg = model->subgraphs()->Get(0);
+  auto* ops = sg->operators();
+  for (unsigned i = 0; i < ops->size(); ++i) {
+    auto* op = ops->Get(i);
+    auto* oc = model->operator_codes()->Get(op->opcode_index());
+    int code = std::max<int>(oc->builtin_code(), oc->deprecated_builtin_code());
+    printf("%4u %-18s", i, tflite::EnumNameBuiltinOperator((tflite::BuiltinOperator)code));
+    for (auto in : *op->inputs()) print_tensor(sg, in);
+    printf("  ->");
+    for (auto out : *op->outputs()) print_tensor(sg, out);
+    if (code == tflite::BuiltinOperator_BATCH_MATMUL) {
+      auto* o = op->builtin_options_as_BatchMatMulOptions();
+      if (o) printf("  adjx=%d adjy=%d", o->adj_x(), o->adj_y());
+    }
+    if (code == tflite::BuiltinOperator_FULLY_CONNECTED) {
+      auto* o = op->builtin_options_as_FullyConnectedOptions();
+      if (o) printf("  act=%d keep=%d", (int)o->fused_activation_function(), o->keep_num_dims());
+    }
+    printf("\n");
+  }
+}
+
+int main(int argc, char** argv) {
+  const char* model_path = getenv("MODEL") ? getenv("MODEL")
+      : "../Platform/sw/models/bert_medium_int8.tflite";
+  std::vector<uint8_t> data = load_file(model_path);
+  const tflite::Model* model = tflite::GetModel(data.data());
+
+  if (argc > 1 && strcmp(argv[1], "dump") == 0) { dump(model); return 0; }
+
+  static uint8_t* arena = (uint8_t*)aligned_alloc(16, TENSOR_ARENA_SIZE);
+  ProjectOpResolver resolver;
+  tflm_register_project_ops(&resolver);
+  tflite::MicroInterpreter interp(model, resolver, arena, TENSOR_ARENA_SIZE);
+  if (interp.AllocateTensors() != kTfLiteOk) { printf("AllocateTensors failed\n"); return 1; }
+  printf("arena used: %u bytes\n", (unsigned)interp.arena_used_bytes());
+
+  std::vector<int> samples;
+  for (int i = 2; i < argc; ++i) samples.push_back(atoi(argv[i]));
+  if (samples.empty()) for (size_t i = 0; i < model_io_sample_count(); ++i) samples.push_back(i);
+
+  reset_profile_state();
+  for (int s : samples) {
+    printf("=== sample %d ===\n", s);
+    model_io_prepare_input(interp.input(0), s);
+    model_io_prepare_input(interp.input(1), s);
+    auto t0 = std::chrono::steady_clock::now();
+    if (interp.Invoke() != kTfLiteOk) { printf("Invoke failed\n"); return 1; }
+    auto t1 = std::chrono::steady_clock::now();
+    model_io_verify_output(interp.output(0), s);
+    printf("host time %.1f s\n", std::chrono::duration<double>(t1 - t0).count());
+  }
+  print_profile_summary();
+  npu_model_report();
+  return 0;
+}
+
+extern "C" void DebugLog(const char* s) { fputs(s, stderr); }

@@ -5,6 +5,7 @@
 
 #include "model_data.h"
 #include "model_io.h"
+#include "op_profiler.h"
 #include "perf.h"
 #include "platform_config.h"
 #include "tensorflow/lite/micro/micro_interpreter.h"
@@ -79,6 +80,7 @@ void tflm_run_inference(void) {
     model_io_prepare_input(input_1, sample_index);
 
     printf("Running inference...\n");
+    op_profiler_reset();
     uint64_t start_cycles = perf_get_mcycle64();
     TfLiteStatus status = interpreter.Invoke();
     uint64_t cycles = perf_get_mcycle64() - start_cycles;
@@ -97,6 +99,7 @@ void tflm_run_inference(void) {
         
     model_io_verify_output(output, sample_index);
     print_duration(cycles);
+    op_profiler_print(cycles);
   }
 
   print_profile_summary();
