@@ -12,6 +12,7 @@
 #include "tensorflow/lite/micro/micro_interpreter.h"
 #include "tensorflow/lite/schema/schema_generated.h"
 #include "tflm_ops.h"
+#include "fast_ops.h"
 
 extern void reset_profile_state();
 extern void print_profile_summary();
@@ -84,6 +85,31 @@ int main(int argc, char** argv) {
   if (interp.AllocateTensors() != kTfLiteOk) { printf("AllocateTensors failed\n"); return 1; }
   printf("arena used: %u bytes\n", (unsigned)interp.arena_used_bytes());
 
+  // fuzz N: random token ids / attention masks, checks fast kernels vs reference
+  if (argc > 2 && strcmp(argv[1], "fuzz") == 0) {
+    const int n = atoi(argv[2]);
+    srand(12345);
+    for (int s = 0; s < n; ++s) {
+      TfLiteTensor* in[2] = {interp.input(0), interp.input(1)};
+      const int len = 2 + rand() % 124;
+      for (int t = 0; t < 2; ++t) {
+        int32_t* d = in[t]->data.i32;
+        const bool is_mask = in[t]->name && strstr(in[t]->name, "attention_mask");
+        for (int i = 0; i < 125; ++i) {
+          if (is_mask) d[i] = i < len ? 1 : 0;
+          else d[i] = i == 0 ? 101 : (i < len - 1 ? 1000 + rand() % 29000 : (i == len - 1 ? 102 : 0));
+        }
+      }
+      if (interp.Invoke() != kTfLiteOk) { printf("Invoke failed\n"); return 1; }
+      const int8_t* o = interp.output(0)->data.int8;
+      printf("fuzz %d len=%d ok out=%d %d\n", s, len, o[0], o[1]);
+    }
+#if FASTOPS_VERIFY
+    printf("verified fast-kernel calls: %ld\n", fastops::VerifiedCalls());
+#endif
+    return 0;
+  }
+
   std::vector<int> samples;
   for (int i = 2; i < argc; ++i) samples.push_back(atoi(argv[i]));
   if (samples.empty()) for (size_t i = 0; i < model_io_sample_count(); ++i) samples.push_back(i);
@@ -101,6 +127,9 @@ int main(int argc, char** argv) {
   }
   print_profile_summary();
   npu_model_report();
+#if FASTOPS_VERIFY
+  printf("verified fast-kernel calls: %ld\n", fastops::VerifiedCalls());
+#endif
   return 0;
 }
 

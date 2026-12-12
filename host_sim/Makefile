@@ -8,7 +8,8 @@ OBJ     := build/obj
 CXX     := g++
 CC      := gcc
 ARENA   ?= 8000000
-FLAGS   := -O2 -g -MMD -MP -fno-exceptions -DTENSOR_ARENA_SIZE=$(ARENA) -DCFU_SOFTWARE_DEFINED -DHOST_SIM=1 \
+VERIFY  ?= 1
+FLAGS   := -O2 -g -MMD -MP -fno-exceptions -DTENSOR_ARENA_SIZE=$(ARENA) -DCFU_SOFTWARE_DEFINED -DHOST_SIM=1 -DFASTOPS_VERIFY=$(VERIFY) \
            -I. -I$(SW) -I$(SW)/app -I$(SW)/project -I$(SW)/models -I$(SRC) \
            -I$(SRC)/third_party/flatbuffers/include -I$(SRC)/third_party/gemmlowp -I$(SRC)/third_party/ruy
 CXXFLAGS := $(FLAGS) -std=c++17 -fno-rtti

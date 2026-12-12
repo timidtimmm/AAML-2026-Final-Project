@@ -1,0 +1,260 @@
+// Verilator testbench: runs the real firmware (main.bin) on the real CPU RTL.
+//   ./obj/Vsim_top <main.bin> [max_cycles] [keys]
+// DDR = 256 MiB at 0x60000000 (preloaded with main.bin, like the JTAG upload),
+// UART Lite at 0x40005000. Sends 'D' after the bootloader's "SYNC", then the
+// characters of [keys] (default "t") each time a menu prompt "> " appears.
+// Prints UART output, and on a stall (no instruction retired for a while)
+// dumps the last retired PCs.
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include <deque>
+#include <string>
+#include <vector>
+
+#include "Vsim_top.h"
+#include "verilated.h"
+
+static int lat_min = 6, lat_max = 6, gap_pct = 0;
+static uint32_t rng = 12345;
+static uint32_t rnd() { rng = rng * 1103515245u + 12345u; return rng >> 8; }
+static int pick_lat() { return lat_min + (lat_max > lat_min ? (int)(rnd() % (lat_max - lat_min + 1)) : 0); }
+static bool gap() { return gap_pct > 0 && (int)(rnd() % 100) < gap_pct; }
+
+static const uint32_t DDR_BASE = 0x60000000u;
+static const uint32_t DDR_SIZE = 256u << 20;
+static std::vector<uint8_t> ddr(DDR_SIZE, 0);
+static long bad_access = 0;
+
+static uint8_t* mem(uint32_t a) {
+  if (a < DDR_BASE || a - DDR_BASE >= DDR_SIZE) {
+    if (bad_access++ < 10) fprintf(stderr, "\n[sim] access outside DDR: 0x%08x\n", a);
+    static uint8_t dummy[64];
+    return dummy;
+  }
+  return &ddr[a - DDR_BASE];
+}
+
+// ---- generic AXI read slave (W = data width in 32-bit words) ----
+struct ReadSlave {
+  int W;
+  int latency;
+  bool busy = false;
+  uint32_t addr = 0;
+  int left = 0, wait = 0;
+  explicit ReadSlave(int w, int lat) : W(w), latency(lat) {}
+};
+
+struct WriteSlave {
+  int W;
+  bool busy = false, bpend = false;
+  uint32_t addr = 0;
+};
+
+int main(int argc, char** argv) {
+  if (argc < 2) {
+    fprintf(stderr, "usage: %s main.bin [max_cycles] [keys]\n", argv[0]);
+    return 1;
+  }
+  FILE* f = fopen(argv[1], "rb");
+  if (!f) { perror(argv[1]); return 1; }
+  size_t n = fread(ddr.data(), 1, DDR_SIZE, f);
+  fclose(f);
+  fprintf(stderr, "[sim] loaded %zu bytes\n", n);
+  const uint64_t max_cycles = argc > 2 ? strtoull(argv[2], 0, 0) : 2000000000ull;
+  std::string keys = argc > 3 ? argv[3] : "t";
+
+  if (getenv("SIM_LAT_MIN")) lat_min = atoi(getenv("SIM_LAT_MIN"));
+  if (getenv("SIM_LAT_MAX")) lat_max = atoi(getenv("SIM_LAT_MAX"));
+  if (getenv("SIM_GAP")) gap_pct = atoi(getenv("SIM_GAP"));
+  if (getenv("SIM_SEED")) rng = atoi(getenv("SIM_SEED"));
+  fprintf(stderr, "[sim] DDR latency %d..%d, rvalid gap %d%%\n", lat_min, lat_max, gap_pct);
+  Verilated::commandArgs(argc, argv);
+  Vsim_top* t = new Vsim_top;
+
+  ReadSlave ir(8, 6), dr(8, 6), nr(1, 6);
+  WriteSlave dw{8}, nw{1};
+  bool lw_b = false, lr_v = false;
+  uint32_t lr_data = 0;
+  std::deque<char> rx;
+  // UART Lite TX: 16-entry FIFO drained at 115200 baud (65 MHz -> ~5642 cycles/char)
+  int tx_fifo = 0;
+  const int tx_cycles = getenv("SIM_UART_CYCLES") ? atoi(getenv("SIM_UART_CYCLES")) : 5642;
+  int tx_timer = 0;
+  std::string tx;
+  bool sent_d = false;
+  size_t prompt_seen = 0;
+
+  // retired-PC ring for stall dumps
+  const int RING = 64;
+  uint32_t ring[RING];
+  int ring_pos = 0;
+  uint64_t last_retire = 0, retired = 0;
+
+  t->clk = 0;
+  t->rst_n = 0;
+  uint64_t cyc = 0;
+  for (; cyc < max_cycles; ++cyc) {
+    if (cyc == 20) t->rst_n = 1;
+
+    // ---- drive slave outputs for this cycle ----
+    // I-cache read
+    t->i_arready = !ir.busy && !gap();
+    const bool ig = gap(), dg = gap(), ng = gap();
+    t->i_rvalid = ir.busy && ir.wait == 0 && !ig;
+    if (t->i_rvalid) memcpy(t->i_rdata.data(), mem(ir.addr), 32);
+    t->i_rlast = ir.left == 1;
+    // D-cache read
+    t->d_arready = !dr.busy && !gap();
+    t->d_rvalid = dr.busy && dr.wait == 0 && !dg;
+    if (t->d_rvalid) memcpy(t->d_rdata.data(), mem(dr.addr), 32);
+    t->d_rlast = dr.left == 1;
+    // D-cache write
+    t->d_awready = !dw.busy;
+    t->d_wready = dw.busy && !dw.bpend && !gap();
+    t->d_bvalid = dw.bpend;
+    // NPU read
+    t->n_arready = !nr.busy && !gap();
+    t->n_rvalid = nr.busy && nr.wait == 0 && !ng;
+    if (t->n_rvalid) memcpy(&t->n_rdata, mem(nr.addr), 4);
+    t->n_rlast = nr.left == 1;
+    // NPU write
+    t->n_awready = !nw.busy;
+    t->n_wready = nw.busy && !nw.bpend;
+    t->n_bvalid = nw.bpend;
+    // AXI-lite
+    t->m_awready = t->m_wready = 0;
+    t->m_bvalid = lw_b;
+    t->m_arready = !lr_v;
+    t->m_rvalid = lr_v;
+    t->m_rdata = lr_data;
+
+    t->clk = 0;
+    t->eval();
+    // re-drive lite write ready (combinational on valid)
+    t->m_awready = t->m_wready = (t->m_awvalid && t->m_wvalid && !lw_b);
+    t->eval();
+
+    // ---- sample handshakes (before the rising edge) ----
+    const bool i_ar = t->i_arvalid && t->i_arready, i_r = t->i_rvalid && t->i_rready;
+    const bool d_ar = t->d_arvalid && t->d_arready, d_r = t->d_rvalid && t->d_rready;
+    const bool d_aw = t->d_awvalid && t->d_awready, d_w = t->d_wvalid && t->d_wready;
+    const bool d_b = t->d_bvalid && t->d_bready;
+    const bool n_ar = t->n_arvalid && t->n_arready, n_r = t->n_rvalid && t->n_rready;
+    const bool n_aw = t->n_awvalid && t->n_awready, n_w = t->n_wvalid && t->n_wready;
+    const bool n_b = t->n_bvalid && t->n_bready;
+    const bool l_w = t->m_awvalid && t->m_wvalid && t->m_awready;
+    const bool l_b = t->m_bvalid && t->m_bready;
+    const bool l_ar = t->m_arvalid && t->m_arready, l_r = t->m_rvalid && t->m_rready;
+    const uint32_t i_araddr = t->i_araddr, d_araddr = t->d_araddr, n_araddr = t->n_araddr;
+    const int i_arlen = t->i_arlen, d_arlen = t->d_arlen, n_arlen = t->n_arlen;
+    const uint32_t d_awaddr = t->d_awaddr, n_awaddr = t->n_awaddr;
+    uint32_t d_wdata[8];
+    memcpy(d_wdata, t->d_wdata.data(), 32);
+    const uint32_t d_wstrb = t->d_wstrb, n_wdata = t->n_wdata;
+    const bool d_wlast = t->d_wlast, n_wlast = t->n_wlast;
+    const uint32_t m_awaddr = t->m_awaddr, m_wdata = t->m_wdata, m_araddr = t->m_araddr;
+    const bool retire = t->dbg_ex_retire;
+    const uint32_t ex_pc = t->dbg_ex_pc;
+
+    t->clk = 1;
+    t->eval();
+
+    // ---- update slave state ----
+    auto rd_update = [](ReadSlave& s, bool ar, bool r, uint32_t a, int len) {
+      if (s.busy && s.wait > 0) s.wait--;
+      if (r) {
+        s.addr += 4 * s.W;
+        if (--s.left == 0) s.busy = false;
+      }
+      if (ar) { s.busy = true; s.addr = a; s.left = len + 1; s.wait = pick_lat(); }
+    };
+    rd_update(ir, i_ar, i_r, i_araddr, i_arlen);
+    rd_update(dr, d_ar, d_r, d_araddr, d_arlen);
+    rd_update(nr, n_ar, n_r, n_araddr, n_arlen);
+
+    if (d_aw) { dw.busy = true; dw.addr = d_awaddr; }
+    if (d_w) {
+      uint8_t* p = mem(dw.addr);
+      const uint8_t* src = (const uint8_t*)d_wdata;
+      for (int b = 0; b < 32; ++b)
+        if (d_wstrb >> b & 1) p[b] = src[b];
+      dw.addr += 32;
+      if (d_wlast) dw.bpend = true;
+    }
+    if (d_b) { dw.bpend = false; dw.busy = false; }
+    if (n_aw) { nw.busy = true; nw.addr = n_awaddr; }
+    if (n_w) {
+      memcpy(mem(nw.addr), &n_wdata, 4);
+      nw.addr += 4;
+      if (n_wlast) nw.bpend = true;
+    }
+    if (n_b) { nw.bpend = false; nw.busy = false; }
+
+    if (l_w) {
+      if (m_awaddr == 0x40005004u && tx_fifo < 16) {
+        tx_fifo++;
+        const char c = (char)m_wdata;
+        static bool line_start = true;
+        if (line_start) fprintf(stdout, "[%10llu] ", (unsigned long long)cyc);
+        tx.push_back(c);
+        fputc(c, stdout);
+        line_start = (c == '\n');
+        fflush(stdout);
+      }
+      lw_b = true;
+    }
+    if (l_b) lw_b = false;
+    if (l_ar) {
+      lr_v = true;
+      if (m_araddr == 0x40005008u) lr_data = (rx.empty() ? 0 : 1) | (tx_fifo >= 16 ? 8 : 0) | (tx_fifo == 0 ? 4 : 0);
+      else if (m_araddr == 0x40005000u) {
+        lr_data = rx.empty() ? 0 : (uint8_t)rx.front();
+        if (!rx.empty()) rx.pop_front();
+      } else lr_data = 0;
+    }
+    if (l_r) lr_v = false;
+
+    if (tx_fifo > 0 && tx_cycles > 0 && ++tx_timer >= tx_cycles) { tx_fifo--; tx_timer = 0; }
+    if (tx_cycles == 0) tx_fifo = 0;
+
+    // ---- host side: bootloader / menu ----
+    if (!sent_d && tx.find("SYNC") != std::string::npos) {
+      rx.push_back('D');
+      sent_d = true;
+      fprintf(stderr, "\n[sim] cycle %llu: SYNC seen, sending 'D'\n", (unsigned long long)cyc);
+    }
+    const size_t p = tx.rfind("> ");
+    if (p != std::string::npos && p + 2 == tx.size() && p != prompt_seen && !keys.empty()) {
+      prompt_seen = p;
+      rx.push_back(keys[0]);
+      fprintf(stderr, "\n[sim] cycle %llu: prompt, sending '%c'\n", (unsigned long long)cyc, keys[0]);
+      keys.erase(0, 1);
+    }
+
+    // ---- retire trace / stall detection ----
+    if (retire) {
+      ring[ring_pos++ % RING] = ex_pc;
+      last_retire = cyc;
+      retired++;
+    }
+    if (cyc > 100 && cyc - last_retire > 2000000) {
+      fprintf(stderr, "\n[sim] STALL: nothing retired for 2M cycles (cycle %llu, retired %llu)\n",
+              (unsigned long long)cyc, (unsigned long long)retired);
+      fprintf(stderr, "[sim] last retired PCs (oldest first):\n");
+      for (int k = 0; k < RING; ++k) fprintf(stderr, " %08x", ring[(ring_pos + k) % RING]);
+      fprintf(stderr, "\n[sim] i_busy=%d d_rbusy=%d d_wbusy=%d n_rbusy=%d lite_b=%d lite_r=%d\n",
+              ir.busy, dr.busy, dw.busy, nr.busy, lw_b, lr_v);
+      break;
+    }
+    if ((cyc & ((1u << 24) - 1)) == 0 && cyc)
+      fprintf(stderr, "\n[sim] cycle %lluM retired %lluM last pc %08x\n",
+              (unsigned long long)(cyc >> 20), (unsigned long long)(retired >> 20), ex_pc);
+  }
+  fprintf(stderr, "\n[sim] end at cycle %llu, retired %llu, outside-DDR accesses %ld\n",
+          (unsigned long long)cyc, (unsigned long long)retired, bad_access);
+  delete t;
+  return 0;
+}
