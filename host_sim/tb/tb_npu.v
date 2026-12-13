@@ -191,10 +191,12 @@ module tb_npu;
                     rowv[m] = $random % (1 << 20);
                     npu_op(6, 32'h1000 | m, rowv[m], r);
                 end
+                npu_op(5, M, (lanes + 3) / 4, r);            // QSTART
                 for (m = 0; m < M; m = m + 1)
                     for (g = 0; g < 4; g = g + 1)
                         if (4 * g < lanes) begin
-                            npu_op(5, m, g, r);
+                            if (t % 2) repeat ($random & 31) @(negedge clk);   // 有時候讀得很慢，讓 FIFO 塞滿
+                            npu_op(7, 1, 0, r);                 // 從 FIFO 拿下一格
                             for (j = 0; j < 4; j = j + 1)
                                 if (4 * g + j < lanes &&
                                     $signed(r[j*8 +: 8]) !== ref_q(sumc[4*g+j][m] + chanv[4*g+j] + (q_rowen ? rowv[m] : 0))) begin
@@ -203,6 +205,7 @@ module tb_npu;
                                     errors = errors + 1;
                                 end
                         end
+                npu_op(7, 2, 0, r);                             // STOP
             end
             // ---- RUN with W = all ones: C[lane][m] = sum_k X[m][k] ----
             npu_op(3, M | (1 << 17), Kw, r);
@@ -259,7 +262,10 @@ module tb_npu;
                 npu_op(7, 0, 0, r);                             // START
                 nw = (n + 3) / 4;
                 for (e = 0; e < n; e = e + 1) begin
-                    if (e % 4 == 0) npu_op(7, 1, 0, r);
+                    if (e % 4 == 0) begin
+                        if (vt % 2) repeat ($random & 31) @(negedge clk);   // 慢慢讀
+                        npu_op(7, 1, 0, r);
+                    end
                     ia = (e / Ha) % Pa;  ib = (e / Hb) % Pb;
                     av = mem[aa + ia];  bv = mem[bb + ib];
                     ta = tab1[av + 128];  tb2 = tab2[bv + 128];

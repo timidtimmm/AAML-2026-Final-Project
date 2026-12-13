@@ -18,7 +18,7 @@ extern "C" const int g_model_len __attribute__((weak));
 // 1: X row sums for BatchMatMul come from the NPU (RUN with W = all ones,
 // needs the NPU.v that has RUN rs1[17]); 0: computed by the CPU.
 #ifndef NPU_HW_ROWSUM
-#define NPU_HW_ROWSUM 0
+#define NPU_HW_ROWSUM 1
 #endif
 
 namespace {
@@ -135,12 +135,13 @@ static bool npu_gemm_impl(const int8_t* W, int N, const int8_t* X, int M, int K,
         npu(NPU_SET, (uint32_t)l, (uint32_t)c);
       }
 
-      // read back 4 finished int8 outputs per instruction
+      // the NPU requantizes row by row into its FIFO; read 4 int8 per instruction
       const int groups = (nl + 3) >> 2;
+      npu(NPU_READ_Q, (uintptr_t)mc, (uintptr_t)groups);   // QSTART
       for (int m = 0; m < mc; ++m) {
         int8_t* o = out + (size_t)(m0 + m) * N + n0;
         for (int g = 0; g < groups; ++g) {
-          const uint32_t w = npu(NPU_READ_Q, (uintptr_t)m, (uintptr_t)g);
+          const uint32_t w = npu(NPU_VEC, 1, 0);
           int8_t* q = o + 4 * g;
           if (4 * g + 4 <= nl && ((uintptr_t)q & 3) == 0) {
             *reinterpret_cast<uint32_t*>(q) = w;
@@ -150,6 +151,7 @@ static bool npu_gemm_impl(const int8_t* W, int N, const int8_t* X, int M, int K,
           }
         }
       }
+      npu(NPU_VEC, 2, 0);   // STOP
     }
   }
   return true;

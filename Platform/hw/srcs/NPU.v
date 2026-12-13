@@ -14,10 +14,12 @@
 //   funct3 = 2  LOAD_W：rs1 = W 位址（4 byte 對齊），rs2[15:0] = Kw（每列幾個 word），
 //                       rs2[20:16] = lane 數（1..16）                       → 第 i 個 word 放 lane i/Kw、第 i%Kw 格
 //   funct3 = 3  RUN   ：rs1[8:0] = M（列數），rs1[16] = 多算一列「全 1」（得到每條 lane 的 ΣW），rs2 = Kw
+//                       rs1[17] = 1：W 全部當成 1 → C[lane][m] = Σ_k X[m][k]（X 每列的總和）
 //                       → C[lane][m]，m = 0..M-1；若 rs1[16] = 1，C[lane][M] = Σ_k W[lane][k]
 //   funct3 = 4  READ_C：rs1 = m，rs2 = lane → 回傳 C[lane][m]
-//   funct3 = 5  READ_Q：rs1 = m，rs2 = g（0..3）→ 回傳 lane 4g..4g+3 在第 m 列 requant 後的 4 個 int8
-//                       （lane 4g 在 [7:0]）。每個值：
+//   funct3 = 5  QSTART：rs1 = 列數 M，rs2 = 每列幾組 G（1..4）→ 開始依序（m = 0..M-1、g = 0..G-1）算
+//                       lane 4g..4g+3 在第 m 列 requant 後的 4 個 int8（lane 4g 在 [7:0]），放進 VEC 的 FIFO；
+//                       CPU 用 VEC READ 一格一格拿，用完 VEC STOP。每個值：
 //                       v = C[lane][m] + chan[lane] + (row_en ? row[m] : 0)
 //                       out = clamp(MBQM(v, mult, shift) + out_off, act_min, act_max)
 //                       MBQM 和 TFLM（gemmlowp 兩次 rounding）完全一樣
@@ -177,6 +179,7 @@ module NPU (
     // ===================== ② 計算（RUN）=====================
     reg [8:0]  M_r;           // 要算幾列（含全 1 那列）
     reg        ones_r;        // 最後一列是全 1
+    reg        onesw_r;       // W 當成全 1（算 X 每列的總和）
     reg [8:0]  run_m;         // 目前送的是第幾列
     reg [8:0]  run_q;         // 這列的第幾個 word
     reg [15:0] run_xa;        // X_mem 位址（= m*Kw + q，照順序 +1）
@@ -210,7 +213,12 @@ module NPU (
         row_q <= row_mem[rc_m];
     end
 
-    reg [1:0]         q_grp;
+    // QSTART 的串流引擎：依序 (m, g) 每拍送一組，管線 5 級後推進 FIFO
+    reg               q_active;
+    reg [8:0]         q_rows, q_m;
+    reg [2:0]         q_groups, q_g;
+    reg               qv1, qv2, qv3, qv4, qv5;
+    reg [1:0]         qg1;
     reg signed [31:0] qa [0:3];   // v << left
     reg signed [63:0] qp [0:3];   // qa * mult
     reg signed [63:0] qp2 [0:3];
@@ -239,6 +247,10 @@ module NPU (
     reg [4:0]  vf_cnt;
     // 還能送新元素嗎：FIFO 用了不到 12 格（管線裡最多再 3 個 word 在路上）
     wire       v_go   = v_active && (vf_cnt < 5'd12);
+    // QSTART：從送出到推進 FIFO 要 6 拍 → 最多 6 個 word 在路上，FIFO 少於 10 格才送（9 + 6 ≤ 16）
+    // （VEC：最多 10 個元素在管線 + 3 個在組 word → 4 個 word，11 + 4 ≤ 16）
+    wire       q_go   = q_active && (vf_cnt < 5'd10);
+
     reg signed [31:0] vt1 [0:255];      // a 表（CPU 用參考公式算好）
     reg signed [31:0] vt2 [0:255];      // b 表
     reg [31:0] B_mem [0:16383];
@@ -270,9 +282,23 @@ module NPU (
     // 管線最後一級：+ out_off、clamp；第 4 個 byte 到齊就推進 FIFO
     wire signed [31:0] v_o_raw = vr + q_off;
     wire signed [31:0] v_o = (v_o_raw < q_min) ? q_min : ((v_o_raw > q_max) ? q_max : v_o_raw);
-    wire       v_push = vv9 && (vj9 == 2'd3);
+    wire       q_push = qv5;
+    wire       v_push = (vv9 && (vj9 == 2'd3)) || q_push;
     wire       v_pop  = (state == S_VPOP) && (vf_cnt != 5'd0);
-    always @(posedge clk) if (v_push) vfifo[vf_wr] <= {v_o[7:0], vres[23:0]};
+    // QSTART 最後一級：+ out_off、clamp、打包 4 個
+    reg [31:0] q_word;
+    integer qk;
+    always @(*) begin
+        q_word = 32'd0;
+        for (qk = 0; qk < 4; qk = qk + 1) begin : qclamp
+            reg signed [31:0] o;
+            o = qr[qk] + q_off;
+            if (o < q_min) o = q_min;
+            if (o > q_max) o = q_max;
+            q_word[qk*8 +: 8] = o[7:0];
+        end
+    end
+    always @(posedge clk) if (v_push) vfifo[vf_wr] <= q_push ? q_word : {v_o[7:0], vres[23:0]};
 
     wire signed [7:0] v_a = xr2[{vsa2, 3'b000} +: 8];
     wire signed [7:0] v_b = br2[{vsb2, 3'b000} +: 8];
@@ -316,6 +342,7 @@ module NPU (
         for (g = 0; g < LANES; g = g + 1) begin : lane
             reg [31:0] W_mem [0:511];
             reg [31:0] wr1, wr2;
+            wire [31:0] w_use = onesw_r ? 32'h01010101 : wr2;
             reg signed [15:0] p0, p1, p2, p3;
             reg signed [31:0] acc;
             reg [31:0] C_mem [0:511];
@@ -327,10 +354,10 @@ module NPU (
                 wr2 <= wr1;
 
                 // 第 3 拍：4 個乘法（byte 0 是 k 最小的那個，little endian）
-                p0 <= $signed(x_use[ 7: 0]) * $signed(wr2[ 7: 0]);
-                p1 <= $signed(x_use[15: 8]) * $signed(wr2[15: 8]);
-                p2 <= $signed(x_use[23:16]) * $signed(wr2[23:16]);
-                p3 <= $signed(x_use[31:24]) * $signed(wr2[31:24]);
+                p0 <= $signed(x_use[ 7: 0]) * $signed(w_use[ 7: 0]);
+                p1 <= $signed(x_use[15: 8]) * $signed(w_use[15: 8]);
+                p2 <= $signed(x_use[23:16]) * $signed(w_use[23:16]);
+                p3 <= $signed(x_use[31:24]) * $signed(w_use[31:24]);
 
                 // 第 4 拍：加起來、累加
                 if (v3) acc <= (f3 ? 32'sd0 : acc) + p0 + p1 + p2 + p3;
@@ -364,7 +391,7 @@ module NPU (
             vsa1 <= 2'd0; vsa2 <= 2'd0; vsb1 <= 2'd0; vsb2 <= 2'd0;
             vres <= 32'd0;
             x_widx <= 16'd0;  w_lane <= 4'd0;  w_row <= 9'd0;  Kw_r <= 10'd1;
-            M_r <= 9'd0;  ones_r <= 1'b0;  run_m <= 9'd0;  run_q <= 9'd0;  run_xa <= 16'd0;
+            M_r <= 9'd0;  ones_r <= 1'b0;  onesw_r <= 1'b0;  run_m <= 9'd0;  run_q <= 9'd0;  run_xa <= 16'd0;
             v1 <= 1'b0; v2 <= 1'b0; v3 <= 1'b0; v4 <= 1'b0;
             f1 <= 1'b0; f2 <= 1'b0; f3 <= 1'b0; f4 <= 1'b0;
             l1 <= 1'b0; l2 <= 1'b0; l3 <= 1'b0; l4 <= 1'b0;
@@ -372,7 +399,9 @@ module NPU (
             m1 <= 9'd0; m2 <= 9'd0; m3 <= 9'd0; m4 <= 9'd0;
             drain_cnt <= 3'd0;
             rc_m <= 9'd0;  rc_lane <= 4'd0;
-            q_grp <= 2'd0;  q_mult <= 32'sd0;  q_left <= 5'd0;  q_right <= 5'd0;
+            q_active <= 1'b0;  q_rows <= 9'd0;  q_m <= 9'd0;  q_groups <= 3'd0;  q_g <= 3'd0;
+            qv1 <= 1'b0;  qv2 <= 1'b0;  qv3 <= 1'b0;  qv4 <= 1'b0;  qv5 <= 1'b0;  qg1 <= 2'd0;
+            q_mult <= 32'sd0;  q_left <= 5'd0;  q_right <= 5'd0;
             q_off <= 32'sd0;  q_min <= -32'sd128;  q_max <= 32'sd127;  row_en <= 1'b0;
             for (qi = 0; qi < LANES; qi = qi + 1) chan[qi] <= 32'sd0;
             for (qi = 0; qi < 4; qi = qi + 1) begin
@@ -414,6 +443,36 @@ module NPU (
                 v_cnt <= v_cnt + 1'b1;
             end
             if (vv9) vres[vj9*8 +: 8] <= v_o[7:0];
+
+            // ===== QSTART 引擎：每拍送出一組 (m, g)；rc_m 永遠是「這拍要讀的列」=====
+            if (q_go) begin
+                if (q_g + 1'b1 == q_groups) begin
+                    q_g  <= 3'd0;
+                    q_m  <= q_m + 1'b1;
+                    rc_m <= q_m + 1'b1;
+                    if (q_m + 1'b1 == q_rows) q_active <= 1'b0;   // 最後一組送出了
+                end else begin
+                    q_g  <= q_g + 1'b1;
+                end
+            end
+            qv1 <= q_go;  qg1 <= q_g[1:0];
+            qv2 <= qv1;  qv3 <= qv2;  qv4 <= qv3;  qv5 <= qv4;
+            // 2：v = C + chan + row，左移（c_q、row_q 在 qv1 這拍有效）
+            for (qi = 0; qi < 4; qi = qi + 1)
+                qa[qi] <= ($signed(c_rd[{qg1, qi[1:0]}]) + chan[{qg1, qi[1:0]}] +
+                           (row_en ? row_q : 32'sd0)) <<< q_left;
+            // 3、4：乘法（兩級，讓 Vivado 用 DSP 的管線暫存器）
+            for (qi = 0; qi < 4; qi = qi + 1) qp[qi]  <= qa[qi] * q_mult;
+            for (qi = 0; qi < 4; qi = qi + 1) qp2[qi] <= qp[qi];
+            // 5：SaturatingRoundingDoublingHighMul = (a*m + 2^30) >> 31；RoundingDivideByPOT
+            for (qi = 0; qi < 4; qi = qi + 1) begin : rdbp
+                reg signed [63:0] t;
+                reg signed [31:0] h;
+                t = qp2[qi] + 64'sd1073741824;
+                h = t[62:31];
+                qr[qi] <= (h >>> q_right) +
+                          (((h & q_mask) > ((q_mask >> 1) + {31'd0, h[31]})) ? 32'sd1 : 32'sd0);
+            end
             if (v_push) vf_wr <= vf_wr + 1'b1;
             if (v_pop)  vf_rd <= vf_rd + 1'b1;
             vf_cnt <= vf_cnt + (v_push ? 5'd1 : 5'd0) - (v_pop ? 5'd1 : 5'd0);
@@ -441,6 +500,7 @@ module NPU (
                         F3_RUN: begin
                             M_r          <= rs1_i[8:0] + rs1_i[16];      // 全 1 列也算一列
                             ones_r       <= rs1_i[16];
+                            onesw_r      <= rs1_i[17];
                             Kw_r         <= rs2_i[9:0];
                             run_m        <= 9'd0;
                             run_q        <= 9'd0;
@@ -452,10 +512,15 @@ module NPU (
                             rc_lane      <= rs2_i[3:0];
                             state        <= S_RC1;
                         end
-                        F3_READ_Q: begin
-                            rc_m         <= rs1_i[8:0];
-                            q_grp        <= rs2_i[1:0];
-                            state        <= S_Q1;
+                        F3_READ_Q: begin   // QSTART
+                            q_rows   <= rs1_i[8:0];
+                            q_groups <= rs2_i[2:0];
+                            q_m      <= 9'd0;
+                            q_g      <= 3'd0;
+                            rc_m     <= 9'd0;
+                            vf_wr    <= 4'd0;  vf_rd <= 4'd0;  vf_cnt <= 5'd0;
+                            q_active <= (rs1_i[8:0] != 9'd0) && (rs2_i[2:0] != 3'd0);
+                            state    <= S_DONE;
                         end
                         F3_SET: begin
                             if (rs1_i[15:12] == 4'd0) chan[rs1_i[3:0]] <= rs2_i;
@@ -496,6 +561,7 @@ module NPU (
                                 2'd1: state <= S_VPOP;   // READ
                                 default: begin           // STOP
                                     v_active <= 1'b0;
+                                    q_active <= 1'b0;
                                     state    <= S_VDRAIN;
                                 end
                             endcase
@@ -572,51 +638,6 @@ module NPU (
                     state    <= S_IDLE;
                 end
 
-                // ===== READ_Q：4 條 lane 一起 requant =====
-                S_Q1: state <= S_Q2;   // 這拍結束時 c_q、row_q 讀出
-
-                S_Q2: begin
-                    for (qi = 0; qi < 4; qi = qi + 1)
-                        qa[qi] <= ($signed(c_rd[{q_grp, qi[1:0]}]) + chan[{q_grp, qi[1:0]}] +
-                                   (row_en ? row_q : 32'sd0)) <<< q_left;
-                    state <= S_Q3;
-                end
-
-                S_Q3: begin
-                    for (qi = 0; qi < 4; qi = qi + 1) qp[qi] <= qa[qi] * q_mult;
-                    state <= S_Q4;
-                end
-
-                S_Q4: begin
-                    for (qi = 0; qi < 4; qi = qi + 1) qp2[qi] <= qp[qi];
-                    state <= S_Q5;
-                end
-
-                S_Q5: begin
-                    // SaturatingRoundingDoublingHighMul = (a*m + 2^30) >> 31；RoundingDivideByPOT
-                    for (qi = 0; qi < 4; qi = qi + 1) begin : rdbp
-                        reg signed [63:0] t;
-                        reg signed [31:0] h;
-                        t = qp2[qi] + 64'sd1073741824;
-                        h = t[62:31];
-                        qr[qi] <= (h >>> q_right) +
-                                  (((h & q_mask) > ((q_mask >> 1) + {31'd0, h[31]})) ? 32'sd1 : 32'sd0);
-                    end
-                    state <= S_Q6;
-                end
-
-                S_Q6: begin
-                    for (qi = 0; qi < 4; qi = qi + 1) begin : clampq
-                        reg signed [31:0] o;
-                        o = qr[qi] + q_off;
-                        if (o < q_min) o = q_min;
-                        if (o > q_max) o = q_max;
-                        NPU_out[qi*8 +: 8] <= o[7:0];
-                    end
-                    NPU_done <= 1'b1;
-                    state    <= S_IDLE;
-                end
-
                 // ===== VEC READ：FIFO 有東西就拿一格 =====
                 S_VPOP: begin
                     if (vf_cnt != 5'd0) begin
@@ -628,7 +649,8 @@ module NPU (
 
                 // ===== VEC STOP：等管線裡的元素都走完 =====
                 S_VDRAIN: begin
-                    if (!(vv1 | vv2 | vv3 | vv4 | vv5 | vv6 | vv7 | vv8 | vv9)) state <= S_DONE;
+                    if (!(vv1 | vv2 | vv3 | vv4 | vv5 | vv6 | vv7 | vv8 | vv9 |
+                          qv1 | qv2 | qv3 | qv4 | qv5)) state <= S_DONE;
                 end
 
                 S_DONE: begin

@@ -20,6 +20,21 @@ uint32_t B_mem[16384];
 int32_t vt1[256], vt2[256];
 int v_kind;
 uint32_t v_Ha = 1, v_Pa = 1, v_Hb = 1, v_Pb = 1, v_ha, v_pa, v_hb, v_pb;
+bool q_mode;                       // VEC READ pops QSTART results
+uint32_t q_rows, q_groups, q_m, q_g;
+
+uint32_t requant_word(uint32_t m, uint32_t g) {
+  uint32_t w = 0;
+  for (int j = 0; j < 4; ++j) {
+    const int l = 4 * g + j;
+    const int32_t v = C_mem[l][m] + chan[l] + (row_en ? row_mem[m] : 0);
+    int32_t o = tflite::MultiplyByQuantizedMultiplier(v, q_mult, q_shift) + q_off;
+    if (o < q_min) o = q_min;
+    if (o > q_max) o = q_max;
+    w |= (uint32_t)(uint8_t)o << (8 * j);
+  }
+  return w;
+}
 unsigned long long n_ops[8];
 unsigned long long run_cycles;
 
@@ -71,19 +86,9 @@ uint32_t software_cfu_raw(uint32_t funct3, uint32_t funct7, CfuWord rs1, CfuWord
     }
     case 4:  // READ_C
       return (uint32_t)C_mem[rs2 & 15][rs1 & 0x1ff];
-    case 5: {  // READ_Q: 4 requantized lanes (TFLM MultiplyByQuantizedMultiplier)
-      const uint32_t m = rs1 & 0x1ff, g = rs2 & 3;
-      uint32_t w = 0;
-      for (int j = 0; j < 4; ++j) {
-        const int l = 4 * g + j;
-        const int32_t v = C_mem[l][m] + chan[l] + (row_en ? row_mem[m] : 0);
-        int32_t o = tflite::MultiplyByQuantizedMultiplier(v, q_mult, q_shift) + q_off;
-        if (o < q_min) o = q_min;
-        if (o > q_max) o = q_max;
-        w |= (uint32_t)(uint8_t)o << (8 * j);
-      }
-      return w;
-    }
+    case 5:  // QSTART
+      q_rows = rs1 & 0x1ff; q_groups = rs2 & 7; q_m = q_g = 0; q_mode = true;
+      return 0;
     case 6: {  // SET
       const uint32_t sel = rs1;
       if ((sel >> 12 & 15) == 0) chan[sel & 15] = (int32_t)rs2;
@@ -112,8 +117,14 @@ uint32_t software_cfu_raw(uint32_t funct3, uint32_t funct7, CfuWord rs1, CfuWord
       return 0;
     }
     case 7: {  // VEC
-      if ((rs1 & 3) == 0) { v_ha = v_pa = v_hb = v_pb = 0; return 0; }   // START
-      if ((rs1 & 3) == 2) return 0;                                       // STOP
+      if ((rs1 & 3) == 0) { v_ha = v_pa = v_hb = v_pb = 0; q_mode = false; return 0; }   // START
+      if ((rs1 & 3) == 2) { q_mode = false; return 0; }                                 // STOP
+      if (q_mode) {
+        if (q_m >= q_rows) die("QSTART read past the end");
+        const uint32_t w = requant_word(q_m, q_g);
+        if (++q_g == q_groups) { q_g = 0; ++q_m; }
+        return w;
+      }
       uint32_t w = 0;
       for (int j = 0; j < 4; ++j) {
         if (v_pa >= 131072 || v_pb >= 65536) die("VEC index");
