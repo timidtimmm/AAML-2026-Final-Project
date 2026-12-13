@@ -340,6 +340,7 @@ inline bool Vec(int kind, const int32_t* t1, const int32_t* t2, int32_t mult,
     const uint32_t w = op(NPU_VEC, 1, 0);
     for (int j = 0; e + j < n; ++j) out[e + j] = (int8_t)(w >> (8 * j));
   }
+  op(NPU_VEC, 2, 0);   // STOP: engine idle again before any other NPU instruction
   return true;
 }
 

@@ -94,6 +94,9 @@ int main(int argc, char** argv) {
     fprintf(stderr, "[sim] profiler: %zu symbols\n", syms.size());
   }
   std::map<std::string, uint64_t> prof;
+  // SIM_PROF_FUNC=<substring>: also histogram individual PCs inside that function
+  const char* prof_func = getenv("SIM_PROF_FUNC");
+  std::map<uint32_t, uint64_t> prof_pc;
   bool prof_on = false;
   size_t prof_scan = 0;
   Verilated::commandArgs(argc, argv);
@@ -268,7 +271,9 @@ int main(int argc, char** argv) {
       }
       if (prof_on && (cyc & 15) == 0 && last_pc) {
         auto it = std::upper_bound(syms.begin(), syms.end(), std::make_pair(last_pc, std::string("\xff")));
-        prof[it == syms.begin() ? std::string("?") : std::prev(it)->second] += 16;
+        const std::string& fn = it == syms.begin() ? std::string("?") : std::prev(it)->second;
+        prof[fn] += 16;
+        if (prof_func && fn.find(prof_func) != std::string::npos) prof_pc[last_pc] += 16;
       }
       if (prof_on && tx.find("Inference complete", prof_scan) != std::string::npos) {
         std::vector<std::pair<uint64_t, std::string>> v;
@@ -279,6 +284,14 @@ int main(int argc, char** argv) {
         for (size_t k = 0; k < v.size() && k < 45; ++k)
           fprintf(stderr, "%7.2fM %5.1f%%  %s\n", v[k].first / 1e6, 100.0 * v[k].first / total,
                   v[k].second.c_str());
+        if (!prof_pc.empty()) {
+          std::vector<std::pair<uint64_t, uint32_t>> pv;
+          for (auto& kv : prof_pc) pv.push_back({kv.second, kv.first});
+          std::sort(pv.rbegin(), pv.rend());
+          fprintf(stderr, "[sim] ==== top PCs in %s ====\n", prof_func);
+          for (size_t k = 0; k < pv.size() && k < 40; ++k)
+            fprintf(stderr, "%7.2fM  %08x\n", pv[k].first / 1e6, pv[k].second);
+        }
         break;
       }
     }

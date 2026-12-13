@@ -15,6 +15,12 @@
 extern "C" const uint8_t g_model[] __attribute__((weak));
 extern "C" const int g_model_len __attribute__((weak));
 
+// 1: X row sums for BatchMatMul come from the NPU (RUN with W = all ones,
+// needs the NPU.v that has RUN rs1[17]); 0: computed by the CPU.
+#ifndef NPU_HW_ROWSUM
+#define NPU_HW_ROWSUM 0
+#endif
+
 namespace {
 
 constexpr int kLanes = 16;
@@ -27,7 +33,9 @@ constexpr int kMaxRows = 511;    // C_mem rows (one is used by the all-ones row)
 constexpr int kPackBytes = 65536;
 alignas(32) int8_t x_pack[kPackBytes];
 alignas(32) int8_t w_pack[kPackBytes];
-int32_t x_rowsum[kMaxRows];
+#if !NPU_HW_ROWSUM
+int32_t x_rowsum[kMaxRows + 1];
+#endif
 
 
 // rows x K  ->  rows x Kp (zero padded), 4-byte aligned
@@ -60,8 +68,9 @@ static bool npu_gemm_impl(const int8_t* W, int N, const int8_t* X, int M, int K,
   const bool w_ok = (K == Kp) && (((uintptr_t)W & 3) == 0);
   if (!x_ok && M * Kp > kPackBytes) return false;
   if (!w_ok && N * Kp > kPackBytes) return false;
-  // Row sums of X are only needed when W has a zero point (BatchMatMul).
+#if !NPU_HW_ROWSUM
   if (w_off != 0 && M > kMaxRows) return false;
+#endif
 
   // M per pass: fits X_mem and C_mem (C also keeps the all-ones row)
   int m_step = kXWords / Kw - 1;   // keep (rows + all-ones row) * Kw within X_mem
@@ -77,13 +86,15 @@ static bool npu_gemm_impl(const int8_t* W, int N, const int8_t* X, int M, int K,
                        (const uint8_t*)W + (size_t)N * Kp <= g_model + g_model_len;
   if (!w_const) clean_range(Wp, (size_t)N * Kp);
 
-  if (w_off != 0) {
+#if !NPU_HW_ROWSUM
+  if (w_off != 0) {   // row sums of X (only BatchMatMul has a weight zero point)
     for (int m = 0; m < M; ++m) {
       int32_t s = 0;
       for (int k = 0; k < K; ++k) s += X[m * K + k];
       x_rowsum[m] = s;
     }
   }
+#endif
   const int32_t kxw = K * w_off * x_off;
   const uint32_t ones = (x_off != 0) ? 1u : 0u;   // need sum_k W[n][k]
 
@@ -99,9 +110,17 @@ static bool npu_gemm_impl(const int8_t* W, int N, const int8_t* X, int M, int K,
     const int mc = (M - m0 < m_step) ? M - m0 : m_step;
     npu(NPU_LOAD_X, after_mem_idle(Xp, (uintptr_t)(Xp + (size_t)m0 * Kp)),
         (uintptr_t)(mc * Kw));
-    if (w_off != 0)   // per-row term w_off * sum_k X[m][k]
+    if (w_off != 0) {   // per-row term w_off * sum_k X[m][k]
+#if NPU_HW_ROWSUM
+      npu(NPU_RUN, (uintptr_t)mc | (1u << 17), Kw);   // W = all ones: C[.][m] = sum_k X[m][k]
+      for (int m = 0; m < mc; ++m)
+        npu(NPU_SET, 0x1000u | (uint32_t)m,
+            (uint32_t)(w_off * (int32_t)npu(NPU_READ_C, (uintptr_t)m, 0)));
+#else
       for (int m = 0; m < mc; ++m)
         npu(NPU_SET, 0x1000u | (uint32_t)m, (uint32_t)(w_off * x_rowsum[m0 + m]));
+#endif
+    }
 
     for (int n0 = 0; n0 < N; n0 += kLanes) {
       const int nl = (N - n0 < kLanes) ? N - n0 : kLanes;

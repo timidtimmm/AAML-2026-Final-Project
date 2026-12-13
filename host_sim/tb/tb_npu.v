@@ -204,6 +204,17 @@ module tb_npu;
                                 end
                         end
             end
+            // ---- RUN with W = all ones: C[lane][m] = sum_k X[m][k] ----
+            npu_op(3, M | (1 << 17), Kw, r);
+            for (m = 0; m < M; m = m + 1) begin
+                sum = 0;
+                for (k = 0; k < K; k = k + 1) sum = sum + $signed(mem[xa + m * K + k]);
+                npu_op(4, m, m % 16, r);
+                if ($signed(r) !== sum) begin
+                    if (errors < 10) $display("ERROR rowsum t=%0d m=%0d got %0d exp %0d", t, m, $signed(r), sum);
+                    errors = errors + 1;
+                end
+            end
             $display("test %0d: M=%0d K=%0d N=%0d ones=%0d run=%0d cycles (ideal %0d)  errors=%0d",
                      t, M, K, N, ones, run_cycles, (M + ones) * Kw, errors);
         end
@@ -245,7 +256,7 @@ module tb_npu;
                 npu_op(6, 32'h5003, Hb, r);  npu_op(6, 32'h5004, Pb, r);
                 npu_op(1, aa, (Pa + 3) / 4, r);                 // A → X_mem
                 npu_op(1, bb, ((Pb + 3) / 4) | 32'h80000000, r);  // B → B_mem
-                npu_op(7, 0, 0, r);                             // 從頭開始
+                npu_op(7, 0, 0, r);                             // START
                 nw = (n + 3) / 4;
                 for (e = 0; e < n; e = e + 1) begin
                     if (e % 4 == 0) npu_op(7, 1, 0, r);
@@ -266,6 +277,7 @@ module tb_npu;
                         errors = errors + 1;
                     end
                 end
+                npu_op(7, 2, 0, r);                             // STOP
                 $display("vec test %0d: kind=%0d n=%0d Ha=%0d Pa=%0d Hb=%0d Pb=%0d last VEC read %0d cycles errors=%0d",
                          vt, kind, n, Ha, Pa, Hb, Pb, cyc, errors);
             end

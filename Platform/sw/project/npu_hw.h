@@ -16,7 +16,7 @@
 #define NPU_READ_C 4   // rs1 = m, rs2 = lane
 #define NPU_READ_Q 5   // rs1 = m, rs2 = group -> 4 requantized int8 (lanes 4g..4g+3)
 #define NPU_SET    6   // rs1 = selector, rs2 = value
-#define NPU_VEC    7   // rs1 = 0: restart, 1: next 4 element-wise results
+#define NPU_VEC    7   // rs1 = 0 start, 1 next 4 element-wise results, 2 stop
 
 namespace npu_hw {
 

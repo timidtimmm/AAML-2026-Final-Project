@@ -54,7 +54,7 @@ uint32_t software_cfu_raw(uint32_t funct3, uint32_t funct7, CfuWord rs1, CfuWord
       return 0;
     }
     case 3: {  // RUN
-      uint32_t M = rs1 & 0x1ff, ones = (rs1 >> 16) & 1, kw = rs2 & 0x3ff;
+      uint32_t M = rs1 & 0x1ff, ones = (rs1 >> 16) & 1, onesw = (rs1 >> 17) & 1, kw = rs2 & 0x3ff;
       if (M + ones > 512 || (M + ones) * kw > 32768) die("RUN too big");
       run_cycles += (M + ones) * kw + 7;
       for (uint32_t m = 0; m < M + ones; ++m)
@@ -62,7 +62,7 @@ uint32_t software_cfu_raw(uint32_t funct3, uint32_t funct7, CfuWord rs1, CfuWord
           int32_t acc = 0;
           for (uint32_t q = 0; q < kw; ++q) {
             uint32_t x = (m == M) ? 0x01010101u : X_mem[m * kw + q];
-            uint32_t w = W_mem[l][q];
+            uint32_t w = onesw ? 0x01010101u : W_mem[l][q];
             for (int i = 0; i < 4; ++i) acc += byte(x, i) * byte(w, i);
           }
           C_mem[l][m] = acc;
@@ -112,7 +112,8 @@ uint32_t software_cfu_raw(uint32_t funct3, uint32_t funct7, CfuWord rs1, CfuWord
       return 0;
     }
     case 7: {  // VEC
-      if (!(rs1 & 1)) { v_ha = v_pa = v_hb = v_pb = 0; return 0; }
+      if ((rs1 & 3) == 0) { v_ha = v_pa = v_hb = v_pb = 0; return 0; }   // START
+      if ((rs1 & 3) == 2) return 0;                                       // STOP
       uint32_t w = 0;
       for (int j = 0; j < 4; ++j) {
         if (v_pa >= 131072 || v_pb >= 65536) die("VEC index");
