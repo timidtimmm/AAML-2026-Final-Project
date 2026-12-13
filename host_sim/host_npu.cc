@@ -7,12 +7,16 @@
 #include <string.h>
 
 #include "cfu.h"
+#include "tensorflow/lite/kernels/internal/common.h"
 
 namespace {
 uint32_t X_mem[65536];
 uint32_t W_mem[16][512];
 int32_t C_mem[16][512];
-unsigned long long n_ops[5];
+int32_t chan[16], row_mem[512];
+int32_t q_mult, q_shift, q_off, q_min = -128, q_max = 127;
+bool row_en;
+unsigned long long n_ops[7];
 unsigned long long run_cycles;
 
 void die(const char* msg) { fprintf(stderr, "NPU model: %s\n", msg); exit(2); }
@@ -22,7 +26,7 @@ int8_t byte(uint32_t w, int i) { return (int8_t)(w >> (8 * i)); }
 
 uint32_t software_cfu_raw(uint32_t funct3, uint32_t funct7, CfuWord rs1, CfuWord rs2) {
   (void)funct7;
-  if (funct3 < 5) n_ops[funct3]++;
+  if (funct3 < 7) n_ops[funct3]++;
   switch (funct3) {
     case 1: {  // LOAD_X
       if (rs1 & 3) die("LOAD_X unaligned");
@@ -58,12 +62,41 @@ uint32_t software_cfu_raw(uint32_t funct3, uint32_t funct7, CfuWord rs1, CfuWord
     }
     case 4:  // READ_C
       return (uint32_t)C_mem[rs2 & 15][rs1 & 0x1ff];
+    case 5: {  // READ_Q: 4 requantized lanes (TFLM MultiplyByQuantizedMultiplier)
+      const uint32_t m = rs1 & 0x1ff, g = rs2 & 3;
+      uint32_t w = 0;
+      for (int j = 0; j < 4; ++j) {
+        const int l = 4 * g + j;
+        const int32_t v = C_mem[l][m] + chan[l] + (row_en ? row_mem[m] : 0);
+        int32_t o = tflite::MultiplyByQuantizedMultiplier(v, q_mult, q_shift) + q_off;
+        if (o < q_min) o = q_min;
+        if (o > q_max) o = q_max;
+        w |= (uint32_t)(uint8_t)o << (8 * j);
+      }
+      return w;
+    }
+    case 6: {  // SET
+      const uint32_t sel = rs1;
+      if ((sel >> 12 & 15) == 0) chan[sel & 15] = (int32_t)rs2;
+      else if ((sel >> 12 & 15) == 1) row_mem[sel & 0x1ff] = (int32_t)rs2;
+      else if ((sel >> 12 & 15) == 2) {
+        switch (sel & 7) {
+          case 0: q_mult = (int32_t)rs2; break;
+          case 1: q_shift = (int32_t)rs2; break;
+          case 2: q_off = (int32_t)rs2; break;
+          case 3: q_min = (int32_t)rs2; break;
+          case 4: q_max = (int32_t)rs2; break;
+          default: row_en = rs2 & 1; break;
+        }
+      }
+      return 0;
+    }
     default:
       return 0;
   }
 }
 
 void npu_model_report() {
-  fprintf(stderr, "NPU ops: LOAD_X=%llu LOAD_W=%llu RUN=%llu READ_C=%llu, RUN cycles=%llu\n",
-          n_ops[1], n_ops[2], n_ops[3], n_ops[4], run_cycles);
+  fprintf(stderr, "NPU ops: LOAD_X=%llu LOAD_W=%llu RUN=%llu READ_C=%llu READ_Q=%llu SET=%llu, RUN cycles=%llu\n",
+          n_ops[1], n_ops[2], n_ops[3], n_ops[4], n_ops[5], n_ops[6], run_cycles);
 }

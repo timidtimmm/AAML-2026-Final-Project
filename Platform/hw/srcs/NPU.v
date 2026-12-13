@@ -16,6 +16,14 @@
 //   funct3 = 3  RUN   ：rs1[8:0] = M（列數），rs1[16] = 多算一列「全 1」（得到每條 lane 的 ΣW），rs2 = Kw
 //                       → C[lane][m]，m = 0..M-1；若 rs1[16] = 1，C[lane][M] = Σ_k W[lane][k]
 //   funct3 = 4  READ_C：rs1 = m，rs2 = lane → 回傳 C[lane][m]
+//   funct3 = 5  READ_Q：rs1 = m，rs2 = g（0..3）→ 回傳 lane 4g..4g+3 在第 m 列 requant 後的 4 個 int8
+//                       （lane 4g 在 [7:0]）。每個值：
+//                       v = C[lane][m] + chan[lane] + (row_en ? row[m] : 0)
+//                       out = clamp(MBQM(v, mult, shift) + out_off, act_min, act_max)
+//                       MBQM 和 TFLM（gemmlowp 兩次 rounding）完全一樣
+//   funct3 = 6  SET   ：rs1[15:12] = 0 → chan[rs1[3:0]] = rs2
+//                       rs1[15:12] = 1 → row[rs1[8:0]] = rs2
+//                       rs1[15:12] = 2 → 參數 rs1[2:0]：0 mult、1 shift、2 out_off、3 act_min、4 act_max、5 row_en
 //   其他 funct3：直接回 done
 //
 // 容量：X_mem 65536 word（M*Kw ≤ 65536），W_mem 每條 lane 512 word（Kw ≤ 512，K ≤ 2048），
@@ -111,6 +119,8 @@ module NPU (
     localparam F3_LOAD_W = 3'd2;
     localparam F3_RUN    = 3'd3;
     localparam F3_READ_C = 3'd4;
+    localparam F3_READ_Q = 3'd5;
+    localparam F3_SET    = 3'd6;
 
     localparam S_IDLE   = 4'd0;
     localparam S_PREP   = 4'd1;   // 算這次 burst 讀幾個
@@ -122,6 +132,12 @@ module NPU (
     localparam S_RC1    = 4'd7;   // READ_C：C_mem 讀出中
     localparam S_RC2    = 4'd8;   // READ_C：選 lane
     localparam S_DONE   = 4'd9;
+    localparam S_Q1     = 4'd10;  // READ_Q：C_mem / row 讀出中
+    localparam S_Q2     = 4'd11;  // v = C + chan + row，左移
+    localparam S_Q3     = 4'd12;  // 32x32 乘法
+    localparam S_Q4     = 4'd13;  // 乘法管線
+    localparam S_Q5     = 4'd14;  // 取高位、RoundingDivideByPOT
+    localparam S_Q6     = 4'd15;  // + out_off、clamp、打包
 
     reg [3:0]  state;
 
@@ -161,9 +177,31 @@ module NPU (
     reg [8:0]  m1, m2, m3, m4;
     reg [2:0]  drain_cnt;
 
-    // ===================== ③ READ_C =====================
+    // ===================== ③ READ_C / READ_Q =====================
     reg [8:0]  rc_m;
     reg [3:0]  rc_lane;
+
+    // ---- requant 參數（SET 設定）----
+    reg signed [31:0] chan [0:LANES-1];   // 每條 lane 的常數：bias + x_off*ΣW + K*w_off*x_off
+    reg signed [31:0] q_mult;
+    reg        [4:0]  q_left, q_right;    // shift > 0 → 左移；否則右移 -shift
+    reg signed [31:0] q_off, q_min, q_max;
+    reg               row_en;
+    reg        [31:0] row_mem [0:511];    // 每列的常數：w_off*ΣX[m]
+    reg signed [31:0] row_q;
+    wire row_we = (state == S_IDLE) && NPU_start && (funct3_i[2:0] == F3_SET) &&
+                  (rs1_i[15:12] == 4'd1);
+    always @(posedge clk) begin
+        if (row_we) row_mem[rs1_i[8:0]] <= rs2_i;
+        row_q <= row_mem[rc_m];
+    end
+
+    reg [1:0]         q_grp;
+    reg signed [31:0] qa [0:3];   // v << left
+    reg signed [63:0] qp [0:3];   // qa * mult
+    reg signed [63:0] qp2 [0:3];
+    reg signed [31:0] qr [0:3];   // RoundingDivideByPOT 之後
+    wire [31:0] q_mask = (32'd1 << q_right) - 32'd1;
 
     // ---- 記憶體 ----
     reg [31:0] X_mem [0:65535];
@@ -217,6 +255,7 @@ module NPU (
     endgenerate
 
     // ===================== 控制 =====================
+    integer qi;
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             state <= S_IDLE;  NPU_done <= 1'b0;  NPU_out <= 32'd0;
@@ -233,6 +272,12 @@ module NPU (
             m1 <= 9'd0; m2 <= 9'd0; m3 <= 9'd0; m4 <= 9'd0;
             drain_cnt <= 3'd0;
             rc_m <= 9'd0;  rc_lane <= 4'd0;
+            q_grp <= 2'd0;  q_mult <= 32'sd0;  q_left <= 5'd0;  q_right <= 5'd0;
+            q_off <= 32'sd0;  q_min <= -32'sd128;  q_max <= 32'sd127;  row_en <= 1'b0;
+            for (qi = 0; qi < LANES; qi = qi + 1) chan[qi] <= 32'sd0;
+            for (qi = 0; qi < 4; qi = qi + 1) begin
+                qa[qi] <= 32'sd0;  qp[qi] <= 64'sd0;  qp2[qi] <= 64'sd0;  qr[qi] <= 32'sd0;
+            end
         end else begin
             NPU_done <= 1'b0;
 
@@ -278,6 +323,28 @@ module NPU (
                             rc_m         <= rs1_i[8:0];
                             rc_lane      <= rs2_i[3:0];
                             state        <= S_RC1;
+                        end
+                        F3_READ_Q: begin
+                            rc_m         <= rs1_i[8:0];
+                            q_grp        <= rs2_i[1:0];
+                            state        <= S_Q1;
+                        end
+                        F3_SET: begin
+                            if (rs1_i[15:12] == 4'd0) chan[rs1_i[3:0]] <= rs2_i;
+                            if (rs1_i[15:12] == 4'd2) begin
+                                case (rs1_i[2:0])
+                                    3'd0: q_mult <= rs2_i;
+                                    3'd1: begin   // shift：正的左移，負的右移
+                                        q_left  <= rs2_i[31] ? 5'd0 : rs2_i[4:0];
+                                        q_right <= rs2_i[31] ? (5'd0 - rs2_i[4:0]) : 5'd0;
+                                    end
+                                    3'd2: q_off  <= rs2_i;
+                                    3'd3: q_min  <= rs2_i;
+                                    3'd4: q_max  <= rs2_i;
+                                    default: row_en <= rs2_i[0];
+                                endcase
+                            end
+                            state <= S_DONE;   // row 的寫入在上面的 row_we
                         end
                         default: state <= S_DONE;
                     endcase
@@ -347,6 +414,51 @@ module NPU (
 
                 S_RC2: begin
                     NPU_out  <= c_rd[rc_lane];
+                    NPU_done <= 1'b1;
+                    state    <= S_IDLE;
+                end
+
+                // ===== READ_Q：4 條 lane 一起 requant =====
+                S_Q1: state <= S_Q2;   // 這拍結束時 c_q、row_q 讀出
+
+                S_Q2: begin
+                    for (qi = 0; qi < 4; qi = qi + 1)
+                        qa[qi] <= ($signed(c_rd[{q_grp, qi[1:0]}]) + chan[{q_grp, qi[1:0]}] +
+                                   (row_en ? row_q : 32'sd0)) <<< q_left;
+                    state <= S_Q3;
+                end
+
+                S_Q3: begin
+                    for (qi = 0; qi < 4; qi = qi + 1) qp[qi] <= qa[qi] * q_mult;
+                    state <= S_Q4;
+                end
+
+                S_Q4: begin
+                    for (qi = 0; qi < 4; qi = qi + 1) qp2[qi] <= qp[qi];
+                    state <= S_Q5;
+                end
+
+                S_Q5: begin
+                    // SaturatingRoundingDoublingHighMul = (a*m + 2^30) >> 31；RoundingDivideByPOT
+                    for (qi = 0; qi < 4; qi = qi + 1) begin : rdbp
+                        reg signed [63:0] t;
+                        reg signed [31:0] h;
+                        t = qp2[qi] + 64'sd1073741824;
+                        h = t[62:31];
+                        qr[qi] <= (h >>> q_right) +
+                                  (((h & q_mask) > ((q_mask >> 1) + {31'd0, h[31]})) ? 32'sd1 : 32'sd0);
+                    end
+                    state <= S_Q6;
+                end
+
+                S_Q6: begin
+                    for (qi = 0; qi < 4; qi = qi + 1) begin : clampq
+                        reg signed [31:0] o;
+                        o = qr[qi] + q_off;
+                        if (o < q_min) o = q_min;
+                        if (o > q_max) o = q_max;
+                        NPU_out[qi*8 +: 8] <= o[7:0];
+                    end
                     NPU_done <= 1'b1;
                     state    <= S_IDLE;
                 end

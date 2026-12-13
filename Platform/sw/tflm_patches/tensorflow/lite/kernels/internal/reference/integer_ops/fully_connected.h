@@ -20,6 +20,7 @@ limitations under the License.
 #include "tensorflow/lite/kernels/internal/common.h"
 #include "tensorflow/lite/kernels/internal/portable_tensor_utils.h"
 #include "tensorflow/lite/kernels/internal/reference/fully_connected.h"  // AAML: NPU path
+#include "fast_ops.h"  // FASTOPS_TRY (host VERIFY builds compare NPU vs reference)
 
 namespace tflite {
 namespace reference_integer_ops {
@@ -119,11 +120,10 @@ inline void FullyConnected(
     const int32_t* bias_data, const RuntimeShape& output_shape,
     int8_t* output_data) {
   // AAML final project: run on the NPU (falls through to the loop below if it can't)
-  if (reference_ops::FullyConnectedInt8Npu(params, input_shape, input_data,
-                                           filter_shape, filter_data, bias_shape,
-                                           bias_data, output_shape, output_data)) {
-    return;
-  }
+  FASTOPS_TRY("FULLY_CONNECTED(NPU)", output_data, output_shape.FlatSize(),
+              reference_ops::FullyConnectedInt8Npu(
+                  params, input_shape, input_data, filter_shape, filter_data,
+                  bias_shape, bias_data, output_shape, output_data));
   const int32_t input_offset = params.input_offset;
   const int32_t filter_offset = params.weights_offset;
   const int32_t output_offset = params.output_offset;

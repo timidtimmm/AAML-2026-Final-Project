@@ -85,6 +85,34 @@ module tb_npu;
     endtask
 
     integer t, M, K, Kw, N, lanes, n0, l, m, k, xa, wa, ones;
+    // ---- requant reference (gemmlowp form: sign-dependent nudge, truncating divide) ----
+    reg signed [31:0] q_mult, q_shift, q_off, q_min, q_max;
+    reg signed [31:0] chanv [0:15];
+    reg signed [31:0] rowv [0:511];
+    reg               q_rowen;
+    integer           g, j, sumc [0:15][0:511];
+    function automatic signed [7:0] ref_q(input signed [31:0] v);
+        reg signed [31:0] a, h, res, o;
+        reg signed [63:0] ab, nudge;
+        integer left, right;
+        reg [31:0] mask, rem, thr;
+        begin
+            left  = q_shift > 0 ? q_shift : 0;
+            right = q_shift > 0 ? 0 : -q_shift;
+            a = v * (32'sd1 <<< left);
+            ab = a * q_mult;
+            nudge = (ab >= 0) ? 64'sd1073741824 : (64'sd1 - 64'sd1073741824);
+            h = (ab + nudge) / 64'sd2147483648;
+            mask = (32'd1 << right) - 1;
+            rem = h & mask;
+            thr = (mask >> 1) + (h < 0 ? 1 : 0);
+            res = (h >>> right) + ((rem > thr) ? 1 : 0);
+            o = res + q_off;
+            if (o < q_min) o = q_min;
+            if (o > q_max) o = q_max;
+            ref_q = o[7:0];
+        end
+    endfunction
     integer s, sum, sumw;
     reg [31:0] r;
     integer run_cycles;
@@ -125,6 +153,7 @@ module tb_npu;
                         sum = 0;
                         for (k = 0; k < K; k = k + 1)
                             sum = sum + $signed(mem[xa + m * K + k]) * $signed(mem[wa + (n0 + l) * K + k]);
+                        sumc[l][m] = sum;
                         npu_op(4, m, l, r);
                         if ($signed(r) !== sum) begin
                             if (errors < 10) $display("ERROR t=%0d n=%0d m=%0d: got %0d exp %0d", t, n0 + l, m, $signed(r), sum);
@@ -141,6 +170,39 @@ module tb_npu;
                         end
                     end
                 end
+                // ---- READ_Q：隨機 requant 參數 ----
+                q_mult  = 32'sh40000000 + ($random & 32'h3fffffff);
+                q_shift = (t % 5 == 0) ? ($random & 3) : -(($random & 32'h7fffffff) % 32);
+                q_off   = ($random % 128);
+                q_min   = (t % 4 == 0) ? 0 : -128;
+                q_max   = 127;
+                q_rowen = $random & 1;
+                npu_op(6, 32'h2000, q_mult, r);
+                npu_op(6, 32'h2001, q_shift, r);
+                npu_op(6, 32'h2002, q_off, r);
+                npu_op(6, 32'h2003, q_min, r);
+                npu_op(6, 32'h2004, q_max, r);
+                npu_op(6, 32'h2005, q_rowen, r);
+                for (l = 0; l < 16; l = l + 1) begin
+                    chanv[l] = $random % (1 << 22);
+                    npu_op(6, l, chanv[l], r);
+                end
+                if (q_rowen) for (m = 0; m < M; m = m + 1) begin
+                    rowv[m] = $random % (1 << 20);
+                    npu_op(6, 32'h1000 | m, rowv[m], r);
+                end
+                for (m = 0; m < M; m = m + 1)
+                    for (g = 0; g < 4; g = g + 1)
+                        if (4 * g < lanes) begin
+                            npu_op(5, m, g, r);
+                            for (j = 0; j < 4; j = j + 1)
+                                if (4 * g + j < lanes &&
+                                    $signed(r[j*8 +: 8]) !== ref_q(sumc[4*g+j][m] + chanv[4*g+j] + (q_rowen ? rowv[m] : 0))) begin
+                                    if (errors < 10) $display("ERROR READ_Q t=%0d m=%0d lane=%0d got %0d exp %0d", t, m, 4*g+j,
+                                        $signed(r[j*8 +: 8]), ref_q(sumc[4*g+j][m] + chanv[4*g+j] + (q_rowen ? rowv[m] : 0)));
+                                    errors = errors + 1;
+                                end
+                        end
             end
             $display("test %0d: M=%0d K=%0d N=%0d ones=%0d run=%0d cycles (ideal %0d)  errors=%0d",
                      t, M, K, N, ones, run_cycles, (M + ones) * Kw, errors);

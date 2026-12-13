@@ -61,18 +61,14 @@ inline int8_t Clamp8(int32_t v, int32_t lo, int32_t hi) {
 // ---------------------------------------------------------------------------
 // Broadcast walker: output in row-major order, inputs by NdArrayDesc strides
 // (stride 0 = broadcast). Inner loop is specialised on the inner strides.
+// `f` is copied into a local so its captured values stay in registers (int8
+// stores may alias anything, which otherwise forces reloads every element).
 // ---------------------------------------------------------------------------
 template <typename F>
-inline bool Broadcast(const tflite::RuntimeShape& s1, const int8_t* a,
-                      const tflite::RuntimeShape& s2, const int8_t* b,
-                      const tflite::RuntimeShape& so, int8_t* out, F f) {
-  constexpr int N = 5;
-  if (s1.DimensionsCount() > N || s2.DimensionsCount() > N ||
-      so.DimensionsCount() > N)
-    return false;
-  tflite::NdArrayDesc<N> d1, d2;
-  tflite::NdArrayDescsForElementwiseBroadcast(s1, s2, &d1, &d2);
-  const tflite::RuntimeShape eo = tflite::RuntimeShape::ExtendedShape(N, so);
+inline void Walk(const tflite::NdArrayDesc<5>& d1, const int8_t* a,
+                 const tflite::NdArrayDesc<5>& d2, const int8_t* b,
+                 const tflite::RuntimeShape& eo, int8_t* out, const F& f_in) {
+  const F f = f_in;
   const int n4 = eo.Dims(4);
   const int t1 = d1.strides[4], t2 = d2.strides[4];
   for (int i0 = 0; i0 < eo.Dims(0); ++i0)
@@ -96,6 +92,67 @@ inline bool Broadcast(const tflite::RuntimeShape& s1, const int8_t* a,
           }
           out += n4;
         }
+}
+
+// Lookup tables for the "one operand has few distinct values" case
+// (attention: x*scalar, x+scalar, x+mask[col]): one 256-entry table per
+// distinct value of the smaller operand, filled with f itself, so the result
+// is identical; each element is then a single table lookup.
+struct LutStore {
+  int8_t table[256][256];
+  int16_t slot[256];   // value + 128 -> table index, -1 = none
+};
+inline LutStore& Luts() {
+  static LutStore s;   // .bss, no constructor needed
+  return s;
+}
+
+template <typename F>
+inline bool Broadcast(const tflite::RuntimeShape& s1, const int8_t* a,
+                      const tflite::RuntimeShape& s2, const int8_t* b,
+                      const tflite::RuntimeShape& so, int8_t* out, const F& f) {
+  constexpr int N = 5;
+  if (s1.DimensionsCount() > N || s2.DimensionsCount() > N ||
+      so.DimensionsCount() > N)
+    return false;
+  tflite::NdArrayDesc<N> d1, d2;
+  tflite::NdArrayDescsForElementwiseBroadcast(s1, s2, &d1, &d2);
+  const tflite::RuntimeShape eo = tflite::RuntimeShape::ExtendedShape(N, so);
+
+  const int total = eo.FlatSize();
+  const int n1 = s1.FlatSize(), n2 = s2.FlatSize();
+  const bool small_is_b = n2 <= n1;
+  const int8_t* sm = small_is_b ? b : a;
+  const int n_small = small_is_b ? n2 : n1;
+  if ((long)n_small * 512 <= (long)total * 8) {   // cheap pre-check before scanning
+    LutStore& L = Luts();
+    for (int v = 0; v < 256; ++v) L.slot[v] = -1;
+    int distinct = 0;
+    for (int i = 0; i < n_small && (long)distinct * 512 <= total; ++i)
+      if (L.slot[sm[i] + 128] < 0) L.slot[sm[i] + 128] = (int16_t)distinct++;
+    if ((long)distinct * 512 <= total) {
+      for (int v = 0; v < 256; ++v) {
+        const int k = L.slot[v];
+        if (k < 0) continue;
+        const int8_t vs = (int8_t)(v - 128);
+        for (int x = -128; x < 128; ++x)
+          L.table[k][x + 128] = small_is_b ? f((int8_t)x, vs) : f(vs, (int8_t)x);
+      }
+      const int16_t* slot = L.slot + 128;
+      int8_t(*tab)[256] = L.table;
+      if (small_is_b) {
+        Walk(d1, a, d2, b, eo, out, [=](int8_t x, int8_t y) -> int8_t {
+          return tab[slot[y]][x + 128];
+        });
+      } else {
+        Walk(d1, a, d2, b, eo, out, [=](int8_t x, int8_t y) -> int8_t {
+          return tab[slot[x]][y + 128];
+        });
+      }
+      return true;
+    }
+  }
+  Walk(d1, a, d2, b, eo, out, f);
   return true;
 }
 
@@ -133,15 +190,15 @@ inline bool Scaled(ScaledKind kind, const tflite::ArithmeticParams& p,
   const int32_t* t2 = t.t2 + 128;
   switch (kind) {
     case kAdd:
-      return Broadcast(s1, a, s2, b, so, out, [&](int8_t x, int8_t y) {
+      return Broadcast(s1, a, s2, b, so, out, [=](int8_t x, int8_t y) -> int8_t {
         return Clamp8(rq(t1[x] + t2[y]) + off, lo, hi);
       });
     case kSub:
-      return Broadcast(s1, a, s2, b, so, out, [&](int8_t x, int8_t y) {
+      return Broadcast(s1, a, s2, b, so, out, [=](int8_t x, int8_t y) -> int8_t {
         return Clamp8(rq(t1[x] - t2[y]) + off, lo, hi);
       });
     default:
-      return Broadcast(s1, a, s2, b, so, out, [&](int8_t x, int8_t y) {
+      return Broadcast(s1, a, s2, b, so, out, [=](int8_t x, int8_t y) -> int8_t {
         const int32_t d = t1[x] - t2[y];
         return Clamp8(rq(d * d) + off, lo, hi);
       });
@@ -157,7 +214,7 @@ inline bool Mul(const tflite::ArithmeticParams& p,
   const int32_t o1 = p.input1_offset, o2 = p.input2_offset;
   const int32_t off = p.output_offset;
   const int32_t lo = p.quantized_activation_min, hi = p.quantized_activation_max;
-  return Broadcast(s1, a, s2, b, so, out, [&](int8_t x, int8_t y) {
+  return Broadcast(s1, a, s2, b, so, out, [=](int8_t x, int8_t y) -> int8_t {
     return Clamp8(rq((x + o1) * (y + o2)) + off, lo, hi);
   });
 }

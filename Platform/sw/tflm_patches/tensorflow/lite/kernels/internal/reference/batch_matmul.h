@@ -23,6 +23,7 @@ limitations under the License.
 #include "tensorflow/lite/kernels/internal/portable_tensor_utils.h"
 #include "tensorflow/lite/kernels/internal/types.h"
 #include "npu_gemm.h"  // AAML final project: NPU GEMM driver
+#include "fast_ops.h"  // FASTOPS_VERIFY
 
 #include <type_traits>
 
@@ -253,15 +254,22 @@ inline void BatchMatMul(const FullyConnectedParams& params,
         // AAML final project: int8 on the NPU.
         //   out[j][i] = sum_k (lhs[i][k] + filter_offset) * (rhs[j][k] + input_offset)
         //   -> W = lhs (N = lhs_rows), X = rhs (M = rhs_cols), out[m * N + n]
-        if (std::is_same<T, int8_t>::value &&
+        const bool npu_done =
+            std::is_same<T, int8_t>::value &&
             npu_gemm_s8(reinterpret_cast<const int8_t*>(lhs_ptr2), lhs_rows,
                         reinterpret_cast<const int8_t*>(rhs_ptr2), rhs_cols,
                         accum_depth, filter_offset, input_offset, nullptr,
                         output_multiplier, output_shift, output_offset,
                         output_activation_min, output_activation_max,
-                        reinterpret_cast<int8_t*>(out_ptr))) {
-          continue;
-        }
+                        reinterpret_cast<int8_t*>(out_ptr));
+#if FASTOPS_VERIFY
+        // host check: keep the NPU result, recompute with the reference below
+        fastops::VerifyGuard npu_guard("BATCH_MATMUL(NPU)", out_ptr,
+                                       sizeof(T) * lhs_rows * rhs_cols);
+        if (npu_done) npu_guard.arm();
+#else
+        if (npu_done) continue;
+#endif
 
         for (int j = 0; j < rhs_cols; ++j) {
           for (int i = 0; i < lhs_rows; ++i) {

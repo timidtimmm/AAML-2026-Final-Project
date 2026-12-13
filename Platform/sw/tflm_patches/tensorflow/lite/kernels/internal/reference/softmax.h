@@ -120,12 +120,19 @@ inline bool SoftmaxInt8Fast(const SoftmaxParams& params,
     const FixedPoint0 shifted_scale = FixedPoint0::FromRaw(GetReciprocal(
         sum_of_exps.raw(), kAccumulationIntegerBits, &num_bits_over_unit));
     const int exponent = num_bits_over_unit + 31 - 8;
+    // gemmlowp SaturatingRoundingDoublingHighMul(scale, e) and
+    // RoundingDivideByPOT(., exponent), written out (same results; the
+    // saturating case needs scale == e == INT32_MIN, impossible for e >= 0).
+    const int64_t scale64 = shifted_scale.raw();
+    const int32_t mask = (int32_t)((1u << exponent) - 1u);
+    const int32_t half = mask >> 1;
 
     for (int c = 0; c < depth; ++c) {
       const int d = max_in_row - in[c];
       if (d < n_valid) {
-        const int32_t unsat_output = gemmlowp::RoundingDivideByPOT(
-            (shifted_scale * FixedPoint0::FromRaw(exp_raw[d])).raw(), exponent);
+        const int32_t h = (int32_t)((scale64 * exp_raw[d] + (1LL << 30)) >> 31);
+        const int32_t unsat_output =
+            (h >> exponent) + ((h & mask) > half + (h < 0 ? 1 : 0) ? 1 : 0);
         int32_t v = unsat_output - 128;
         if (v > 127) v = 127;
         if (v < -128) v = -128;
