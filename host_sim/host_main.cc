@@ -106,6 +106,7 @@ int main(int argc, char** argv) {
     }
 #if FASTOPS_VERIFY
     printf("verified fast-kernel calls: %ld\n", fastops::VerifiedCalls());
+    printf("bucketed requant tables built: %ld, avg buckets %ld\n", fastops::MonoStats()[0], fastops::MonoStats()[1] / (fastops::MonoStats()[0] ? fastops::MonoStats()[0] : 1));
 #endif
     return 0;
   }
@@ -129,6 +130,7 @@ int main(int argc, char** argv) {
   npu_model_report();
 #if FASTOPS_VERIFY
   printf("verified fast-kernel calls: %ld\n", fastops::VerifiedCalls());
+  printf("bucketed requant tables built: %ld, avg buckets %ld\n", fastops::MonoStats()[0], fastops::MonoStats()[1] / (fastops::MonoStats()[0] ? fastops::MonoStats()[0] : 1));
 #endif
   return 0;
 }

@@ -16,6 +16,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "npu_hw.h"
 #include "tensorflow/lite/kernels/internal/common.h"
 #include "tensorflow/lite/kernels/internal/types.h"
 
@@ -56,6 +57,86 @@ inline int8_t Clamp8(int32_t v, int32_t lo, int32_t hi) {
   if (v < lo) v = lo;
   if (v > hi) v = hi;
   return (int8_t)v;
+}
+
+// ---------------------------------------------------------------------------
+// g(s) = clamp(MBQM(s) + off, lo, hi) without a multiply, exactly.
+// g is non-decreasing in s and takes at most 256 values. Find the thresholds
+// T_o = min{s : g(s) >= o}; if consecutive thresholds are at least 2^k apart,
+// a bucket of width 2^k holds at most one threshold, so
+//   g(s) = base[b] + (s >= thr[b]),   b = (s - smin) >> k.
+// base / thr are filled by evaluating g itself. Any case that cannot be
+// guaranteed (a jump of 2+ output steps, too many buckets, possible overflow
+// of the left shift) returns false and the caller keeps the plain formula.
+// ---------------------------------------------------------------------------
+#if FASTOPS_VERIFY
+inline long* MonoStats() { static long n[2]; return n; }   // tables built (host stats)
+#endif
+struct MonoRequant {
+  static constexpr int kMaxBuckets = 4096;
+  int32_t smin = 0;
+  int k = 0;
+  int8_t base[kMaxBuckets];
+  int32_t thr[kMaxBuckets];
+
+  inline int8_t operator()(int32_t s) const {
+    const uint32_t b = (uint32_t)(s - smin) >> k;
+    return (int8_t)(base[b] + (s >= thr[b] ? 1 : 0));
+  }
+
+  bool Build(const Requant& rq, int32_t off, int32_t lo, int32_t hi,
+             int64_t s_lo, int64_t s_hi) {
+    if (s_lo > s_hi || s_lo < INT32_MIN || s_hi > INT32_MAX) return false;
+    if (rq.left > 0) {   // s << left must not wrap (keeps g monotonic)
+      const int64_t lim = (int64_t)1 << (31 - rq.left);
+      if (s_lo < -lim || s_hi >= lim) return false;
+    }
+    auto g = [&](int64_t v) -> int32_t {
+      int32_t o = rq((int32_t)v) + off;
+      return o < lo ? lo : (o > hi ? hi : o);
+    };
+    // thresholds, in increasing order
+    int64_t T[256];
+    int nT = 0;
+    int64_t from = s_lo;
+    const int32_t g_lo = g(s_lo), g_hi = g(s_hi);
+    for (int32_t o = g_lo + 1; o <= g_hi; ++o) {
+      int64_t a = from, b = s_hi;   // g(b) >= o
+      while (a < b) {
+        const int64_t mid = a + ((b - a) >> 1);
+        if (g(mid) >= o) b = mid; else a = mid + 1;
+      }
+      if (nT > 0 && a == T[nT - 1]) return false;   // output jumps by 2+
+      T[nT++] = a;
+      from = a;
+    }
+    int64_t gap = s_hi - s_lo + 1;
+    for (int i = 1; i < nT; ++i)
+      if (T[i] - T[i - 1] < gap) gap = T[i] - T[i - 1];
+    int kk = 0;
+    while (kk < 30 && ((int64_t)2 << kk) <= gap) ++kk;   // 2^kk <= gap
+    const int64_t nb = ((s_hi - s_lo) >> kk) + 1;
+    if (nb > kMaxBuckets) return false;
+#if FASTOPS_VERIFY
+    MonoStats()[0]++;
+    MonoStats()[1] += nb;
+#endif
+    smin = (int32_t)s_lo;
+    k = kk;
+    int t = 0;
+    for (int64_t bk = 0; bk < nb; ++bk) {
+      const int64_t start = s_lo + (bk << kk);
+      const int64_t end = start + ((int64_t)1 << kk);   // exclusive
+      base[bk] = (int8_t)g(start);
+      while (t < nT && T[t] <= start) ++t;
+      thr[bk] = (t < nT && T[t] < end) ? (int32_t)T[t] : INT32_MAX;
+    }
+    return true;
+  }
+};
+inline MonoRequant& Mono() {
+  static MonoRequant m;   // .bss, no constructor needed
+  return m;
 }
 
 // ---------------------------------------------------------------------------
@@ -157,6 +238,112 @@ inline bool Broadcast(const tflite::RuntimeShape& s1, const int8_t* a,
 }
 
 // ---------------------------------------------------------------------------
+// Element-wise ops on the NPU's VEC unit. Output element e reads
+//   a[(e / Ha) % Pa] and b[(e / Hb) % Pb]
+// which covers every broadcast in this model (same shape, scalar, attention
+// mask [125], per-row [125,1], per-column [512]). The NPU looks the bytes up in
+// two 256-entry int32 tables (filled here with the reference formula),
+// combines them (+, -, *, (.-.)^2) and requantizes exactly like
+// MultiplyByQuantizedMultiplier; the CPU only stores 4 results per instruction.
+// ---------------------------------------------------------------------------
+// operand index == (e / H) % P, with the operand's elements contiguous?
+inline bool VecPattern(const tflite::NdArrayDesc<5>& d,
+                       const tflite::RuntimeShape& eo, int* H, int* P) {
+  int lo = -1, hi = -1;
+  for (int i = 0; i < 5; ++i)
+    if (d.strides[i] != 0 && eo.Dims(i) > 1) {
+      if (lo < 0) lo = i;
+      hi = i;
+    }
+  if (lo < 0) { *H = 1; *P = 1; return true; }   // scalar
+  int expect = 1;
+  for (int i = hi; i >= lo; --i) {
+    if (eo.Dims(i) == 1) continue;
+    if (d.strides[i] != expect) return false;
+    expect *= eo.Dims(i);
+  }
+  int h = 1;
+  for (int i = hi + 1; i < 5; ++i) h *= eo.Dims(i);
+  *H = h;
+  *P = expect;
+  return true;
+}
+
+struct VecScratch {
+  alignas(32) int8_t a[131072];   // X_mem holds 128 KiB of A for VEC
+  alignas(32) int8_t b[65536];    // B_mem
+};
+inline VecScratch& VecBuf() {
+  static VecScratch v;   // .bss, no constructor needed
+  return v;
+}
+
+// kind: 0 add, 1 sub, 2 mul, 3 squared difference. t1/t2: 256 entries, [v + 128]
+inline bool Vec(int kind, const int32_t* t1, const int32_t* t2, int32_t mult,
+                int shift, int32_t off, int32_t lo, int32_t hi,
+                const tflite::RuntimeShape& s1, const int8_t* a,
+                const tflite::RuntimeShape& s2, const int8_t* b,
+                const tflite::RuntimeShape& so, int8_t* out) {
+  constexpr int N = 5;
+  if (s1.DimensionsCount() > N || s2.DimensionsCount() > N ||
+      so.DimensionsCount() > N)
+    return false;
+  tflite::NdArrayDesc<N> d1, d2;
+  tflite::NdArrayDescsForElementwiseBroadcast(s1, s2, &d1, &d2);
+  const tflite::RuntimeShape eo = tflite::RuntimeShape::ExtendedShape(N, so);
+  const int n = eo.FlatSize();
+  if (n < 4096) return false;   // small ops: setup would cost more than it saves
+  int Ha, Pa, Hb, Pb;
+  if (!VecPattern(d1, eo, &Ha, &Pa) || !VecPattern(d2, eo, &Hb, &Pb)) return false;
+  if (Pa > 131072 || Pb > 65536 || Ha > 131071 || Hb > 131071) return false;
+
+  using namespace npu_hw;
+  const int8_t* pa = a;
+  const int8_t* pb = b;
+  if ((uintptr_t)a & 3) { memcpy(VecBuf().a, a, Pa); pa = VecBuf().a; }
+  if ((uintptr_t)b & 3) { memcpy(VecBuf().b, b, Pb); pb = VecBuf().b; }
+  clean_range(pa, Pa);
+  clean_range(pb, Pb);
+
+  op(NPU_SET, 0x2000, (uint32_t)mult);
+  op(NPU_SET, 0x2001, (uint32_t)shift);
+  op(NPU_SET, 0x2002, (uint32_t)off);
+  op(NPU_SET, 0x2003, (uint32_t)lo);
+  op(NPU_SET, 0x2004, (uint32_t)hi);
+  for (int v = 0; v < 256; ++v) {
+    op(NPU_SET, 0x3000u | (uint32_t)v, (uint32_t)t1[v]);
+    op(NPU_SET, 0x4000u | (uint32_t)v, (uint32_t)t2[v]);
+  }
+  op(NPU_SET, 0x5000, (uint32_t)kind);
+  op(NPU_SET, 0x5001, (uint32_t)Ha);
+  op(NPU_SET, 0x5002, (uint32_t)Pa);
+  op(NPU_SET, 0x5003, (uint32_t)Hb);
+  op(NPU_SET, 0x5004, (uint32_t)Pb);
+  op(NPU_LOAD_X, after_mem_idle(pa, (uintptr_t)pa), (uintptr_t)((Pa + 3) / 4));
+  op(NPU_LOAD_X, (uintptr_t)pb, (uintptr_t)((Pb + 3) / 4) | 0x80000000u);
+  op(NPU_VEC, 0, 0);
+
+  int e = 0;
+  if (((uintptr_t)out & 3) == 0) {
+    uint32_t* o = reinterpret_cast<uint32_t*>(out);
+    for (; e + 4 <= n; e += 4) *o++ = op(NPU_VEC, 1, 0);
+  } else {
+    for (; e + 4 <= n; e += 4) {
+      const uint32_t w = op(NPU_VEC, 1, 0);
+      out[e] = (int8_t)w;
+      out[e + 1] = (int8_t)(w >> 8);
+      out[e + 2] = (int8_t)(w >> 16);
+      out[e + 3] = (int8_t)(w >> 24);
+    }
+  }
+  if (e < n) {
+    const uint32_t w = op(NPU_VEC, 1, 0);
+    for (int j = 0; e + j < n; ++j) out[e + j] = (int8_t)(w >> (8 * j));
+  }
+  return true;
+}
+
+// ---------------------------------------------------------------------------
 // ADD / SUB / SQUARED_DIFFERENCE share one structure: each input is scaled on
 // its own (a 256-entry table built with the reference formula), the two are
 // combined, then one output requantization.
@@ -186,8 +373,47 @@ inline bool Scaled(ScaledKind kind, const tflite::ArithmeticParams& p,
   const Requant rq(p.output_multiplier, p.output_shift);
   const int32_t off = p.output_offset;
   const int32_t lo = p.quantized_activation_min, hi = p.quantized_activation_max;
+  if (Vec(kind == kAdd ? 0 : (kind == kSub ? 1 : 3), t.t1, t.t2,
+          p.output_multiplier, p.output_shift, off, lo, hi, s1, a, s2, b, so, out))
+    return true;
   const int32_t* t1 = t.t1 + 128;
   const int32_t* t2 = t.t2 + 128;
+
+  // range of the value that gets requantized
+  int64_t mn1 = t1[-128], mx1 = mn1, mn2 = t2[-128], mx2 = mn2;
+  for (int v = -128; v < 128; ++v) {
+    if (t1[v] < mn1) mn1 = t1[v];
+    if (t1[v] > mx1) mx1 = t1[v];
+    if (t2[v] < mn2) mn2 = t2[v];
+    if (t2[v] > mx2) mx2 = t2[v];
+  }
+  int64_t s_lo, s_hi;
+  if (kind == kAdd) { s_lo = mn1 + mn2; s_hi = mx1 + mx2; }
+  else if (kind == kSub) { s_lo = mn1 - mx2; s_hi = mx1 - mn2; }
+  else {
+    const int64_t dmax = (mx1 - mn2 > mx2 - mn1) ? mx1 - mn2 : mx2 - mn1;
+    s_lo = 0; s_hi = dmax * dmax;
+  }
+  const bool big = so.FlatSize() >= 16384;
+  MonoRequant& mq = Mono();
+  if (big && kind != kSquaredDiff && mq.Build(rq, off, lo, hi, s_lo, s_hi)) {
+    // copy the table description into the lambda (registers, not memory)
+    const int32_t smin = mq.smin;
+    const int k = mq.k;
+    const int8_t* base = mq.base;
+    const int32_t* thr = mq.thr;
+    if (kind == kAdd)
+      return Broadcast(s1, a, s2, b, so, out, [=](int8_t x, int8_t y) -> int8_t {
+        const int32_t v = t1[x] + t2[y];
+        const uint32_t i = (uint32_t)(v - smin) >> k;
+        return (int8_t)(base[i] + (v >= thr[i] ? 1 : 0));
+      });
+    return Broadcast(s1, a, s2, b, so, out, [=](int8_t x, int8_t y) -> int8_t {
+      const int32_t v = t1[x] - t2[y];
+      const uint32_t i = (uint32_t)(v - smin) >> k;
+      return (int8_t)(base[i] + (v >= thr[i] ? 1 : 0));
+    });
+  }
   switch (kind) {
     case kAdd:
       return Broadcast(s1, a, s2, b, so, out, [=](int8_t x, int8_t y) -> int8_t {
@@ -214,6 +440,33 @@ inline bool Mul(const tflite::ArithmeticParams& p,
   const int32_t o1 = p.input1_offset, o2 = p.input2_offset;
   const int32_t off = p.output_offset;
   const int32_t lo = p.quantized_activation_min, hi = p.quantized_activation_max;
+  {
+    int32_t m1[256], m2[256];
+    for (int v = 0; v < 256; ++v) { m1[v] = v - 128 + o1; m2[v] = v - 128 + o2; }
+    if (Vec(2, m1, m2, p.output_multiplier, p.output_shift, off, lo, hi, s1, a, s2,
+            b, so, out))
+      return true;
+  }
+  // product range: corners of [-128+o1, 127+o1] x [-128+o2, 127+o2]
+  const int64_t a0 = -128 + o1, a1 = 127 + o1, b0 = -128 + o2, b1 = 127 + o2;
+  int64_t c[4] = {a0 * b0, a0 * b1, a1 * b0, a1 * b1};
+  int64_t s_lo = c[0], s_hi = c[0];
+  for (int i = 1; i < 4; ++i) {
+    if (c[i] < s_lo) s_lo = c[i];
+    if (c[i] > s_hi) s_hi = c[i];
+  }
+  MonoRequant& mq = Mono();
+  if (so.FlatSize() >= 16384 && mq.Build(rq, off, lo, hi, s_lo, s_hi)) {
+    const int32_t smin = mq.smin;
+    const int k = mq.k;
+    const int8_t* base = mq.base;
+    const int32_t* thr = mq.thr;
+    return Broadcast(s1, a, s2, b, so, out, [=](int8_t x, int8_t y) -> int8_t {
+      const int32_t v = (x + o1) * (y + o2);
+      const uint32_t i = (uint32_t)(v - smin) >> k;
+      return (int8_t)(base[i] + (v >= thr[i] ? 1 : 0));
+    });
+  }
   return Broadcast(s1, a, s2, b, so, out, [=](int8_t x, int8_t y) -> int8_t {
     return Clamp8(rq((x + o1) * (y + o2)) + off, lo, hi);
   });

@@ -10,7 +10,9 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <algorithm>
 #include <deque>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -71,6 +73,29 @@ int main(int argc, char** argv) {
   if (getenv("SIM_GAP")) gap_pct = atoi(getenv("SIM_GAP"));
   if (getenv("SIM_SEED")) rng = atoi(getenv("SIM_SEED"));
   fprintf(stderr, "[sim] DDR latency %d..%d, rvalid gap %d%%\n", lat_min, lat_max, gap_pct);
+  // Sampling profiler: SIM_PROF=<file from `nm -n -C --defined-only main.elf`>.
+  // Samples the last retired PC every 16 cycles between "Running inference..."
+  // and "Inference complete.", prints cycles per function, then stops.
+  std::vector<std::pair<uint32_t, std::string>> syms;
+  if (getenv("SIM_PROF")) {
+    FILE* sf = fopen(getenv("SIM_PROF"), "r");
+    char line[4096];
+    while (sf && fgets(line, sizeof line, sf)) {
+      unsigned a;
+      char type;
+      int off = 0;
+      if (sscanf(line, "%x %c %n", &a, &type, &off) >= 2 && strchr("tTwW", type)) {
+        std::string name(line + off);
+        while (!name.empty() && (name.back() == '\n' || name.back() == '\r')) name.pop_back();
+        syms.push_back({a, name.substr(0, 110)});
+      }
+    }
+    if (sf) fclose(sf);
+    fprintf(stderr, "[sim] profiler: %zu symbols\n", syms.size());
+  }
+  std::map<std::string, uint64_t> prof;
+  bool prof_on = false;
+  size_t prof_scan = 0;
   Verilated::commandArgs(argc, argv);
   Vsim_top* t = new Vsim_top;
 
@@ -92,6 +117,7 @@ int main(int argc, char** argv) {
   uint32_t ring[RING];
   int ring_pos = 0;
   uint64_t last_retire = 0, retired = 0;
+  uint32_t last_pc = 0;
 
   t->clk = 0;
   t->rst_n = 0;
@@ -234,8 +260,32 @@ int main(int argc, char** argv) {
       keys.erase(0, 1);
     }
 
+    // ---- sampling profiler ----
+    if (!syms.empty()) {
+      if (!prof_on && tx.find("Running inference", prof_scan) != std::string::npos) {
+        prof_on = true;
+        prof_scan = tx.size();
+      }
+      if (prof_on && (cyc & 15) == 0 && last_pc) {
+        auto it = std::upper_bound(syms.begin(), syms.end(), std::make_pair(last_pc, std::string("\xff")));
+        prof[it == syms.begin() ? std::string("?") : std::prev(it)->second] += 16;
+      }
+      if (prof_on && tx.find("Inference complete", prof_scan) != std::string::npos) {
+        std::vector<std::pair<uint64_t, std::string>> v;
+        uint64_t total = 0;
+        for (auto& kv : prof) { v.push_back({kv.second, kv.first}); total += kv.second; }
+        std::sort(v.rbegin(), v.rend());
+        fprintf(stderr, "\n[sim] ==== profile: %.1fM cycles ====\n", total / 1e6);
+        for (size_t k = 0; k < v.size() && k < 45; ++k)
+          fprintf(stderr, "%7.2fM %5.1f%%  %s\n", v[k].first / 1e6, 100.0 * v[k].first / total,
+                  v[k].second.c_str());
+        break;
+      }
+    }
+
     // ---- retire trace / stall detection ----
     if (retire) {
+      last_pc = ex_pc;
       ring[ring_pos++ % RING] = ex_pc;
       last_retire = cyc;
       retired++;

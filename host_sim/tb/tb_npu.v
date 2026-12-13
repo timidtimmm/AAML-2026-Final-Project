@@ -207,6 +207,70 @@ module tb_npu;
             $display("test %0d: M=%0d K=%0d N=%0d ones=%0d run=%0d cycles (ideal %0d)  errors=%0d",
                      t, M, K, N, ones, run_cycles, (M + ones) * Kw, errors);
         end
+        // ================= VEC：逐元素運算 =================
+        begin : vec_tests
+            integer vt, n, Ha, Pa, Hb, Pb, kind, e, ia, ib, ta, tb2, sv, nw, aa, bb, vchk;
+            reg signed [31:0] tab1 [0:255];
+            reg signed [31:0] tab2 [0:255];
+            reg signed [7:0]  av, bv, expv;
+            vchk = 0;
+            for (vt = 0; vt < 16; vt = vt + 1) begin
+                kind = vt % 4;
+                case (vt / 4)
+                    0: begin n = 2048; Ha = 1;   Pa = n;  Hb = 1;   Pb = n;  end   // 同形狀
+                    1: begin n = 1500; Ha = 1;   Pa = n;  Hb = 1;   Pb = 1;  end   // b 是純量
+                    2: begin n = 1250; Ha = 1;   Pa = n;  Hb = 1;   Pb = 125; end  // mask：每列 125
+                    default: begin n = 1536; Ha = 512; Pa = 3; Hb = 1; Pb = 512; end // a 每列常數、b 週期 512
+                endcase
+                aa = 4096 * 2;  bb = 4096 * 6;      // A、B 在 DDR 的位置
+                for (e = 0; e < Pa; e = e + 1) mem[aa + e] = $random;
+                for (e = 0; e < Pb; e = e + 1) mem[bb + e] = $random;
+                // 參數
+                q_mult  = 32'sh40000000 + ($random & 32'h3fffffff);
+                q_shift = (kind == 2) ? -(($random & 32'h7fffffff) % 8) : -(10 + (($random & 32'h7fffffff) % 20));
+                q_off   = ($random % 128);
+                q_min   = -128;  q_max = 127;
+                npu_op(6, 32'h2000, q_mult, r);  npu_op(6, 32'h2001, q_shift, r);
+                npu_op(6, 32'h2002, q_off, r);   npu_op(6, 32'h2003, q_min, r);
+                npu_op(6, 32'h2004, q_max, r);
+                for (e = 0; e < 256; e = e + 1) begin
+                    if (kind == 2) begin tab1[e] = (e - 128) + ($random % 128); tab2[e] = (e - 128) + ($random % 128); end
+                    else begin tab1[e] = $random % (1 << 26); tab2[e] = $random % (1 << 26); end
+                    if (kind == 3) begin tab1[e] = tab1[e] % (1 << 14); tab2[e] = tab2[e] % (1 << 14); end
+                    npu_op(6, 32'h3000 | e, tab1[e], r);
+                    npu_op(6, 32'h4000 | e, tab2[e], r);
+                end
+                npu_op(6, 32'h5000, kind, r);
+                npu_op(6, 32'h5001, Ha, r);  npu_op(6, 32'h5002, Pa, r);
+                npu_op(6, 32'h5003, Hb, r);  npu_op(6, 32'h5004, Pb, r);
+                npu_op(1, aa, (Pa + 3) / 4, r);                 // A → X_mem
+                npu_op(1, bb, ((Pb + 3) / 4) | 32'h80000000, r);  // B → B_mem
+                npu_op(7, 0, 0, r);                             // 從頭開始
+                nw = (n + 3) / 4;
+                for (e = 0; e < n; e = e + 1) begin
+                    if (e % 4 == 0) npu_op(7, 1, 0, r);
+                    ia = (e / Ha) % Pa;  ib = (e / Hb) % Pb;
+                    av = mem[aa + ia];  bv = mem[bb + ib];
+                    ta = tab1[av + 128];  tb2 = tab2[bv + 128];
+                    case (kind)
+                        0: sv = ta + tb2;
+                        1: sv = ta - tb2;
+                        2: sv = ta * tb2;
+                        default: sv = (ta - tb2) * (ta - tb2);
+                    endcase
+                    expv = ref_q(sv);
+                    vchk = vchk + 1;
+                    if ($signed(r[(e%4)*8 +: 8]) !== expv) begin
+                        if (errors < 10) $display("ERROR VEC t=%0d kind=%0d e=%0d got %0d exp %0d", vt, kind, e,
+                                                  $signed(r[(e%4)*8 +: 8]), expv);
+                        errors = errors + 1;
+                    end
+                end
+                $display("vec test %0d: kind=%0d n=%0d Ha=%0d Pa=%0d Hb=%0d Pb=%0d last VEC read %0d cycles errors=%0d",
+                         vt, kind, n, Ha, Pa, Hb, Pb, cyc, errors);
+            end
+            $display("VEC elements checked: %0d", vchk);
+        end
         if (errors == 0) $display("ALL PASS"); else $display("FAILED: %0d errors", errors);
         $finish;
     end

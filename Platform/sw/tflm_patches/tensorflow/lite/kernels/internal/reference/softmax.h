@@ -127,8 +127,17 @@ inline bool SoftmaxInt8Fast(const SoftmaxParams& params,
     const int32_t mask = (int32_t)((1u << exponent) - 1u);
     const int32_t half = mask >> 1;
 
+    // the output only depends on d; padded columns repeat the same d, so
+    // reuse the previous result when d does not change
+    int prev_d = -1;
+    int8_t prev_out = -128;
     for (int c = 0; c < depth; ++c) {
       const int d = max_in_row - in[c];
+      if (d == prev_d) {
+        out[c] = prev_out;
+        continue;
+      }
+      int8_t o = -128;
       if (d < n_valid) {
         const int32_t h = (int32_t)((scale64 * exp_raw[d] + (1LL << 30)) >> 31);
         const int32_t unsat_output =
@@ -136,10 +145,11 @@ inline bool SoftmaxInt8Fast(const SoftmaxParams& params,
         int32_t v = unsat_output - 128;
         if (v > 127) v = 127;
         if (v < -128) v = -128;
-        out[c] = static_cast<int8_t>(v);
-      } else {
-        out[c] = -128;
+        o = static_cast<int8_t>(v);
       }
+      out[c] = o;
+      prev_d = d;
+      prev_out = o;
     }
   }
   return true;

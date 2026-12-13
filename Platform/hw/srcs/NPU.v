@@ -24,9 +24,17 @@
 //   funct3 = 6  SET   ：rs1[15:12] = 0 → chan[rs1[3:0]] = rs2
 //                       rs1[15:12] = 1 → row[rs1[8:0]] = rs2
 //                       rs1[15:12] = 2 → 參數 rs1[2:0]：0 mult、1 shift、2 out_off、3 act_min、4 act_max、5 row_en
+//                       rs1[15:12] = 3 → vt1[rs1[7:0]] = rs2（VEC 的 a 表）
+//                       rs1[15:12] = 4 → vt2[rs1[7:0]] = rs2（VEC 的 b 表）
+//                       rs1[15:12] = 5 → VEC 參數 rs1[2:0]：0 種類（0 加、1 減、2 乘、3 差的平方）、1 Ha、2 Pa、3 Hb、4 Pb
+//   funct3 = 7  VEC   ：rs1[0] = 0 → 從第 0 個元素開始；rs1[0] = 1 → 算下 4 個元素，回傳 4 個 int8（第一個在 [7:0]）
+//                       第 e 個元素：a = A[(e / Ha) % Pa]、b = B[(e / Hb) % Pb]（A 在 X_mem、B 在 B_mem，int8）
+//                       ta = vt1[a]、tb = vt2[b]；s = ta+tb / ta-tb / ta*tb / (ta-tb)^2
+//                       out = clamp(MBQM(s, mult, shift) + out_off, act_min, act_max)（和 READ_Q 同一套參數）
+//   LOAD_X 的 rs2[31] = 1：讀進 B_mem（VEC 的 b，最多 16384 word）
 //   其他 funct3：直接回 done
 //
-// 容量：X_mem 65536 word（M*Kw ≤ 65536），W_mem 每條 lane 512 word（Kw ≤ 512，K ≤ 2048），
+// 容量：X_mem 32768 word（M*Kw ≤ 32768；VEC 的 A ≤ 128 KiB），W_mem 每條 lane 512 word（Kw ≤ 512，K ≤ 2048），
 //       C 每條 lane 512 格（M+1 ≤ 512）
 
 module NPU (
@@ -121,6 +129,7 @@ module NPU (
     localparam F3_READ_C = 3'd4;
     localparam F3_READ_Q = 3'd5;
     localparam F3_SET    = 3'd6;
+    localparam F3_VEC    = 3'd7;
 
     localparam S_IDLE   = 4'd0;
     localparam S_PREP   = 4'd1;   // 算這次 burst 讀幾個
@@ -138,11 +147,14 @@ module NPU (
     localparam S_Q4     = 4'd13;  // 乘法管線
     localparam S_Q5     = 4'd14;  // 取高位、RoundingDivideByPOT
     localparam S_Q6     = 4'd15;  // + out_off、clamp、打包
+    localparam S_V      = 5'd16;  // VEC：送出 4 個元素的位址
+    localparam S_VW     = 5'd17;  // VEC：等管線算完
 
-    reg [3:0]  state;
+    reg [4:0]  state;
 
     // ===================== ① AXI burst 讀（LOAD_X / LOAD_W 共用）=====================
     reg        to_X;          // 讀進來的放 X_mem（1）還是 W_mem（0）
+    reg        to_B;          // LOAD_X 的目的地改成 B_mem（VEC 的 b）
     reg [16:0] rd_left;       // 還要讀幾個 word（最多 65536）
     reg [8:0]  burst_beats;   // 這次 burst 讀幾個（1～256）
 
@@ -204,17 +216,81 @@ module NPU (
     wire [31:0] q_mask = (32'd1 << q_right) - 32'd1;
 
     // ---- 記憶體 ----
-    reg [31:0] X_mem [0:65535];
+    reg [31:0] X_mem [0:32767];   // 32K word（128 KiB）：64K 會用掉 64 塊 BRAM，佈線太擠，CPU timing 過不了
     reg [31:0] xr1, xr2;      // X 讀出（2 拍，讓 Vivado 用 BRAM 的 output register）
     wire [31:0] x_use = o2 ? 32'h01010101 : xr2;
 
-    wire x_we = M_AXI_RVALID && M_AXI_RREADY && to_X;
+    wire x_we = M_AXI_RVALID && M_AXI_RREADY && to_X && !to_B;
+    wire b_we = M_AXI_RVALID && M_AXI_RREADY && to_X && to_B;
     wire w_we = M_AXI_RVALID && M_AXI_RREADY && !to_X;
 
+    // ===================== ④ VEC：逐元素運算 =====================
+    reg [1:0]  v_kind;                  // 0 加、1 減、2 乘、3 差的平方
+    reg [16:0] v_Ha, v_Pa, v_Hb, v_Pb;  // 第 e 個元素：a 用 (e/Ha)%Pa、b 用 (e/Hb)%Pb
+    reg [16:0] v_ha, v_hb, v_pb;        // 位址產生器：hold 計數、目前索引
+    reg [17:0] v_pa;                    // 18 位元：X_mem 的位址要用完整的 [17:2]（不能有固定 0 的位元，
+                                        //   否則串接的 BRAM 的 ADDR15 會接到常數，Vivado DRC REQP-1962）
+    reg [2:0]  v_issue;                 // 這次 READ 已經送出幾個元素
+    reg signed [31:0] vt1 [0:255];      // a 表（CPU 用參考公式算好）
+    reg signed [31:0] vt2 [0:255];      // b 表
+    reg [31:0] B_mem [0:16383];
+    reg [31:0] br1, br2;
+
+    // 管線標籤：1 送出 → 2 資料到 → 3 查表 → 4 組合 → 5 s → 6 左移 → 7 乘 → 8 管線 → 9 RDBP → 10 clamp
+    reg        vv1, vv2, vv3, vv4, vv5, vv6, vv7, vv8, vv9;
+    reg [1:0]  vj1, vj2, vj3, vj4, vj5, vj6, vj7, vj8, vj9;
+    reg [1:0]  vsa1, vsa2, vsb1, vsb2;  // word 裡的第幾個 byte
+    reg signed [31:0] vta, vtb, vd, vpm, vs, va2, vr;
+    reg signed [63:0] vp, vp2;
+    reg [31:0] vres;
+
+    // X_mem 的讀取位址一律是暫存器 run_xa（RUN 和 VEC 共用）。
+    // 不能用 mux 的輸出：串接的 BRAM 會各自複製一份 mux，ADDR15 就不是同一條線（DRC REQP-1962）。
+    // VEC 模式下 run_xa 提前一拍放好「這拍要送出的元素」的 word 位址。
+    wire        va_wrap = (v_ha + 1'b1 == v_Ha);
+    wire [17:0] va_next = !va_wrap ? v_pa : ((v_pa + 1'b1 == {1'b0, v_Pa}) ? 18'd0 : v_pa + 1'b1);
+
     always @(posedge clk) begin
-        if (x_we) X_mem[x_widx] <= M_AXI_RDATA;
-        xr1 <= X_mem[run_xa];
+        if (x_we) X_mem[x_widx[14:0]] <= M_AXI_RDATA;
+        xr1 <= X_mem[run_xa[14:0]];
         xr2 <= xr1;
+        if (b_we) B_mem[x_widx[13:0]] <= M_AXI_RDATA;
+        br1 <= B_mem[v_pb[15:2]];
+        br2 <= br1;
+    end
+
+    wire signed [7:0] v_a = xr2[{vsa2, 3'b000} +: 8];
+    wire signed [7:0] v_b = br2[{vsb2, 3'b000} +: 8];
+
+    // 表格寫入（SET 3、4）
+    wire vt_we = (state == S_IDLE) && NPU_start && (funct3_i[2:0] == F3_SET);
+    always @(posedge clk) begin
+        if (vt_we && rs1_i[15:12] == 4'd3) vt1[rs1_i[7:0]] <= rs2_i;
+        if (vt_we && rs1_i[15:12] == 4'd4) vt2[rs1_i[7:0]] <= rs2_i;
+    end
+
+    // 資料管線（和 RUN 一樣：標籤跟著資料走）
+    always @(posedge clk) begin
+        // 3：查表
+        vta <= vt1[v_a + 8'd128];
+        vtb <= vt2[v_b + 8'd128];
+        // 4：組合
+        vd  <= (v_kind == 2'd0) ? vta + vtb : vta - vtb;
+        vpm <= vta * vtb;
+        // 5：s
+        vs  <= (v_kind == 2'd2) ? vpm : (v_kind == 2'd3) ? vd * vd : vd;
+        // 6～9：MBQM（和 READ_Q 相同的公式）
+        va2 <= vs <<< q_left;
+        vp  <= va2 * q_mult;
+        vp2 <= vp;
+        begin : vrdbp
+            reg signed [63:0] t;
+            reg signed [31:0] h;
+            t = vp2 + 64'sd1073741824;
+            h = t[62:31];
+            vr <= (h >>> q_right) +
+                  (((h & q_mask) > ((q_mask >> 1) + {31'd0, h[31]})) ? 32'sd1 : 32'sd0);
+        end
     end
 
     // 每條 lane 自己的 W_mem、乘法、累加、C_mem
@@ -262,7 +338,15 @@ module NPU (
             M_AXI_ARADDR <= 32'd0;  M_AXI_ARVALID <= 1'b0;
             M_AXI_AWADDR <= 32'd0;  M_AXI_AWVALID <= 1'b0;
             M_AXI_WDATA  <= 32'd0;  M_AXI_WVALID  <= 1'b0;  M_AXI_WLAST <= 1'b0;
-            to_X <= 1'b0;  rd_left <= 17'd0;  burst_beats <= 9'd0;
+            to_X <= 1'b0;  to_B <= 1'b0;  rd_left <= 17'd0;  burst_beats <= 9'd0;
+            v_kind <= 2'd0;  v_Ha <= 17'd1;  v_Pa <= 17'd1;  v_Hb <= 17'd1;  v_Pb <= 17'd1;
+            v_ha <= 17'd0;  v_pa <= 18'd0;  v_hb <= 17'd0;  v_pb <= 17'd0;  v_issue <= 3'd0;
+            vv1 <= 1'b0; vv2 <= 1'b0; vv3 <= 1'b0; vv4 <= 1'b0; vv5 <= 1'b0;
+            vv6 <= 1'b0; vv7 <= 1'b0; vv8 <= 1'b0; vv9 <= 1'b0;
+            vj1 <= 2'd0; vj2 <= 2'd0; vj3 <= 2'd0; vj4 <= 2'd0; vj5 <= 2'd0;
+            vj6 <= 2'd0; vj7 <= 2'd0; vj8 <= 2'd0; vj9 <= 2'd0;
+            vsa1 <= 2'd0; vsa2 <= 2'd0; vsb1 <= 2'd0; vsb2 <= 2'd0;
+            vres <= 32'd0;
             x_widx <= 16'd0;  w_lane <= 4'd0;  w_row <= 9'd0;  Kw_r <= 10'd1;
             M_r <= 9'd0;  ones_r <= 1'b0;  run_m <= 9'd0;  run_q <= 9'd0;  run_xa <= 16'd0;
             v1 <= 1'b0; v2 <= 1'b0; v3 <= 1'b0; v4 <= 1'b0;
@@ -291,6 +375,17 @@ module NPU (
             v3 <= v2;  f3 <= f2;  l3 <= l2;              m3 <= m2;
             v4 <= v3;  f4 <= f3;  l4 <= l3;              m4 <= m3;
 
+            // VEC 管線標籤
+            vv1  <= (state == S_V);  vj1 <= v_issue[1:0];  vsa1 <= v_pa[1:0];  vsb1 <= v_pb[1:0];
+            vv2  <= vv1;  vj2 <= vj1;  vsa2 <= vsa1;  vsb2 <= vsb1;
+            vv3  <= vv2;  vj3 <= vj2;
+            vv4  <= vv3;  vj4 <= vj3;
+            vv5  <= vv4;  vj5 <= vj4;
+            vv6  <= vv5;  vj6 <= vj5;
+            vv7  <= vv6;  vj7 <= vj6;
+            vv8  <= vv7;  vj8 <= vj7;
+            vv9  <= vv8;  vj9 <= vj8;
+
             case (state)
                 S_IDLE: if (NPU_start) begin
                     case (funct3_i[2:0])
@@ -298,6 +393,7 @@ module NPU (
                             M_AXI_ARADDR <= rs1_i;
                             rd_left      <= rs2_i[16:0];
                             to_X         <= 1'b1;
+                            to_B         <= rs2_i[31];
                             x_widx       <= 16'd0;
                             state        <= (rs2_i[16:0] == 17'd0) ? S_DONE : S_PREP;
                         end
@@ -344,7 +440,26 @@ module NPU (
                                     default: row_en <= rs2_i[0];
                                 endcase
                             end
-                            state <= S_DONE;   // row 的寫入在上面的 row_we
+                            if (rs1_i[15:12] == 4'd5) begin
+                                case (rs1_i[2:0])
+                                    3'd0: v_kind <= rs2_i[1:0];
+                                    3'd1: v_Ha   <= rs2_i[16:0];
+                                    3'd2: v_Pa   <= rs2_i[16:0];
+                                    3'd3: v_Hb   <= rs2_i[16:0];
+                                    default: v_Pb <= rs2_i[16:0];
+                                endcase
+                            end
+                            state <= S_DONE;   // row、vt1、vt2 的寫入在 row_we / vt_we
+                        end
+                        F3_VEC: begin
+                            if (!rs1_i[0]) begin   // 從第 0 個元素開始
+                                v_ha <= 17'd0;  v_pa <= 18'd0;  v_hb <= 17'd0;  v_pb <= 17'd0;
+                                state <= S_DONE;
+                            end else begin
+                                v_issue <= 3'd0;
+                                run_xa  <= v_pa[17:2];   // 第一個元素的位址
+                                state   <= S_V;
+                            end
                         end
                         default: state <= S_DONE;
                     endcase
@@ -461,6 +576,38 @@ module NPU (
                     end
                     NPU_done <= 1'b1;
                     state    <= S_IDLE;
+                end
+
+                // ===== VEC：送出 4 個元素（每拍一個），位址產生器往前走 =====
+                S_V: begin
+                    v_ha   <= va_wrap ? 17'd0 : v_ha + 1'b1;
+                    v_pa   <= va_next;
+                    run_xa <= va_next[17:2];   // 下一拍要送出的元素
+
+                    if (v_hb + 1'b1 == v_Hb) begin
+                        v_hb <= 17'd0;
+                        v_pb <= (v_pb + 1'b1 == v_Pb) ? 17'd0 : v_pb + 1'b1;
+                    end else v_hb <= v_hb + 1'b1;
+                    v_issue <= v_issue + 1'b1;
+                    if (v_issue == 3'd3) state <= S_VW;
+                end
+
+                // 10：+ out_off、clamp，放進回傳的第 j 個 byte；第 4 個算完就回 done
+                S_VW: begin
+                    if (vv9) begin
+                        begin : vclamp
+                            reg signed [31:0] o;
+                            o = vr + q_off;
+                            if (o < q_min) o = q_min;
+                            if (o > q_max) o = q_max;
+                            vres[vj9*8 +: 8] <= o[7:0];
+                            if (vj9 == 2'd3) begin
+                                NPU_out  <= {o[7:0], vres[23:0]};
+                                NPU_done <= 1'b1;
+                                state    <= S_IDLE;
+                            end
+                        end
+                    end
                 end
 
                 S_DONE: begin

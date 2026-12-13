@@ -9,21 +9,18 @@
 #include "cfu.h"
 #include "tensorflow/lite/kernels/internal/common.h"
 
-// NPU instructions (see Platform/hw/srcs/NPU.v)
-#define NPU_LOAD_X 1   // rs1 = addr, rs2 = words
-#define NPU_LOAD_W 2   // rs1 = addr, rs2 = (lanes << 16) | Kw
-#define NPU_RUN    3   // rs1 = M | (ones << 16), rs2 = Kw
-#define NPU_READ_C 4   // rs1 = m, rs2 = lane
-#define NPU_READ_Q 5   // rs1 = m, rs2 = group -> 4 requantized int8 (lanes 4g..4g+3)
-#define NPU_SET    6   // rs1 = selector, rs2 = value
+#include "npu_hw.h"
+
+// The model flatbuffer (constant weights). Weak: absent in host builds.
+extern "C" const uint8_t g_model[] __attribute__((weak));
+extern "C" const int g_model_len __attribute__((weak));
 
 namespace {
 
 constexpr int kLanes = 16;
-constexpr int kXWords = 65536;   // X_mem
+constexpr int kXWords = 32768;   // X_mem
 constexpr int kMaxKw = 512;      // W_mem rows per lane
 constexpr int kMaxRows = 511;    // C_mem rows (one is used by the all-ones row)
-constexpr uintptr_t kLine = 32;  // D-cache line
 
 // Re-packed copies for rows that are not 4-byte multiples / not aligned
 // (e.g. the attention "x V" BatchMatMul with K = 125).
@@ -32,12 +29,6 @@ alignas(32) int8_t x_pack[kPackBytes];
 alignas(32) int8_t w_pack[kPackBytes];
 int32_t x_rowsum[kMaxRows];
 
-// The NPU reads DDR directly: write back anything the CPU still has dirty in the D-cache.
-void clean_range(const void* p, size_t bytes) {
-  uintptr_t a = (uintptr_t)p & ~(kLine - 1);
-  const uintptr_t end = (uintptr_t)p + bytes;
-  for (; a < end; a += kLine) cbo_clean((const void*)a);
-}
 
 // rows x K  ->  rows x Kp (zero padded), 4-byte aligned
 const int8_t* pack_rows(const int8_t* src, int rows, int K, int Kp, int8_t* dst) {
@@ -48,31 +39,10 @@ const int8_t* pack_rows(const int8_t* src, int rows, int K, int Kp, int8_t* dst)
   return dst;
 }
 
-// The core retires loads/stores/CBOs as soon as they are dispatched, so the
-// last cbo.clean may still be writing back when the next NPU instruction starts
-// its AXI reads. This load cannot be admitted until that CBO has finished, and
-// its (zeroed) value is folded into the NPU operand, so the NPU instruction
-// also waits for the load: after this, everything cleaned is in DDR.
-inline uintptr_t after_mem_idle(const volatile void* p, uintptr_t v) {
-#if defined(__riscv)
-  uint32_t t = *(const volatile uint32_t*)p;
-  __asm__ volatile("and %0, %0, zero\n\tor %1, %1, %0" : "+r"(t), "+r"(v));
-#else
-  (void)p;
-#endif
-  return v;
-}
 
-inline uint32_t npu(uint32_t f3, uintptr_t a, uintptr_t b) {
-  switch (f3) {  // funct3 has to be a compile-time constant in the instruction
-    case NPU_LOAD_X: return cfu_raw_op(NPU_LOAD_X, 0, a, b);
-    case NPU_LOAD_W: return cfu_raw_op(NPU_LOAD_W, 0, a, b);
-    case NPU_RUN:    return cfu_raw_op(NPU_RUN, 0, a, b);
-    case NPU_READ_Q: return cfu_raw_op(NPU_READ_Q, 0, a, b);
-    case NPU_SET:    return cfu_raw_op(NPU_SET, 0, a, b);
-    default:         return cfu_raw_op(NPU_READ_C, 0, a, b);
-  }
-}
+using npu_hw::after_mem_idle;
+using npu_hw::clean_range;
+inline uint32_t npu(uint32_t f3, uintptr_t a, uintptr_t b) { return npu_hw::op(f3, a, b); }
 
 }  // namespace
 
@@ -94,13 +64,18 @@ static bool npu_gemm_impl(const int8_t* W, int N, const int8_t* X, int M, int K,
   if (w_off != 0 && M > kMaxRows) return false;
 
   // M per pass: fits X_mem and C_mem (C also keeps the all-ones row)
-  int m_step = kXWords / Kw;
+  int m_step = kXWords / Kw - 1;   // keep (rows + all-ones row) * Kw within X_mem
   if (m_step > kMaxRows - 1) m_step = kMaxRows - 1;
 
   const int8_t* Xp = x_ok ? X : pack_rows(X, M, K, Kp, x_pack);
   const int8_t* Wp = w_ok ? W : pack_rows(W, N, K, Kp, w_pack);
   clean_range(Xp, (size_t)M * Kp);
-  clean_range(Wp, (size_t)N * Kp);
+  // Weights inside the model flatbuffer are never written by the CPU, so the
+  // D-cache can hold no dirty copy of them: no need to clean (FC weights).
+  const bool w_const = w_ok && g_model != nullptr &&
+                       (const uint8_t*)W >= g_model &&
+                       (const uint8_t*)W + (size_t)N * Kp <= g_model + g_model_len;
+  if (!w_const) clean_range(Wp, (size_t)N * Kp);
 
   if (w_off != 0) {
     for (int m = 0; m < M; ++m) {
