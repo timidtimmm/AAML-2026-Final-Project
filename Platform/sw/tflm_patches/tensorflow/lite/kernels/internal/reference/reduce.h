@@ -494,13 +494,49 @@ inline bool QuantizedMeanOrSum(const T* input_data, int32_t input_zero_point,
       const float inv_n = 1.0f / n_f;
       const float hi = static_cast<float>(std::numeric_limits<T>::max());
       const float lo = static_cast<float>(std::numeric_limits<T>::min());
+      // AAML final project: the result is a monotone function of the sum
+      // (int -> float, * or / by a positive constant, * scale, + bias, round,
+      // + zero point, clamp: each step is monotone), so if two sums s1 <= s2
+      // are known to give the same output q, every sum in between gives q
+      // too. fastops::MeanCache keeps, per set of parameters, the smallest and
+      // largest sum seen for each output; a sum inside such a range needs no
+      // float work. Anything else is computed exactly as before and widens
+      // the range. Exact for any input.
+      fastops::MeanCache::Entry* mc =
+          sizeof(T) == 1 ? fastops::MeanCache::Find(scale, bias, output_zero_point,
+                                                    (int32_t)num_elements_in_axis)
+                         : nullptr;
       for (size_t idx = 0; idx < num_outputs; ++idx) {
+        const int32_t si = static_cast<int32_t>(temp_sum[idx]);
+        if (mc) {
+          const int q = mc->Lookup(si);
+          if (q != fastops::MeanCache::kMiss) {
+            output_data[idx] = static_cast<T>(q);
+#if FASTOPS_VERIFY
+            {  // host check: the cached value equals the float computation
+              const float sv = static_cast<float>(temp_sum[idx]);
+              float r = TfLiteRound((pow2 ? sv * inv_n : sv / n_f) * scale + bias) +
+                        output_zero_point;
+              if (r > hi) r = hi;
+              if (r < lo) r = lo;
+              ++fastops::VerifiedCalls();
+              if (static_cast<T>(r) != output_data[idx]) {
+                fprintf(stderr, "MEAN cache mismatch: sum %d cached %d exact %d\n", (int)si,
+                        q, (int)static_cast<T>(r));
+                abort();
+              }
+            }
+#endif
+            continue;
+          }
+        }
         const float s = static_cast<float>(temp_sum[idx]);
         float float_mean = pow2 ? s * inv_n : s / n_f;
         float result = TfLiteRound(float_mean * scale + bias) + output_zero_point;
         if (result > hi) result = hi;
         if (result < lo) result = lo;
         output_data[idx] = static_cast<T>(result);
+        if (mc) mc->Add(si, static_cast<int>(output_data[idx]));
       }
     }
   }

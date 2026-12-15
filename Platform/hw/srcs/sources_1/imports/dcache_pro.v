@@ -140,6 +140,51 @@ module dcache_pro(
 	parameter ZFILL = 11;       // cbo.zero miss: install a zero line in the LRU way (after writing back a dirty victim)
 
     reg [3:0]cs, ns;
+	parameter DRAIN = 12;       // CMO done, waiting for posted writes to finish
+
+	// ---- posted write-backs (AAML final project) ----------------------------
+	// A dirty victim evicted by a miss (or by cbo.zero) is handed to the bridge
+	// and the refill starts right away instead of first waiting for the write
+	// response; up to WB_MAX writes may be outstanding. The interconnect
+	// returns write responses in order (single ID), so a counter and a FIFO
+	// of their line addresses track them. Ordering rules:
+	//   * a refill of a line that still has a write outstanding waits for it;
+	//   * cbo.clean / cbo.flush / cbo.inval and the fence.i walk complete only
+	//     once every outstanding write has its response, so anything that
+	//     reads DDR after them (the NPU, the I-cache) sees all earlier stores.
+	// WB_POST = 0 gives the old behaviour (every write waits for its response).
+	parameter WB_POST = 1;
+	localparam WB_MAX = 4;
+	reg  [2:0]  wb_cnt;
+	reg  [1:0]  wb_head, wb_tail;
+	reg  [26:0] wb_line [0:3];
+	wire        wb_ok   = (wb_cnt < WB_MAX);
+	wire        w_issue = wm_vld;             // wm_vld is only raised with wm_rdy
+	wire        w_done  = wm_complete;
+	wire [26:0] rd_line = {hold_tag_i, hold_idx_i};
+	wire [1:0]  wb_d0 = 2'd0 - wb_head, wb_d1 = 2'd1 - wb_head,
+	            wb_d2 = 2'd2 - wb_head, wb_d3 = 2'd3 - wb_head;
+	wire rd_hazard = ({1'b0, wb_d0} < wb_cnt && wb_line[0] == rd_line) ||
+	                 ({1'b0, wb_d1} < wb_cnt && wb_line[1] == rd_line) ||
+	                 ({1'b0, wb_d2} < wb_cnt && wb_line[2] == rd_line) ||
+	                 ({1'b0, wb_d3} < wb_cnt && wb_line[3] == rd_line);
+	wire posted = WB_POST && !(hold_wb | hold_flush);   // a miss / cbo.zero victim
+	always@(posedge clk or negedge rst_n)begin
+		if(!rst_n)begin
+			wb_cnt  <= 0;
+			wb_head <= 0;
+			wb_tail <= 0;
+		end
+		else begin
+			if(w_issue)begin
+				wb_line[wb_tail] <= mem_addr[31:5];
+				wb_tail <= wb_tail + 1'b1;
+			end
+			if(w_done)
+				wb_head <= wb_head + 1'b1;
+			wb_cnt <= wb_cnt + {2'b0, w_issue} - {2'b0, w_done};
+		end
+	end
 
 	// fence.i whole-cache writeback walk state
 	reg [8:0]walk_idx;
@@ -147,7 +192,7 @@ module dcache_pro(
 	reg [17:0]walk_tag;
 	wire walk_dty0 = vld_0 & dty_0;
 	wire walk_dty1 = vld_1 & dty_1;
-	assign clean_done_o = (cs == CL_DONE);
+	assign clean_done_o = (cs == CL_DONE) && (wb_cnt == 0);
 
 	always@(posedge clk or negedge rst_n)begin
 		if(!rst_n)begin
@@ -215,29 +260,32 @@ module dcache_pro(
 			IDLE :  if(clean_all_i)
 						ns = CL_SCAN;
 					else if(flush_i | writeback_i)begin
-						ns = (match1 & dty_1 | match0 & dty_0) ? WM : IDLE;
+						ns = (match1 & dty_1 | match0 & dty_0) ? WM : (wb_cnt != 0 ? DRAIN : IDLE);
 					end
 					else if(zero_i)
 						ns = match ? IDLE : (is_dty ? WM : ZFILL);
-					else if(invalidate_i | hit | !comp_mode ) begin
+					else if(invalidate_i)
+						ns = (wb_cnt != 0) ? DRAIN : IDLE;
+					else if(hit | !comp_mode ) begin
 						ns = IDLE;
 					end
 					else if(is_dty)
 						ns = WM;
 					else
 						ns = RM;
-			WM : 	if(wm_rdy)
-						ns = WMEND;
+			WM : 	if(wm_rdy & wb_ok)
+						ns = posted ? (hold_zero ? ZFILL : RM) : WMEND;
 					else
 						ns = WM;
-			WMEND: 	if(wm_complete & wm_success)begin //update cache block&status
+			// waits for the response of its own write, the youngest one
+			WMEND: 	if(wm_complete & (wb_cnt == 1) & wm_success)begin //update cache block&status
 						ns = (hold_wb | hold_flush) ? IDLE : (hold_zero ? ZFILL : RM);
 					end
-				    else if(wm_complete & ~wm_success)
+				    else if(wm_complete & (wb_cnt == 1) & ~wm_success)
 				        ns = IDLE;
 					else
 						ns = WMEND;
-			RM : 	if(rm_rdy)
+			RM : 	if(rm_rdy & ~rd_hazard)
 						ns = RMEND;
 					else
 						ns = RM;
@@ -255,7 +303,7 @@ module dcache_pro(
 						ns = CL_DONE;
 					else
 						ns = CL_SCAN;
-			CL_WM : if(wm_rdy)
+			CL_WM : if(wm_rdy & wb_ok)
 						ns = CL_WMEND;
 					else
 						ns = CL_WM;
@@ -263,7 +311,8 @@ module dcache_pro(
 						ns = CL_SCAN;
 					else
 						ns = CL_WMEND;
-			CL_DONE: ns = IDLE;
+			CL_DONE: ns = (wb_cnt == 0) ? IDLE : CL_DONE;
+			DRAIN  : ns = (wb_cnt == 0) ? IDLE : DRAIN;
 			ZFILL  : ns = IDLE;
 			default:ns = IDLE;
 		endcase
@@ -298,7 +347,7 @@ module dcache_pro(
 					else if(invalidate_i) begin
                         wr_vld = {match1,match0};
 						wr_dty = {match1,match0};
-						data_vld = 1;
+						data_vld = ns == IDLE;
 					end
 					// else if(writeback_i) begin
 						// ns = (match1 & dty_1 | match0 & dty_0) ? WM : IDLE;
@@ -310,14 +359,18 @@ module dcache_pro(
 						wr_dty = cpu_wr;
 						data_vld = 1;
 					end
-			WMEND: 	if(wm_complete & wm_success)begin //update cache block&status
+			// posted: the victim's data is with the bridge now, so it is clean
+			WM :    if(wm_rdy & wb_ok & posted)
+						wr_dty = {lru, ~lru};
+			WMEND: 	if(wm_complete & (wb_cnt == 1) & wm_success)begin //update cache block&status
 						wr_dty = (hold_wb | hold_flush) ? {hold_match1, hold_match0} : {lru, ~lru};//lru ? 2'b10 : 2'b01;
 						wr_vld = {hold_match1 & hold_flush, hold_match0 & hold_flush};
 						//dty_i = 0;
 						data_vld = ns == IDLE;
 					end
-				    else if(wm_complete & ~wm_success)
+				    else if(wm_complete & (wb_cnt == 1) & ~wm_success)
 				        {exception_saf,exception_laf} = {hold_cpu_wr,~hold_cpu_wr};
+			DRAIN : data_vld = (wb_cnt == 0);
 			RMEND : if(rm_complete & rm_success)begin
 					    mem_wr = {lru, ~lru};//lru ? 2'b10 : 2'b01;
 						wr_dty = mem_wr;
@@ -433,7 +486,7 @@ module dcache_pro(
        wm_data = 0;
        mem_addr = 0;
 	   if(cs == WM)begin
-	       wm_vld = 1;
+	       wm_vld = wm_rdy & wb_ok;
 			if(hold_flush | hold_wb)begin
 			   wm_data = hold_match1 ? mem_data_o1 : mem_data_o0;
 			   //mem_addr = {hold_match1 ? tag_1 : tag_0, hold_idx_i,5'd0};
@@ -446,12 +499,12 @@ module dcache_pro(
 			end
 	   end
 	   else if(cs == CL_WM)begin
-	       wm_vld = 1;
+	       wm_vld = wm_rdy & wb_ok;
 	       wm_data = walk_way ? mem_data_o1 : mem_data_o0;
 	       mem_addr = {walk_tag, walk_idx, 5'd0};
 	   end
 	   else if(cs == RM)begin
-	       rm_vld = 1;
+	       rm_vld = ~rd_hazard;
 	       mem_addr = {hold_tag_i,hold_idx_i,5'd0};
 	   end
     end

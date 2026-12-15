@@ -690,6 +690,65 @@ inline bool SumLastAxis(const In* in, const int* in_dims, int num_dims,
 }
 
 // ---------------------------------------------------------------------------
+// MEAN (int8 output): cache of exact results, see reference/reduce.h. One
+// entry per parameter set (scale, bias, output zero point, element count);
+// the function of the sum is fixed by these. For each output value q it keeps
+// the smallest and largest sum that gave q; by monotonicity every sum between
+// them gives q as well.
+// ---------------------------------------------------------------------------
+struct MeanCache {
+  static constexpr int kMiss = 1000;
+  struct Entry {
+    uint32_t scale_bits, bias_bits;
+    int32_t zp, n;
+    bool used;
+    int32_t lo[256], hi[256];   // [q + 128]; lo > hi: nothing seen yet
+    int Lookup(int32_t s) const {
+      // which q could it be? any q whose range holds s is the answer, so a
+      // short scan around the last hit is enough; otherwise compute.
+      for (int k = 0; k < 256; ++k) {
+        const int q = last + ((k & 1) ? (k + 1) / 2 : -(k / 2));
+        if (q < 0 || q > 255) continue;
+        if (lo[q] <= s && s <= hi[q]) {
+          const_cast<Entry*>(this)->last = q;
+          return q - 128;
+        }
+        if (k >= 8) break;   // not near the last hit: give up (exact path)
+      }
+      return kMiss;
+    }
+    void Add(int32_t s, int q) {
+      const int i = q + 128;
+      if (s < lo[i]) lo[i] = s;
+      if (s > hi[i]) hi[i] = s;
+      last = i;
+    }
+    int last;
+  };
+  static Entry* Find(float scale, float bias, int32_t zp, int32_t n) {
+    static Entry e[48];   // .bss
+    uint32_t sb, bb;
+    memcpy(&sb, &scale, 4);
+    memcpy(&bb, &bias, 4);
+    for (int k = 0; k < 48; ++k) {
+      Entry& x = e[k];
+      if (!x.used) {
+        x.used = true;
+        x.scale_bits = sb;
+        x.bias_bits = bb;
+        x.zp = zp;
+        x.n = n;
+        x.last = 128;
+        for (int q = 0; q < 256; ++q) { x.lo[q] = 0x7fffffff; x.hi[q] = -0x7fffffff - 1; }
+        return &x;
+      }
+      if (x.scale_bits == sb && x.bias_bits == bb && x.zp == zp && x.n == n) return &x;
+    }
+    return nullptr;   // full: no caching
+  }
+};
+
+// ---------------------------------------------------------------------------
 // Verification (host only)
 // ---------------------------------------------------------------------------
 #if FASTOPS_VERIFY

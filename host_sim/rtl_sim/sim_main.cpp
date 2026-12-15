@@ -19,7 +19,7 @@
 #include "Vsim_top.h"
 #include "verilated.h"
 
-static int lat_min = 6, lat_max = 6, gap_pct = 0;
+static int lat_min = 6, lat_max = 6, gap_pct = 0, wlat = 0;
 static uint32_t rng = 12345;
 static uint32_t rnd() { rng = rng * 1103515245u + 12345u; return rng >> 8; }
 static int pick_lat() { return lat_min + (lat_max > lat_min ? (int)(rnd() % (lat_max - lat_min + 1)) : 0); }
@@ -49,16 +49,31 @@ struct ReadSlave {
   explicit ReadSlave(int w, int lat) : W(w), latency(lat) {}
 };
 
+struct PendW {
+  uint32_t addr, strb;
+  uint64_t due;
+  uint8_t data[32];
+};
+static std::deque<PendW> dq;   // D-cache writes waiting for their response
+
 struct WriteSlave {
   int W;
   bool busy = false, bpend = false;
   uint32_t addr = 0;
+  int bwait = 0;   // cycles left before the write response (SIM_WLAT)
 };
 
 int main(int argc, char** argv) {
   if (argc < 2) {
     fprintf(stderr, "usage: %s main.bin [max_cycles] [keys]\n", argv[0]);
     return 1;
+  }
+  // SIM_FILL=<seed>: fill DDR with pseudo-random bytes before loading main.bin,
+  // like a real board after power-up or a previous run (catches code that
+  // relies on uninitialised memory being 0, e.g. an un-cleared .sbss).
+  if (getenv("SIM_FILL")) {
+    uint32_t x = (uint32_t)atoi(getenv("SIM_FILL")) * 2654435761u + 1;
+    for (size_t i = 0; i < ddr.size(); ++i) { x ^= x << 13; x ^= x >> 17; x ^= x << 5; ddr[i] = (uint8_t)x; }
   }
   FILE* f = fopen(argv[1], "rb");
   if (!f) { perror(argv[1]); return 1; }
@@ -72,7 +87,10 @@ int main(int argc, char** argv) {
   if (getenv("SIM_LAT_MAX")) lat_max = atoi(getenv("SIM_LAT_MAX"));
   if (getenv("SIM_GAP")) gap_pct = atoi(getenv("SIM_GAP"));
   if (getenv("SIM_SEED")) rng = atoi(getenv("SIM_SEED"));
-  fprintf(stderr, "[sim] DDR latency %d..%d, rvalid gap %d%%\n", lat_min, lat_max, gap_pct);
+  // SIM_WLAT: cycles from the last write beat to the write response (DDR
+  // write latency; 0 = immediate, the old behaviour)
+  if (getenv("SIM_WLAT")) wlat = atoi(getenv("SIM_WLAT"));
+  fprintf(stderr, "[sim] DDR latency %d..%d, write latency %d, rvalid gap %d%%\n", lat_min, lat_max, wlat, gap_pct);
   // Sampling profiler: SIM_PROF=<file from `nm -n -C --defined-only main.elf`>.
   // Samples the last retired PC every 16 cycles between "Running inference..."
   // and "Inference complete.", prints cycles per function, then stops.
@@ -141,9 +159,9 @@ int main(int argc, char** argv) {
     if (t->d_rvalid) memcpy(t->d_rdata.data(), mem(dr.addr), 32);
     t->d_rlast = dr.left == 1;
     // D-cache write
-    t->d_awready = !dw.busy;
-    t->d_wready = dw.busy && !dw.bpend && !gap();
-    t->d_bvalid = dw.bpend;
+    t->d_awready = !dw.busy && dq.size() < 8;
+    t->d_wready = dw.busy && !gap();
+    t->d_bvalid = !dq.empty() && dq.front().due <= cyc;
     // NPU read
     t->n_arready = !nr.busy && !gap();
     t->n_rvalid = nr.busy && nr.wait == 0 && !ng;
@@ -152,7 +170,7 @@ int main(int argc, char** argv) {
     // NPU write
     t->n_awready = !nw.busy;
     t->n_wready = nw.busy && !nw.bpend;
-    t->n_bvalid = nw.bpend;
+    t->n_bvalid = nw.bpend && nw.bwait == 0;
     // AXI-lite
     t->m_awready = t->m_wready = 0;
     t->m_bvalid = lw_b;
@@ -204,24 +222,37 @@ int main(int argc, char** argv) {
     rd_update(dr, d_ar, d_r, d_araddr, d_arlen);
     rd_update(nr, n_ar, n_r, n_araddr, n_arlen);
 
+    // D-cache writes: several may be outstanding; the data reaches memory
+    // only when the write response is given (SIM_WLAT cycles after the last
+    // beat), so a read of that line before then sees the old data, as it may
+    // on the real interconnect.
     if (d_aw) { dw.busy = true; dw.addr = d_awaddr; }
     if (d_w) {
-      uint8_t* p = mem(dw.addr);
-      const uint8_t* src = (const uint8_t*)d_wdata;
-      for (int b = 0; b < 32; ++b)
-        if (d_wstrb >> b & 1) p[b] = src[b];
+      PendW pw;
+      pw.addr = dw.addr;
+      memcpy(pw.data, (const uint8_t*)d_wdata, 32);
+      pw.strb = d_wstrb;
+      pw.due = cyc + 1 + wlat;
+      dq.push_back(pw);
       dw.addr += 32;
-      if (d_wlast) dw.bpend = true;
+      if (d_wlast) dw.busy = false;
     }
-    if (d_b) { dw.bpend = false; dw.busy = false; }
+    if (d_b) {
+      const PendW& pw = dq.front();
+      uint8_t* p = mem(pw.addr);
+      for (int b = 0; b < 32; ++b)
+        if (pw.strb >> b & 1) p[b] = pw.data[b];
+      dq.pop_front();
+    }
     if (n_aw) { nw.busy = true; nw.addr = n_awaddr; }
     if (n_w) {
       uint8_t* np = mem(nw.addr);
       for (int b = 0; b < 4; ++b)
         if (n_wstrb >> b & 1) np[b] = (uint8_t)(n_wdata >> (8 * b));
       nw.addr += 4;
-      if (n_wlast) nw.bpend = true;
+      if (n_wlast) { nw.bpend = true; nw.bwait = wlat; }
     }
+    if (nw.bpend && nw.bwait > 0) nw.bwait--;
     if (n_b) { nw.bpend = false; nw.busy = false; }
 
     if (l_w) {

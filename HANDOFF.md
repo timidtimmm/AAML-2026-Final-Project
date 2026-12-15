@@ -1,6 +1,86 @@
 # BERT-Medium NPU 交接文件
 
-更新日期：2026-12-15　基準 commit：`2d52306`（本次修改在它之上）
+更新日期：2026-12-15 晚上　板子上的基準：commit `5779d81`
+
+## 00. 12/15 晚上更新（板子實測之後）先看這裡
+
+### 板子上的現況（commit `5779d81`，65 MHz）
+
+| | 每筆 cycles | 每筆時間 | 結果 |
+|---|---|---|---|
+| `2d52306` | 3.19 × 10⁸ | 4.9 s | 5/5 PASS |
+| `5779d81` | 9.07 × 10⁷（第 1 筆 9.25 × 10⁷） | 1.40 s | 5/5 PASS |
+
+Timing：WNS +0.084 ns、WHS +0.011 ns。最慢的路徑在 MIG 的溫度監控電路（不能改），所以**時脈沒有空間再往上拉**。
+
+`5779d81` 修好了一個只有板子上才會出現的 bug：`runtime/linker.ld` 沒有收 `.sbss`（8 byte 以下的全域變數），開機時沒被清成 0。`bert_plan` 的旗標因此一開始就是亂的，planner 沒啟動（NPU 呼叫 178 次，正常是 70 次），速度慢了將近一倍，結果卻還是對的。RTL 模擬的記憶體一開始全是 0，所以抓不到。
+
+### RTL 模擬現在可以對準板子
+
+`sim_main.cpp` 新增兩個選項：
+
+| 選項 | 作用 |
+|---|---|
+| `SIM_FILL=<seed>` | 載入程式前把 DDR 填滿隨機值（像板子開機），抓「以為記憶體是 0」的 bug |
+| `SIM_WLAT=<cycles>` | DDR 寫入的回應延遲；寫入的資料要等回應才真的進記憶體，在那之前讀到的是舊資料 |
+
+`SIM_LAT_MIN=25 SIM_LAT_MAX=40 SIM_WLAT=45` 跑 `5779d81` 得到第 1 筆 9.14 × 10⁷，板子是 9.25 × 10⁷，誤差約 1%。以前不加 `SIM_WLAT` 的 7.34 × 10⁷ 少算了 20%。
+
+```bash
+cd host_sim/rtl_sim
+SIM_FILL=5 SIM_WLAT=45 SIM_LAT_MIN=25 SIM_LAT_MAX=40 SIM_UART_CYCLES=0 \
+  make run BIN=../../Platform/build/sw/main.bin CYCLES=600000000
+```
+
+### 找到的瓶頸：D-cache 每寫回一條 line 都要等 DDR 回應
+
+把 `SIM_WLAT` 從 0 調到 45，每筆多了約 1.8 × 10⁷ cycles，大部分在 VEC 讀回（+0.96 × 10⁷）和 GEMM 讀回。原因是 `dcache_pro.v` 換掉一條 dirty line 時，要等 DDR 的寫入回應（B channel）回來，才開始讀新的 line。element-wise 和 GEMM 的輸出每 32 byte 就要等一次。
+
+### 這次的修改
+
+**A. 軟體（不用重做 bitstream，結果逐位元相同）**
+
+| 修改 | 檔案 | 效果（模擬，含 `SIM_WLAT=45`） |
+|---|---|---|
+| RSQRT：同一次呼叫裡，同一個輸入值只算一次（輸出只由輸入的 byte 和這個 op 的常數決定） | `tflm_patches/.../micro/kernels/elementwise.cc`（新增） | 0.71 → 0.18 × 10⁶ |
+| MEAN 的 float 收尾：結果是「總和」的單調函數，記下每個輸出值看過的最小、最大總和，落在中間的直接用，不必再算 float | `reference/reduce.h`、`fast_ops.h` 的 `MeanCache` | 第 1 筆就省約 2 × 10⁶，之後幾筆省更多 |
+
+合計：第 1 筆 9.14 → 8.93 × 10⁷，第 2 筆起 8.98 → 8.69 × 10⁷（約 −3%）。host 上 `FASTOPS_VERIFY=1` 會把每個用快取得到的 MEAN 結果再用 float 算一次比對；`run`、`fuzz 30`、`cmp 20` 都沒有不一致。
+
+**B. 硬體：D-cache 寫回不等回應（posted write-back，CPU 微架構，`dcache_pro.v`）**
+
+助教說可以改 CPU 微架構（含 cache）。AXI 介面和設定都沒動，bridge 也沒改。
+
+- miss 或 `cbo.zero` 換掉 dirty line 時，把資料交給 bridge 後立刻開始讀新的 line，不等寫入回應。最多同時 4 筆寫入在路上（計數器 + 一個存 line 位址的 FIFO；回應依序回來）。
+- 要讀的 line 如果還有寫入在路上，先等它完成。
+- `cbo.clean` / `cbo.flush` / `cbo.inval` 和 fence.i 的整個 cache 寫回，要等所有寫入都收到回應才算完成。NPU 讀 DDR 之前一定先做 `cbo.clean`，所以 NPU 一定看得到 CPU 寫的資料；I-cache 也一樣。
+- `dcache_pro.v` 的參數 `WB_POST` 設成 0 就回到原本的行為。
+
+模擬結果（`SIM_WLAT=45`、`SIM_FILL`，5 筆都 PASS）：第 1 筆 8.93 → **7.28 × 10⁷**、第 2 筆 8.69 → **7.08 × 10⁷**（約 −18%）。照上面的校正，板子上預估約 7.4 × 10⁷（1.1～1.15 s）。
+
+**一定要在板子上驗證**：`make prog` 看 timing（WNS、WHS ≥ 0），再 `make run` 確認 5/5 PASS。有問題就把 `WB_POST` 改成 0，或 `git checkout` 回 `dcache_pro.v`，再 `make prog`。
+
+**試過但沒用：LayerNorm 的列去重。** `r·γ`、`m·g`、`β−b` 這三個 op 的 125 列裡其實只有幾種到幾十種不同的列，只算不同的列再複製回去，結果反而變慢（7.34 → 8.02 × 10⁷）。因為 element-wise 卡在把結果寫回 DDR，複製的寫入量跟原本一樣。B 做完之後寫入變便宜，可以再試一次。
+
+### 接下來可以做的（照預估效益排序）
+
+| 做法 | 預估 | 備註 |
+|---|---|---|
+| B 上板驗證 | −18% | 最優先 |
+| B 之後重新跑 profile（`SIM_PROF`），看新的瓶頸 | | element-wise / GEMM 讀回的比例會變 |
+| GEMM 加倍（256 MAC / 拍）、VEC 一拍 2 個元素 | 各約 5～10% | 要改 NPU；LUT 已用 70%，timing 要注意 |
+| 非 A 層（第 1、4 層）的 TRANSPOSE 不複製 | 約 2% | 純軟體 |
+
+### 板子操作的小抄
+
+- `sw/project.mk` 不在 git 裡，要自己建（內容同助教給的預設：`bert_medium_int8.tflite`、`bert_stream_fe`、arena 8000000、`riscv64-unknown-elf`）。
+- WSL 要先在 PowerShell `usbipd attach --wsl --busid <BUSID>` 接上板子。JTAG 抓不到（`no current hw_target`）時：`killall -9 vivado hw_server cs_server`，`lsusb` 查 Device 編號，`sudo chmod 666 /dev/bus/usb/001/00X`。
+- RTL 沒改時 `make prog` 會跳過合成，只燒錄（約 1 分鐘）。板子斷過電就要重燒。
+- 量各部分時間：`project.mk` 加 `APP_DEFINES += -DOP_PROFILE=1`，量完刪掉。
+- 每次板子上 5/5 PASS 就 commit 一次。
+
+以下是 12/15 白天的紀錄（RTL 模擬沒有 `SIM_WLAT`，數字比板子少約 20%）。
+
 
 ## 0. 這次更新（12/15）先看這裡
 
