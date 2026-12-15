@@ -1,4 +1,5 @@
 #include "tflm_ops.h"
+#include "bert_plan.h"
 
 void tflm_register_project_ops(ProjectOpResolver* resolver) {
     resolver->AddAdd();
@@ -19,4 +20,5 @@ void tflm_register_project_ops(ProjectOpResolver* resolver) {
     resolver->AddTanh();
     resolver->AddTranspose();
     resolver->AddRelu();
+    bertplan::Install(resolver);   // AAML: skip work that cannot reach the output
 }

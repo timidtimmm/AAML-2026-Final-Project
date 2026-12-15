@@ -1,6 +1,42 @@
 # BERT-Medium NPU 交接文件
 
-更新日期：2026-12-14　最新 commit：`2d52306`
+更新日期：2026-12-15　基準 commit：`2d52306`（本次修改在它之上）
+
+## 0. 這次更新（12/15）先看這裡
+
+在 `2d52306` 之上做的事，數字都是 RTL 模擬（真實 CPU + NPU RTL，DDR latency 25～40）量的，5 筆測資都 PASS：
+
+| 版本 | 1 筆 inference（cycles） |
+|---|---|
+| `2d52306`（原本） | 2.75 × 10⁸ |
+| + SMX、LOAD_W / RUN 雙緩衝、NPU 算 MEAN、RESHAPE 不複製 | 約 1.75 × 10⁸ |
+| + A、B：`bert_plan` 跳過算了也用不到的部分（見 §4.1） | 1.168 × 10⁸ |
+| + D：NPU 每條 lane 一拍 8 個 MAC | 1.030 × 10⁸ |
+| + MEAN 的 float 少做幾步、plan 只建一次、單列 BMM 直接算 | 9.85 × 10⁷ |
+| + D-cache 支援 `cbo.zero`（改 CPU，見下方）；GEMV 改成算行總和；GEMM 讀回一次寫滿整條 cache line | 7.57 × 10⁷ |
+| + V 的 TRANSPOSE 不搬資料，GEMV 直接用步距讀原本的位置 | **7.22 × 10⁷** |
+
+同樣的模擬設定下，`2d52306` 板子上量到 3.19 × 10⁸（比模擬多約 16%）。照這個比例，新版在板子上約 8.4 × 10⁷（65 MHz 約 1.3 秒），是 `2d52306` 的 3.8 倍快。**板子上還沒量過，要先跑 Vivado。**
+
+**這一輪改了 CPU 的 D-cache（`cbo.zero`）。** 助教在 Discord 說可以改 CPU 微架構（包含 cache），所以把原本有 decode 但沒接上的 `cbo.zero` 接到 `dcache_pro.v`：命中就把整條 line 清成 0、標 dirty；沒命中就先把 victim 寫回（如果 dirty），再直接放一條全 0 的 line，**不從 DDR 讀**。CPU 每次要寫滿一整條 output line 之前先下 `cbo.zero`，省掉 write-allocate 的讀取。改到的檔案：`dcache_pro.v`、`MEM.v`、`Backend_top.v`、`mmu.v`。軟體開關是 `npu_hw.h` 的 `NPU_CBO_ZERO`，設成 0 就不會發 `cbo.zero`。
+
+**NPU 寫 DDR（WB）已經拿掉了。** 規定寫「涉及 AXI 的設定都不能改」，WB 會用到原本沒用的 AXI 寫入通道，有風險，所以硬體和軟體都刪掉，AW / W 回到原本的固定值。
+
+**接手的人要做的事：**
+1. `make prog`，看 timing（WNS、WHS 要 ≥ 0）和使用量。這版的硬體改動是 SMX、雙緩衝、8 MAC。Yosys 估 NPU：DSP 91 → 159（板子 240）、BRAM 約多 12 塊、LUT 約多 1900。
+2. `make run`，5 筆都要 PASS。
+3. 板子上結果錯：先把 `npu_hw.h` 的 `NPU_CBO_ZERO` 設成 0（不用 `cbo.zero`），再把 `bert_plan.h` 的 `NPU_BERT_PLAN` 設成 0（所有 op 照完整形狀算），確認是不是 plan 的問題；其他開關見 §4。
+4. 時脈（E）：上面兩步都過了，再把 `sw/app/platform_config.h` 的 `PLATFORM_CLOCK_HZ` 改成 `70000000u`，`make prog` 看 WNS；過了再試 75 MHz。每次只升 5 MHz。
+
+**A～E 各做了什麼：**
+
+| | 做法 | 結果 |
+|---|---|---|
+| A | 6 層（0、2、3、5、6、7）的 attention scale MUL 不管輸入是多少，輸出都是 127。這時 Q、K、Q·Kᵀ 都不用算；softmax 每一列都一樣，P·V、out-proj 也都只算 1 列，殘差的 ADD 再 broadcast 回去 | 含在 1.168 × 10⁸ 裡 |
+| B | 分類只用最後一層的第 0 個 token。最後一層的 K、V 照常算，其他（Q、attention 輸出、FFN、LayerNorm）只算第 0 列 | 同上 |
+| C | **這個模型做不到。** mask 那條路的量化 zero point 是 127，`1 - mask` 對 padding 位置算出來是 +1，超出可表示的範圍，被壓成 127（= 0）。所以 int8 模型裡 mask 完全沒作用，padding token 也有參與 attention，跳過會改變結果。`bert_plan` 每次會用實際的 mask 值驗證，證明成立才會跳；這個模型永遠不成立，所以不會跳 | 不適用 |
+| D | X_mem、W_mem 拆成偶數 word / 奇數 word 兩半（BRAM 數量幾乎不變），RUN 一拍讀一對 word，每條 lane 8 個乘法；加法樹多切一級，路徑不會比原本長 | RUN 時間減半，整體 −12% |
+| E | 需要 Vivado 的 timing report 才能決定，雲端環境沒有 Vivado。用 Yosys 估 NPU 最長的邏輯路徑：改版前後都是 20 級，在 VEC 單元，D 沒有變長。所以先照上面第 4 步試 | 待上板 |
 
 ## 1. 目前成果
 
@@ -45,20 +81,42 @@ baseline 是「SIMD MAC + AXI burst」，每個 cycle 最多做 4 個乘加。�
 | `835304c` | VEC 結果先放進 FIFO，CPU 不用等 | 3.35 × 10⁸ | 1.10× |
 | `2d52306` | requant 結果也走 FIFO；BMM 的 row sum 改由 NPU 算 | 3.19 × 10⁸ | 1.05× |
 
+12/15 的修改（RTL 模擬量的，DDR latency 25～40；同設定下 `2d52306` 是 2.75 × 10⁸）：
+
+| 做了什麼 | cycles | 比上一版快 |
+|---|---|---|
+| SMX：softmax 的 max、Σexp、輸出換算都在 NPU 做（CPU 只算每列的倒數） | — | softmax 5.0 × 10⁷ → 4.8 × 10⁶ |
+| LOAD_W、RUN 不用等做完：W、C 各兩個 bank，算 tile t+1 的同時 CPU 讀 tile t | 1.90 × 10⁸ | 1.45×（兩項合計） |
+| MEAN 的列總和用 RUN（W 全 1）算；int8 RESHAPE 不複製，下一個 op 直接讀來源 | 1.75 × 10⁸ | 1.09× |
+| A、B：`bert_plan` 跳過結果到不了輸出的運算（§4.1） | 1.168 × 10⁸ | 1.50× |
+| D：每條 lane 一拍 8 個 MAC（共 128 MAC / 拍） | 1.030 × 10⁸ | 1.13× |
+| MEAN 的 float 少做除法和 fmin / fmax；plan 只建一次；單列的 BMM（P·V）不轉置 V、直接算 | **9.85 × 10⁷** | 1.05× |
+
+（WB 版本曾經做到 1.47 × 10⁸，但因為會用到 AXI 寫入通道，已經拿掉。）
+
 ## 3. 硬體（`Platform/hw/srcs/NPU.v`）
 
 AXI interface 沒有改。NPU 只從 DDR **讀**資料，不寫回；結果都由 CPU 讀回再存進記憶體，所以不用處理寫回時的 cache coherence。
 
 | 單元 | 做什麼 | 重點 |
 |---|---|---|
-| GEMM | `C[m][n] = Σ_k W[n][k] · X[m][k]` | 16 lane，每 lane 每 cycle 做 4 個 MAC（共 64 MAC/cycle）。X_mem 32K word，W_mem 每 lane 512 word |
+| GEMM | `C[m][n] = Σ_k W[n][k] · X[m][k]` | 16 lane，每 lane 每 cycle 做 8 個 MAC（共 128 MAC/cycle）。X 32K word、W 每 lane 2 bank × 512 word，都拆成偶數 / 奇數 word 兩半，一拍讀一對；所以 RUN 的 Kw 必須是偶數（driver 把 K 補到 8 的倍數） |
 | ones row | 多算一列 `Σ_k W[n][k]` | 用來修正 input 的 zero point |
 | ones weight（RUN `rs1[17]`） | 把 W 全當成 1，算出 `Σ_k X[m][k]` | 用來修正 BMM 另一邊的 zero point |
 | requant（QSTART） | `MultiplyByQuantizedMultiplier` + offset + clamp | 和 TFLM 的 gemmlowp 寫法逐位元相同；每 4 個 int8 打包成一個 word 放進 FIFO |
 | VEC | ADD、SUB、MUL、SQUARED_DIFFERENCE | 第 e 個元素讀 `a[(e/Ha)%Pa]` 和 `b[(e/Hb)%Pb]`，本模型所有 broadcast 形狀都能表示；兩張 256 格的表 + requant；每 cycle 處理 1 個元素 |
 | FIFO | 16 個 word，QSTART 和 VEC 共用 | 水位依實際延遲設定（QSTART < 10、VEC < 12），避免溢位 |
 
-**NPU 指令（funct3）**：1 LOAD_X（`rs2[31]=1` 時改載入 B_mem）、2 LOAD_W、3 RUN、4 READ_C、5 QSTART、6 SET（參數和查表）、7 VEC（START / READ / STOP）
+**NPU 指令（funct3）**：0 SMX、1 LOAD_X（`rs2[31]=1` 時改載入 B_mem）、2 LOAD_W、3 RUN、4 READ_C、5 QSTART、6 SET（參數和查表）、7 VEC（START / READ / STOP）
+
+12/15 新增的硬體（細節都寫在 `NPU.v` 開頭的註解）：
+
+| 單元 | 做什麼 | 重點 |
+|---|---|---|
+| 非同步 LOAD_W / RUN | loader、RUN 各有自己的狀態機；W_mem 2 bank × 512 word、C_mem 2 bank × 256 列 | LOAD_W `rs2[24]`、RUN `rs1[18]`/`rs1[19]`、READ_C / QSTART `rs1[9]` 選 bank |
+| 指令互鎖 | 用到忙碌中資源的指令先不收（`cmd_pend`），CPU 照樣停在 EX 等 | 所以只用 bank 0 的舊寫法結果完全一樣 |
+| SMX | 每列：找 max → Σ accT[max−x]（pass A，背景跑）；CPU 讀 sum、算倒數寫回；pass B 每拍輸出一個元素 | 表格由 CPU 用 TFLM 原公式算；和 `SoftmaxInt8Fast` 逐位元相同 |
+| 8 MAC / lane | X_lo / X_hi、W_lo / W_hi；乘完先兩組各加 4 個，再累加（多一級管線） | VEC、SMX 一拍只用一個 word：讀兩半，用位址最低位選 |
 
 ## 4. 軟體
 
@@ -66,7 +124,18 @@ AXI interface 沒有改。NPU 只從 DDR **讀**資料，不寫回；結果都�
 |---|---|
 | `Platform/sw/project/npu_gemm.cc` | FC 和 BMM 共用的 GEMM driver：tiling、cache clean、zero point 修正、讀回結果 |
 | `Platform/sw/project/fast_ops.h` | element-wise 運算：資料夠多就交給 VEC，不然用 CPU 版（一樣逐位元正確） |
-| `Platform/sw/project/npu_hw.h` | NPU 指令、cache clean、memory barrier |
+| `Platform/sw/project/npu_hw.h` | NPU 指令、cache clean、memory barrier；功能開關 |
+| `Platform/sw/project/bert_plan.cc`、`.h`（12/15 新增） | 跳過結果到不了輸出的運算（A、B，C 有驗證但這個模型不成立），見 §4.1 |
+
+**功能開關**（`npu_hw.h`，預設都是 1；設成 0 就退回原本的寫法，板子上出錯時用來找問題）：
+
+| 開關 | 關掉之後 |
+|---|---|
+| `NPU_BERT_PLAN`（`bert_plan.h`） | 所有 op 照完整形狀算 |
+| `NPU_LAZY_RESHAPE` | RESHAPE 照常複製 |
+| `NPU_HW_MEAN` | MEAN 的列總和改回 CPU 算 |
+
+softmax 走 SMX、GEMM 走雙緩衝沒有開關（它們不碰 cache 一致性，風險低）。
 
 `tflm_patches/` 裡改過的 TFLM 檔案：
 
@@ -77,7 +146,28 @@ AXI interface 沒有改。NPU 只從 DDR **讀**資料，不寫回；結果都�
 | `reference/integer_ops/add.h`、`mul.h`，`reference/sub.h`，`micro/kernels/squared_difference.cc` | 改呼叫 `fast_ops` |
 | `reference/reduce.h` | MEAN：連續加總一整列 |
 | `reference/transpose.h` | TRANSPOSE：一次搬一整列 |
-| `reference/softmax.h` | exp 改查表；遇到相同的差值就沿用前一個結果 |
+| `reference/softmax.h` | exp 改查表；遇到相同的差值就沿用前一個結果；12/15 起改走 SMX |
+| `micro/kernels/batch_matmul.cc` | 12/15：LHS 只有 1 列（A、B 之後的 P·V）時直接算，不轉置 V |
+| `reference/reduce.h` 的 MEAN 收尾 | 12/15：除以 2 的次方改成乘它的倒數（完全相等）、clamp 不經過 fmin / fmax。已窮舉 575 萬個輸入和原本逐位元比對 |
+| `micro/kernels/squared_difference.cc` | 12/15：要不要 broadcast 改成 Eval 時依形狀判斷（`bert_plan` 會換形狀） |
+| `micro/kernels/reshape.cc`（12/15 新增） | int8 RESHAPE 只記下「來源 → 目的」，不複製；下一個 op（這個模型一定是 TRANSPOSE 或 FC）直接讀來源。其他 patched kernel 一開始會呼叫 `LazyFlush()` 補做複製，所以順序不同也不會錯 |
+
+### 4.1 `bert_plan`：跳過結果到不了輸出的運算
+
+做法（細節寫在 `bert_plan.h` 開頭）：
+
+- 第一次跑的時候讀模型的 graph，找出 8 個 attention block（BMM → MUL → ADD(mask) → ADD → SOFTMAX → BMM）。
+- 每次 inference，在 mask 算好之後、第一個逐列運算之前，從輸出往回推每個張量真正需要幾列（B 從 STRIDED_SLICE 推出最後一層只要第 0 列），再往前推哪些軸的值全部一樣（A）。
+- 只要一個 op 的輸出用不到就整個跳過；要算的 op 在 Eval 期間把 eval tensor 的 `dims` 換成縮小後的形狀，資料連續存放。這個模型的所有 kernel 都在 Eval 時才讀形狀，所以 kernel 不用改。
+- hook 在 `tflm_ops.cc` 裡：註冊完 op 之後把 11 種 op 的 `invoke` 換成包一層的版本。**沒有改 TFLM 的核心檔案。**
+- 規劃失敗（例如形狀對不上）會自動退回：先關 A，再關 C，最後整個不用，照完整形狀算。
+
+為什麼一定正確：
+- A：MUL 對 256 個可能的輸入算一遍，輸出都一樣才成立，只看量化參數。
+- B：只是不算沒人用的列。
+- C：用實際的 mask 值，證明 padding 的 key 在 softmax 一定是 0、而且不加進分母，才會跳。
+
+驗證：`./bert_host cmp N` 用隨機輸入（各種長度、亂的 mask、部分功能關掉）各跑一次「plan」和「完整計算」，比對 int8 輸出。目前 140 筆都一樣；5 筆公開測資在 host 和 RTL 模擬都 PASS。
 
 **為什麼結果會逐位元一樣：**
 - 這版 TFLM 沒定義 `TFLITE_SINGLE_ROUNDING`，所以 requant 都照 gemmlowp 的兩次 rounding 寫。
@@ -96,6 +186,21 @@ AXI interface 沒有改。NPU 只從 DDR **讀**資料，不寫回；結果都�
 上板子之前，前三層都要先過。
 
 ## 6. 時間花在哪裡
+
+最新版（RTL 模擬，第 1 筆，7.34 × 10⁷）：
+
+| 部分 | cycles | 佔比 | 說明 |
+|---|---|---|---|
+| NPU GEMM（FC + BMM） | 2.68 × 10⁷ | 37% | 其中約 1.0 × 10⁷ 是 CPU 在等 NPU 做完 RUN（算力不夠），其餘是讀回 requant 結果 |
+| element-wise（VEC：LayerNorm、殘差） | 2.15 × 10⁷ | 29% | VEC 一拍一個元素，CPU 一次讀 4 個；兩邊速度差不多 |
+| memcpy | 0.74 × 10⁷ | 10% | 第 1、4 層（沒有 A）的 Q / K / V / 輸出 TRANSPOSE、BMM pack |
+| GEMV（A 層的 P·V） | 0.36 × 10⁷ | 5% | 行總和，讀 V 的 cache miss 為主 |
+| soft-float（MEAN 收尾、QUANTIZE 等） | 約 0.3 × 10⁷ | 4% | |
+| MEAN | 0.21 × 10⁷ | 3% | |
+| BMM 的 TransposeRowsColumns（第 1、4 層） | 0.15 × 10⁷ | 2% | |
+| `bert_plan` | 0.1 × 10⁷ | 1% | 只有第 1 筆，之後 plan 沿用 |
+
+以下是 `161ce5f` 那版的舊資料：
 
 下表是 `161ce5f` 那版在 RTL 模擬裡量的（DDR latency 設 25～40 cycles，1 筆共 3.17 × 10⁸）。之後兩個 commit 又改善了 FIFO 讀回和 row sum，最新版還沒重新量。
 
@@ -119,15 +224,19 @@ AXI interface 沒有改。NPU 只從 DDR **讀**資料，不寫回；結果都�
 4. **板子上浮點數有時候會印錯**，例如 `33Output[0]: Actual=0.0`，RTL 模擬裡卻正常。最新版印得正常，PASS/FAIL 判斷也不受影響，原因沒找到。
 5. **`Platform/sw/project.mk` 沒有進 git。** 它指定模型名稱和 `TENSOR_ARENA_SIZE := 8000000`。從乾淨的 clone 測試過：有這個檔案才能正確 build。要不要 `git add -f` 加進去，或是寫進 README，需要大家決定。
 6. **板子在跑的時候，不要改 `Platform/` 底下的檔案。** `make run` 會重新編譯，可能把改到一半的檔案編進去。
+7. **RUN 的 Kw 必須是偶數**（一拍一對 word）。`npu_gemm.cc` 把 K 補到 8 的倍數，`fast_ops.h` 的 NPU MEAN 只收 8 的倍數；新增 RUN 的呼叫要遵守。`host_npu.cc` 遇到奇數會直接報錯。
+8. **`bert_plan` 靠「kernel 在 Eval 時才讀 eval tensor 的 dims」**。如果之後改的 kernel 在 Prepare 先算好形狀存起來（像原本 SQUARED_DIFFERENCE 的 `requires_broadcast`），在縮小的形狀下會算錯。改完一定要跑 `./bert_host cmp 40`。
+9. **`cbo.zero` 只能用在「整條 line 之後會被完整寫滿」的地方**（它會把整條 line 清成 0）。目前用在：VEC / SMX 讀回（`fifo_to_words`）、GEMM 讀回（兩個 tile 湊成一條 line 才寫，見 `npu_gemm.cc` 的 `half_buf`）、TRANSPOSE 的整列複製、`pack_rows`。新增使用的地方要確認 line 完全落在輸出範圍內。
+10. **延遲的 TRANSPOSE（`fastops::LazyTr`）**：只有在 `bert_plan` 確認「下一個 op 就是單列的 BMM，而且只有它讀」時才不搬資料。其他任何 kernel 遇到還沒搬的資料，都會先呼叫 `LazyFlush()` 補做（輸出和來源重疊時會先複製到暫存區）。
 
 ## 8. 還可以做的優化（照預估效益排序）
 
 | 做法 | 預估省下 | 說明 |
 |---|---|---|
-| GEMM 加寬到 32 lane | 約 2.6 × 10⁷ cycles | 用 Lab 3 的「一個 DSP 算兩個乘法」控制 LUT 用量；timing 風險比較高 |
-| W double buffering | 約 1.0 × 10⁷ cycles | 算這一組的時候，同時載入下一組權重（Lab 2 O1 的重疊技巧） |
-| SOFTMAX / MEAN 改由 NPU 做 | 數千萬 cycles | 要設計新的硬體單元 |
-| 硬體 cache coherence | 數百萬到一千萬 cycles | 用 Lab 5 BE2 的做法；要改 block design 和 CPU，風險比較高 |
+| 拉高時脈（E） | 時間 −7%（70 MHz）～ −13%（75 MHz） | 見 §0 第 4 步；要上板跑 Vivado |
+| GEMM 再加倍到 256 MAC / 拍（一個 DSP 算兩個 int8 乘法，或 32 lane） | 約 0.8～1.0 × 10⁷ | CPU 現在約 1.0 × 10⁷ 在等 RUN；BRAM 多約 16 塊，timing 較緊 |
+| VEC 一拍 2 個元素，VEC READ 一次回 2 個 word | 約 0.5～0.8 × 10⁷ | element-wise 現在 NPU 和 CPU 兩邊都快滿了，要一起加速 |
+| 第 1、4 層的 Q / K TRANSPOSE 也延遲：NPU 的 LOAD_X 支援「每列 16 word、列距 512 byte」 | 約 0.2～0.3 × 10⁷ | 要改 NPU loader |
 
 ## 9. 常用指令
 
@@ -135,14 +244,16 @@ AXI interface 沒有改。NPU 只從 DDR **讀**資料，不寫回；結果都�
 # 板上執行
 cd Platform && make prog && make run          # 看到 Listening 按 CPU Reset，選單打 t
 
-# 電腦上驗證（約 2 秒 / 筆）
+# 電腦上驗證（約 3 秒 / 筆）
 cd host_sim && make src && make && ./bert_host run && ./bert_host fuzz 20
+# plan 和完整計算比對（隨機輸入，int8 輸出要一模一樣）
+./bert_host cmp 40
 
 # NPU 單元測試
 cd host_sim/tb && iverilog -g2012 -o t.vvp tb_npu.v ../../Platform/hw/srcs/NPU.v && vvp -n t.vvp
 
-# 整個系統的 RTL 模擬（約 0.9M cycles / 秒）
-cd host_sim/rtl_sim && make run BIN=../../Platform/build/sw/main.bin CYCLES=450000000
+# 整個系統的 RTL 模擬（約 0.9M cycles / 秒）；DDR latency 設 25～40 和板子最接近
+cd host_sim/rtl_sim && SIM_LAT_MIN=25 SIM_LAT_MAX=40 SIM_UART_CYCLES=0 make run BIN=../../Platform/build/sw/main.bin CYCLES=450000000
 ```
 
 ## 10. 交件前要做的事

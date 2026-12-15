@@ -13,6 +13,7 @@
 #include "tensorflow/lite/schema/schema_generated.h"
 #include "tflm_ops.h"
 #include "fast_ops.h"
+#include "bert_plan.h"
 
 extern void reset_profile_state();
 extern void print_profile_summary();
@@ -78,6 +79,8 @@ int main(int argc, char** argv) {
 
   if (argc > 1 && strcmp(argv[1], "dump") == 0) { dump(model); return 0; }
 
+  bertplan::SetModel(data.data());
+  if (getenv("BERTPLAN")) bertplan::SetMask((unsigned)atoi(getenv("BERTPLAN")));
   static uint8_t* arena = (uint8_t*)aligned_alloc(16, TENSOR_ARENA_SIZE);
   ProjectOpResolver resolver;
   tflm_register_project_ops(&resolver);
@@ -111,6 +114,48 @@ int main(int argc, char** argv) {
     return 0;
   }
 
+  // cmp N: random inputs, plan (A+B+C and each subset) vs full computation;
+  // the int8 logits must be identical.
+  if (argc > 2 && strcmp(argv[1], "cmp") == 0) {
+    const int n = atoi(argv[2]);
+    srand(argc > 3 ? atoi(argv[3]) : 777);
+    int bad = 0;
+    for (int s = 0; s < n; ++s) {
+      TfLiteTensor* in[2] = {interp.input(0), interp.input(1)};
+      const int kind = s % 5;   // 0..2 normal, 3 full length, 4 odd masks
+      int len = kind == 3 ? 125 : 1 + rand() % (kind == 0 ? 24 : 125);
+      // (inputs are overwritten during Invoke: keep a copy)
+      int32_t saved_in[2][125];
+      for (int t = 0; t < 2; ++t) {
+        int32_t* d = saved_in[t];
+        const bool is_mask = in[t]->name && strstr(in[t]->name, "attention_mask");
+        for (int i = 0; i < 125; ++i) {
+          if (is_mask) d[i] = kind == 4 ? (rand() % 4 != 0) : (i < len ? 1 : 0);
+          else d[i] = i == 0 ? 101 : (i < len - 1 ? 1000 + rand() % 29000 : (i == len - 1 ? 102 : rand() % 3 ? 0 : rand() % 30000));
+        }
+      }
+      auto load = [&]() { for (int t = 0; t < 2; ++t) memcpy(in[t]->data.i32, saved_in[t], sizeof(saved_in[t])); };
+      int8_t ref[2], got[2];
+      bertplan::SetMask(0);
+      load();
+      if (interp.Invoke() != kTfLiteOk) { printf("Invoke failed\n"); return 1; }
+      memcpy(ref, interp.output(0)->data.int8, 2);
+      const unsigned m = s % 8 == 7 ? (unsigned)(1 + rand() % 6) : 7u;
+      bertplan::SetMask(m);
+      load();
+      if (interp.Invoke() != kTfLiteOk) { printf("Invoke failed\n"); return 1; }
+      memcpy(got, interp.output(0)->data.int8, 2);
+      const bertplan::Stats& st = bertplan::GetStats();
+      const bool ok = memcmp(ref, got, 2) == 0;
+      bad += !ok;
+      printf("cmp %d kind=%d len=%d mask=%u -> L=%d flags=%d dead=%d reduced=%d  ref=%d,%d got=%d,%d %s\n",
+             s, kind, len, m, st.last_L, st.last_flags, st.ops_dead, st.ops_reduced,
+             ref[0], ref[1], got[0], got[1], ok ? "OK" : "MISMATCH");
+    }
+    printf("cmp mismatches: %d / %d\n", bad, n);
+    return bad != 0;
+  }
+
   std::vector<int> samples;
   for (int i = 2; i < argc; ++i) samples.push_back(atoi(argv[i]));
   if (samples.empty()) for (size_t i = 0; i < model_io_sample_count(); ++i) samples.push_back(i);
@@ -124,6 +169,8 @@ int main(int argc, char** argv) {
     if (interp.Invoke() != kTfLiteOk) { printf("Invoke failed\n"); return 1; }
     auto t1 = std::chrono::steady_clock::now();
     model_io_verify_output(interp.output(0), s);
+    { const bertplan::Stats& st = bertplan::GetStats();
+      printf("plan: L=%d flags=%d dead ops=%d reduced ops=%d\n", st.last_L, st.last_flags, st.ops_dead, st.ops_reduced); }
     printf("host time %.1f s\n", std::chrono::duration<double>(t1 - t0).count());
   }
   print_profile_summary();

@@ -115,7 +115,7 @@ mmu_cache_ctrl u_mmu_cache_ctrl(
     .mmu_dcache_wr_data_i(lsu_in_data_i),
     .mmu_dcache_mask_i(dcache_mask_r),
     .mmu_cachable_i  (d_cachable),
-    .mmu_d_oper_i    (d_invalid || d_writeback  || d_flush),
+    .mmu_d_oper_i    (d_invalid || d_writeback  || d_flush || d_zero),
     .dcache_valid_o  (dcache_valid),
     .dcache_wb_data_o(dcache_wb_data_value),
 

@@ -73,6 +73,7 @@ inline bool SoftmaxInt8Fast(const SoftmaxParams& params,
                             const int8_t* input_data,
                             const RuntimeShape& output_shape,
                             int8_t* output_data) {
+  fastops::LazyFlush();
   static const int kScaledDiffIntegerBits = 5;
   static const int kAccumulationIntegerBits = 12;
   using FixedPointScaledDiff =
@@ -101,6 +102,62 @@ inline bool SoftmaxInt8Fast(const SoftmaxParams& params,
     exp_raw[d] = e.raw();
     acc_raw[d] = gemmlowp::Rescale<kAccumulationIntegerBits>(e).raw();
     n_valid = d + 1;
+  }
+
+  // NPU SMX unit: same tables, same per-row reciprocal (computed here on the
+  // CPU), the per-element work (max, sum of exps, output scaling) in hardware.
+  {
+    using namespace npu_hw;
+    const int total = outer_size * depth;
+    bool ok = depth >= 1 && depth <= 511 && outer_size >= 1 && outer_size <= 1024 &&
+              total >= 4096 && total <= 131072 && ((uintptr_t)input_data & 3) == 0;
+    // the NPU multiplies 31-bit unsigned values: every table entry must be >= 0
+    for (int d = 0; ok && d < n_valid; ++d) ok = exp_raw[d] >= 0 && acc_raw[d] >= 0;
+    if (ok) {
+      for (int d = 0; d < 256; ++d) {
+        op(NPU_SMX, NPU_SMX_SETTAB | (uint32_t)d, d < n_valid ? (uint32_t)exp_raw[d] : 0u);
+        op(NPU_SMX, NPU_SMX_SETTAB | 0x100u | (uint32_t)d,
+           d < n_valid ? (uint32_t)acc_raw[d] : 0u);
+      }
+      clean_range(input_data, (size_t)total);
+      op(NPU_LOAD_X, after_mem_idle(input_data, (uintptr_t)input_data),
+         (uintptr_t)((total + 3) / 4));
+      op(NPU_SMX, NPU_SMX_START_A | (uint32_t)depth, (uintptr_t)outer_size);
+      for (int i = 0; ok && i < outer_size; ++i) {
+        const int32_t sum = (int32_t)op(NPU_SMX, NPU_SMX_READSUM, (uintptr_t)i);
+        int num_bits_over_unit;
+        const int32_t scale =
+            GetReciprocal(sum, kAccumulationIntegerBits, &num_bits_over_unit);
+        const int exponent = num_bits_over_unit + 31 - 8;
+        if (scale < 0 || exponent < 0 || exponent > 31) { ok = false; break; }
+        op(NPU_SMX, NPU_SMX_SETROW | ((uint32_t)exponent << 16) | (uint32_t)i,
+           (uint32_t)scale);
+      }
+      if (!ok) {
+        op(NPU_VEC, 2, 0);   // STOP (the CPU path below runs instead)
+      } else {
+        op(NPU_SMX, NPU_SMX_START_B, 0);
+        int e = 0;
+        if (((uintptr_t)output_data & 3) == 0) {
+          fifo_to_words(reinterpret_cast<uint32_t*>(output_data), total / 4);
+          e = total & ~3;
+        } else {
+          for (; e + 4 <= total; e += 4) {
+            const uint32_t w = op(NPU_VEC, 1, 0);
+            output_data[e] = (int8_t)w;
+            output_data[e + 1] = (int8_t)(w >> 8);
+            output_data[e + 2] = (int8_t)(w >> 16);
+            output_data[e + 3] = (int8_t)(w >> 24);
+          }
+        }
+        if (e < total) {
+          const uint32_t w = op(NPU_VEC, 1, 0);
+          for (int j = 0; e + j < total; ++j) output_data[e + j] = (int8_t)(w >> (8 * j));
+        }
+        op(NPU_VEC, 2, 0);   // STOP
+        return true;
+      }
+    }
   }
 
   for (int i = 0; i < outer_size; ++i) {

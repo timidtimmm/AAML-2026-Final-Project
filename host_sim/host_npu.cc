@@ -11,8 +11,8 @@
 
 namespace {
 uint32_t X_mem[65536];
-uint32_t W_mem[16][512];
-int32_t C_mem[16][512];
+uint32_t W_mem[2][16][512];
+int32_t C_mem[2][16][512];
 int32_t chan[16], row_mem[512];
 int32_t q_mult, q_shift, q_off, q_min = -128, q_max = 127;
 bool row_en;
@@ -21,13 +21,22 @@ int32_t vt1[256], vt2[256];
 int v_kind;
 uint32_t v_Ha = 1, v_Pa = 1, v_Hb = 1, v_Pb = 1, v_ha, v_pa, v_hb, v_pb;
 bool q_mode;                       // VEC READ pops QSTART results
-uint32_t q_rows, q_groups, q_m, q_g;
+// SMX (softmax)
+uint32_t sm_expT[256], sm_accT[256];
+int sm_L, sm_rows;
+int8_t sm_max[1024];
+uint32_t sm_sum[1024], sm_scale[1024];
+int sm_exp[1024];
+bool sm_mode;                      // VEC READ pops SMX pass-B results
+int sm_e;
+uint32_t next_word();
+uint32_t q_rows, q_groups, q_m, q_g, q_bank;
 
 uint32_t requant_word(uint32_t m, uint32_t g) {
   uint32_t w = 0;
   for (int j = 0; j < 4; ++j) {
     const int l = 4 * g + j;
-    const int32_t v = C_mem[l][m] + chan[l] + (row_en ? row_mem[m] : 0);
+    const int32_t v = C_mem[q_bank][l][m] + chan[l] + (row_en ? row_mem[m] : 0);
     int32_t o = tflite::MultiplyByQuantizedMultiplier(v, q_mult, q_shift) + q_off;
     if (o < q_min) o = q_min;
     if (o > q_max) o = q_max;
@@ -47,6 +56,27 @@ uint32_t software_cfu_raw(uint32_t funct3, uint32_t funct7, CfuWord rs1, CfuWord
   (void)funct7;
   if (funct3 < 8) n_ops[funct3]++;
   switch (funct3) {
+    case 0: {  // SMX
+      const uint32_t sub = (uint32_t)rs1 >> 28;
+      auto xb = [](int e) { return (int8_t)(X_mem[e >> 2] >> (8 * (e & 3))); };
+      if (sub == 5) { ((rs1 & 0x100) ? sm_accT : sm_expT)[rs1 & 255] = (uint32_t)rs2; return 0; }
+      if (sub == 1) {   // START_A: pass A done right away
+        sm_L = rs1 & 0x1ff; sm_rows = rs2 & 0x7ff;
+        if (sm_L * sm_rows > 131072 || sm_rows > 1024) die("SMX too big");
+        for (int r = 0; r < sm_rows; ++r) {
+          int8_t mx = -128;
+          for (int c = 0; c < sm_L; ++c) if (xb(r * sm_L + c) > mx) mx = xb(r * sm_L + c);
+          uint32_t sum = 0;
+          for (int c = 0; c < sm_L; ++c) sum += sm_accT[(uint8_t)(mx - xb(r * sm_L + c))];
+          sm_max[r] = mx; sm_sum[r] = sum;
+        }
+        return 0;
+      }
+      if (sub == 2) { if ((int)(rs2 & 0x7ff) >= sm_rows) die("SMX READ_SUM row"); return sm_sum[rs2 & 0x3ff]; }
+      if (sub == 3) { sm_exp[rs1 & 0x3ff] = (rs1 >> 16) & 31; sm_scale[rs1 & 0x3ff] = (uint32_t)rs2 & 0x7fffffffu; return 0; }
+      if (sub == 4) { sm_mode = true; q_mode = false; sm_e = 0; return 0; }
+      return 0;
+    }
     case 1: {  // LOAD_X
       if (rs1 & 3) die("LOAD_X unaligned");
       uint32_t n = (uint32_t)rs2 & 0x1ffff;
@@ -61,33 +91,35 @@ uint32_t software_cfu_raw(uint32_t funct3, uint32_t funct7, CfuWord rs1, CfuWord
     }
     case 2: {  // LOAD_W
       if (rs1 & 3) die("LOAD_W unaligned");
-      uint32_t kw = rs2 & 0x3ff, lanes = (rs2 >> 16) & 0x1f;
+      uint32_t kw = rs2 & 0x3ff, lanes = (rs2 >> 16) & 0x1f, wb = (rs2 >> 24) & 1;
       if (kw > 512 || lanes > 16) die("LOAD_W too big");
       const uint32_t* p = (const uint32_t*)rs1;
       for (uint32_t l = 0; l < lanes; ++l)
-        for (uint32_t q = 0; q < kw; ++q) W_mem[l][q] = *p++;
+        for (uint32_t q = 0; q < kw; ++q) W_mem[wb][l][q] = *p++;
       return 0;
     }
     case 3: {  // RUN
       uint32_t M = rs1 & 0x1ff, ones = (rs1 >> 16) & 1, onesw = (rs1 >> 17) & 1, kw = rs2 & 0x3ff;
-      if (M + ones > 512 || (M + ones) * kw > 32768) die("RUN too big");
-      run_cycles += (M + ones) * kw + 7;
+      const uint32_t wb = (rs1 >> 18) & 1, cb = (rs1 >> 19) & 1;
+      if (M + ones > 256 || (M + ones) * kw > 32768) die("RUN too big");
+      if (kw & 1) die("RUN Kw must be even (word pairs)");
+      run_cycles += (M + ones) * (kw / 2) + 8;
       for (uint32_t m = 0; m < M + ones; ++m)
         for (int l = 0; l < 16; ++l) {
           int32_t acc = 0;
           for (uint32_t q = 0; q < kw; ++q) {
             uint32_t x = (m == M) ? 0x01010101u : X_mem[m * kw + q];
-            uint32_t w = onesw ? 0x01010101u : W_mem[l][q];
+            uint32_t w = onesw ? 0x01010101u : W_mem[wb][l][q];
             for (int i = 0; i < 4; ++i) acc += byte(x, i) * byte(w, i);
           }
-          C_mem[l][m] = acc;
+          C_mem[cb][l][m] = acc;
         }
       return 0;
     }
     case 4:  // READ_C
-      return (uint32_t)C_mem[rs2 & 15][rs1 & 0x1ff];
+      return (uint32_t)C_mem[(rs1 >> 9) & 1][rs2 & 15][rs1 & 0x1ff];
     case 5:  // QSTART
-      q_rows = rs1 & 0x1ff; q_groups = rs2 & 7; q_m = q_g = 0; q_mode = true;
+      q_rows = rs1 & 0x1ff; q_bank = (rs1 >> 9) & 1; q_groups = rs2 & 7; q_m = q_g = 0; q_mode = true;
       return 0;
     case 6: {  // SET
       const uint32_t sel = rs1;
@@ -117,8 +149,32 @@ uint32_t software_cfu_raw(uint32_t funct3, uint32_t funct7, CfuWord rs1, CfuWord
       return 0;
     }
     case 7: {  // VEC
-      if ((rs1 & 3) == 0) { v_ha = v_pa = v_hb = v_pb = 0; q_mode = false; return 0; }   // START
-      if ((rs1 & 3) == 2) { q_mode = false; return 0; }                                 // STOP
+      if ((rs1 & 3) == 0) { v_ha = v_pa = v_hb = v_pb = 0; q_mode = sm_mode = false; return 0; }   // START
+      if ((rs1 & 3) == 2) { q_mode = sm_mode = false; return 0; }                                 // STOP
+      return next_word();
+    }
+    default:
+      return 0;
+  }
+}
+
+namespace {
+uint32_t next_word() {
+      if (sm_mode) {
+        uint32_t w = 0;
+        for (int j = 0; j < 4 && sm_e < sm_L * sm_rows; ++j, ++sm_e) {
+          const int r = sm_e / sm_L;
+          const int8_t x = (int8_t)(X_mem[sm_e >> 2] >> (8 * (sm_e & 3)));
+          const uint64_t p = (uint64_t)sm_expT[(uint8_t)(sm_max[r] - x)] * sm_scale[r] + (1ull << 30);
+          const uint32_t h = (uint32_t)(p >> 31);
+          const uint32_t msk = (uint32_t)((1ull << sm_exp[r]) - 1);
+          const uint32_t res = (h >> sm_exp[r]) + ((h & msk) > (msk >> 1) ? 1 : 0);
+          int32_t o = (int32_t)res - 128;
+          if (o > 127) o = 127;
+          w |= (uint32_t)(uint8_t)o << (8 * j);
+        }
+        return w;
+      }
       if (q_mode) {
         if (q_m >= q_rows) die("QSTART read past the end");
         const uint32_t w = requant_word(q_m, q_g);
@@ -146,13 +202,11 @@ uint32_t software_cfu_raw(uint32_t funct3, uint32_t funct7, CfuWord rs1, CfuWord
         if (++v_hb == v_Hb) { v_hb = 0; if (++v_pb == v_Pb) v_pb = 0; }
       }
       return w;
-    }
-    default:
-      return 0;
-  }
 }
+}  // namespace
 
 void npu_model_report() {
-  fprintf(stderr, "NPU ops: LOAD_X=%llu LOAD_W=%llu RUN=%llu READ_C=%llu READ_Q=%llu SET=%llu VEC=%llu, RUN cycles=%llu\n",
+  fprintf(stderr, "NPU ops: SMX=%llu ", n_ops[0]);
+  fprintf(stderr, "LOAD_X=%llu LOAD_W=%llu RUN=%llu READ_C=%llu READ_Q=%llu SET=%llu VEC=%llu, RUN cycles=%llu\n",
           n_ops[1], n_ops[2], n_ops[3], n_ops[4], n_ops[5], n_ops[6], n_ops[7], run_cycles);
 }

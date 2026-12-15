@@ -484,14 +484,22 @@ inline bool QuantizedMeanOrSum(const T* input_data, int32_t input_zero_point,
       }
     } else {
       const float bias = -input_zero_point * scale;
+      // AAML final project: same float results, cheaper on a CPU without an
+      // FPU. Dividing by a power of two is exact, so it equals multiplying by
+      // its (exact) reciprocal; the clamps never see a NaN, so plain
+      // comparisons give the same value as fmin / fmax (which went through
+      // double here).
+      const float n_f = static_cast<float>(num_elements_in_axis);
+      const bool pow2 = (num_elements_in_axis & (num_elements_in_axis - 1)) == 0;
+      const float inv_n = 1.0f / n_f;
+      const float hi = static_cast<float>(std::numeric_limits<T>::max());
+      const float lo = static_cast<float>(std::numeric_limits<T>::min());
       for (size_t idx = 0; idx < num_outputs; ++idx) {
-        float float_mean = static_cast<float>(temp_sum[idx]) /
-                           static_cast<float>(num_elements_in_axis);
-        float result = TfLiteMin(
-            TfLiteRound(float_mean * scale + bias) + output_zero_point,
-            static_cast<float>(std::numeric_limits<T>::max()));
-        result = TfLiteMax(result,
-                           static_cast<float>(std::numeric_limits<T>::min()));
+        const float s = static_cast<float>(temp_sum[idx]);
+        float float_mean = pow2 ? s * inv_n : s / n_f;
+        float result = TfLiteRound(float_mean * scale + bias) + output_zero_point;
+        if (result > hi) result = hi;
+        if (result < lo) result = lo;
         output_data[idx] = static_cast<T>(result);
       }
     }

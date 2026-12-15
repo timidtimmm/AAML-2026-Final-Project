@@ -591,6 +591,7 @@ wire [31:0] mem_dcache_daddr, mem_dcache_data;
 wire [ 3:0] mem_dcache_mask;
 wire        mem_dcache_req_rd, mem_dcache_req_wr;
 wire        mem_dcache_flush, mem_dcache_invalidate, mem_dcache_writeback, mem_dcache_clean_all;
+wire        mem_dcache_zero;
 wire [31:0] mem_writeback_value;
 wire        mem_writeback_valid;
 
@@ -633,6 +634,7 @@ MEM m_MEM (
     .dcache_mask_o       (mem_dcache_mask), .dcache_req_rd_o     (mem_dcache_req_rd),
     .dcache_req_wr_o     (mem_dcache_req_wr), .dcache_flush_o      (mem_dcache_flush),
     .dcache_invalidate_o (mem_dcache_invalidate), .dcache_writeback_o  (mem_dcache_writeback),
+    .dcache_zero_o       (mem_dcache_zero),
     .dcache_clean_all_o  (mem_dcache_clean_all), .dcache_clean_done_i (dcache_clean_done),
     .dcache_resp_data_i  (dcache_in_value_i), .dcache_resp_valid_i (dcache_in_valid_i),
     .dcache_hit_i        (dcache_hit_o),
@@ -688,7 +690,8 @@ dcache_pro m_dcache (
     .cpu_data_i        (mem_dcache_data), .mask_i            (mem_dcache_mask), .cpu_req_wr        (mem_dcache_req_wr),
     .cpu_req_rd        (mem_dcache_req_rd), .cpu_data_o        (dcache_in_value_i), .dcache_rdy_o      (),
     .dcache_data_vld_o (dcache_in_valid_i), .d_exception       (), .hit_o             (dcache_hit_o), .invalidate_i      (mem_dcache_invalidate),
-    .flush_i           (mem_dcache_flush), .writeback_i       (mem_dcache_writeback), .mem_addr          (dbus_rm_addr),
+    .flush_i           (mem_dcache_flush), .writeback_i       (mem_dcache_writeback), .zero_i            (mem_dcache_zero),
+    .mem_addr          (dbus_rm_addr),
     .clean_all_i       (mem_dcache_clean_all), .clean_done_o      (dcache_clean_done),
     .rm_rdy            (dbus_rm_rdy), .rm_data           (dbus_rm_data), .rm_success        (dbus_rm_success),
     .rm_complete       (dbus_rm_complete), .rm_vld            (dbus_rm_vld), .wm_rdy            (dbus_wm_rdy),

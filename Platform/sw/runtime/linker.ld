@@ -33,6 +33,7 @@ SECTIONS
         . = ALIGN(4);
         _sdata = .;
         *(.data .data.*)
+        *(.sdata .sdata.*) 
         _edata = .;
     } > DDR3_RAM
 
@@ -41,6 +42,7 @@ SECTIONS
         _bss_start = .;
         __bss_start = .;
         *(.bss .bss.*)
+        *(.sbss .sbss.* .scommon) 
         *(COMMON)
         . = ALIGN(4);
         _bss_end = .;

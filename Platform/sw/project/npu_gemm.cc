@@ -10,6 +10,7 @@
 #include "tensorflow/lite/kernels/internal/common.h"
 
 #include "npu_hw.h"
+#include "fast_ops.h"
 
 // The model flatbuffer (constant weights). Weak: absent in host builds.
 extern "C" const uint8_t g_model[] __attribute__((weak));
@@ -26,13 +27,14 @@ namespace {
 constexpr int kLanes = 16;
 constexpr int kXWords = 32768;   // X_mem
 constexpr int kMaxKw = 512;      // W_mem rows per lane
-constexpr int kMaxRows = 511;    // C_mem rows (one is used by the all-ones row)
+constexpr int kMaxRows = 255;    // C_mem rows per bank (one is used by the all-ones row)
 
 // Re-packed copies for rows that are not 4-byte multiples / not aligned
 // (e.g. the attention "x V" BatchMatMul with K = 125).
 constexpr int kPackBytes = 65536;
 alignas(32) int8_t x_pack[kPackBytes];
 alignas(32) int8_t w_pack[kPackBytes];
+uint32_t half_buf[4 * (kMaxRows + 1)];   // one tile's 16 bytes per row, until the next tile
 #if !NPU_HW_ROWSUM
 int32_t x_rowsum[kMaxRows + 1];
 #endif
@@ -40,6 +42,7 @@ int32_t x_rowsum[kMaxRows + 1];
 
 // rows x K  ->  rows x Kp (zero padded), 4-byte aligned
 const int8_t* pack_rows(const int8_t* src, int rows, int K, int Kp, int8_t* dst) {
+  npu_hw::zero_lines(dst, (size_t)rows * Kp);   // whole lines are overwritten below
   for (int r = 0; r < rows; ++r) {
     memcpy(dst + r * Kp, src + r * K, K);
     for (int k = K; k < Kp; ++k) dst[r * Kp + k] = 0;
@@ -58,8 +61,9 @@ static bool npu_gemm_impl(const int8_t* W, int N, const int8_t* X, int M, int K,
                           int32_t w_off, int32_t x_off, const int32_t* bias,
                           int32_t mult, int shift, int32_t out_off,
                           int32_t act_min, int32_t act_max, int8_t* out) {
+  fastops::LazyFlush();   // (FullyConnected has already taken its input)
   if (M <= 0 || N <= 0 || K <= 0) return false;
-  const int Kp = (K + 3) & ~3;   // row length in bytes as the NPU sees it
+  const int Kp = (K + 7) & ~7;   // row length in bytes as the NPU sees it (RUN reads word pairs)
   const int Kw = Kp / 4;
   if (Kw > kMaxKw) return false;
 
@@ -122,22 +126,87 @@ static bool npu_gemm_impl(const int8_t* W, int N, const int8_t* X, int M, int K,
 #endif
     }
 
-    for (int n0 = 0; n0 < N; n0 += kLanes) {
+    // Tiles of 16 output channels, double-buffered: tile t uses W bank and
+    // C bank (t & 1). LOAD_W and RUN return at once and run in the background;
+    // the NPU itself holds back an instruction whose bank is still busy. So
+    // while the NPU loads and computes tile t+1, the CPU reads tile t.
+    const int tiles = (N + kLanes - 1) / kLanes;
+    // whole-line output writes (see below): rows a multiple of 32 bytes apart
+    const bool pairable = NPU_CBO_ZERO && (N % 32) == 0 && mc <= kMaxRows &&
+                          (((uintptr_t)out) & 15) == 0;
+    bool pending_half = false;
+    auto issue = [&](int t) {
+      const int n0 = t * kLanes;
       const int nl = (N - n0 < kLanes) ? N - n0 : kLanes;
-      npu(NPU_LOAD_W, (uintptr_t)(Wp + (size_t)n0 * Kp), ((uintptr_t)nl << 16) | Kw);
-      npu(NPU_RUN, (uintptr_t)mc | (ones << 16), Kw);
+      const uint32_t b = (uint32_t)(t & 1);
+      npu(NPU_LOAD_W, (uintptr_t)(Wp + (size_t)n0 * Kp),
+          ((uintptr_t)nl << 16) | Kw | (b << 24));
+      npu(NPU_RUN, (uintptr_t)mc | (ones << 16) | (b << 18) | (b << 19), Kw);
+    };
+    issue(0);
+    for (int t = 0; t < tiles; ++t) {
+      const int n0 = t * kLanes;
+      const int nl = (N - n0 < kLanes) ? N - n0 : kLanes;
+      const uint32_t bank = (uint32_t)(t & 1) << 9;
+      if (t + 1 < tiles) issue(t + 1);   // waits for RUN(t) to finish, then RUN(t+1) starts
 
       // per output channel: bias + x_off * sum_k W[n][k] + K * w_off * x_off
       for (int l = 0; l < nl; ++l) {
         int32_t c = kxw;
         if (bias) c += bias[n0 + l];
-        if (ones) c += x_off * (int32_t)npu(NPU_READ_C, mc, l);
+        if (ones) c += x_off * (int32_t)npu(NPU_READ_C, (uintptr_t)mc | bank, l);
         npu(NPU_SET, (uint32_t)l, (uint32_t)c);
       }
 
       // the NPU requantizes row by row into its FIFO; read 4 int8 per instruction
       const int groups = (nl + 3) >> 2;
-      npu(NPU_READ_Q, (uintptr_t)mc, (uintptr_t)groups);   // QSTART
+      // Tile t writes 16 bytes of each row. Rows are N (512 / 2048) bytes
+      // apart, so the 125 rows of a tile fall into few cache sets and a half
+      // written line is usually evicted before the next tile writes the other
+      // half (then read back from DDR). Instead: when this tile starts a
+      // 32-byte line and the next tile ends it, keep this tile's 16 bytes per
+      // row in a small buffer and let the next tile write the whole line once
+      // (cbo.zero, 8 stores).
+      if (pairable) {
+        const uintptr_t a0 = (uintptr_t)(out + (size_t)m0 * N + n0);
+        const bool first = nl == kLanes && (a0 & 31) == 0 && n0 + 2 * kLanes <= N;
+        const bool second = nl == kLanes && (a0 & 31) == 16 && pending_half;
+        if (first) {
+          npu(NPU_READ_Q, (uintptr_t)mc | bank, 4u);   // QSTART
+          for (int m = 0; m < mc; ++m) {
+            uint32_t* h = half_buf + 4 * m;
+            h[0] = npu(NPU_VEC, 1, 0);
+            h[1] = npu(NPU_VEC, 1, 0);
+            h[2] = npu(NPU_VEC, 1, 0);
+            h[3] = npu(NPU_VEC, 1, 0);
+          }
+          npu(NPU_VEC, 2, 0);   // STOP
+          pending_half = true;
+          continue;
+        }
+        if (second) {
+          npu(NPU_READ_Q, (uintptr_t)mc | bank, 4u);   // QSTART
+          uint32_t* o = reinterpret_cast<uint32_t*>(out + (size_t)m0 * N + n0 - kLanes);
+          const int stride = N / 4;
+          for (int m = 0; m < mc; ++m, o += stride) {
+            const uint32_t* h = half_buf + 4 * m;
+            npu_hw::cbo_zero_line(o);
+            o[0] = h[0];
+            o[1] = h[1];
+            o[2] = h[2];
+            o[3] = h[3];
+            o[4] = npu(NPU_VEC, 1, 0);
+            o[5] = npu(NPU_VEC, 1, 0);
+            o[6] = npu(NPU_VEC, 1, 0);
+            o[7] = npu(NPU_VEC, 1, 0);
+          }
+          npu(NPU_VEC, 2, 0);   // STOP
+          pending_half = false;
+          continue;
+        }
+      }
+      pending_half = false;
+      npu(NPU_READ_Q, (uintptr_t)mc | bank, (uintptr_t)groups);   // QSTART
       for (int m = 0; m < mc; ++m) {
         int8_t* o = out + (size_t)(m0 + m) * N + n0;
         for (int g = 0; g < groups; ++g) {

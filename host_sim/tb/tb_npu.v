@@ -14,16 +14,18 @@ module tb_npu;
     wire [31:0] araddr;  wire [7:0] arlen;  wire arvalid;  reg arready;
     reg  [31:0] rdata;   reg rlast, rvalid;  wire rready;
     wire awvalid, wvalid;
+    wire [31:0] awaddr, wdata;  wire [7:0] awlen;  wire [3:0] wstrb;  wire wlast;
+    reg  awready, wready, bvalid;
 
     NPU dut (
         .clk(clk), .rst_n(rst_n),
         .rs1_i(rs1), .rs2_i(rs2), .NPU_out(npu_out), .NPU_start(start), .NPU_done(done),
         .funct3_i(f3), .funct7_i(32'd0),
-        .M_AXI_AWADDR(), .M_AXI_AWLEN(), .M_AXI_AWSIZE(), .M_AXI_AWBURST(), .M_AXI_AWLOCK(),
+        .M_AXI_AWADDR(awaddr), .M_AXI_AWLEN(awlen), .M_AXI_AWSIZE(), .M_AXI_AWBURST(), .M_AXI_AWLOCK(),
         .M_AXI_AWCACHE(), .M_AXI_AWPROT(), .M_AXI_AWQOS(), .M_AXI_AWUSER(),
-        .M_AXI_AWVALID(awvalid), .M_AXI_AWREADY(1'b1),
-        .M_AXI_WDATA(), .M_AXI_WSTRB(), .M_AXI_WLAST(), .M_AXI_WVALID(wvalid), .M_AXI_WREADY(1'b1),
-        .M_AXI_BRESP(2'b00), .M_AXI_BVALID(1'b0), .M_AXI_BREADY(),
+        .M_AXI_AWVALID(awvalid), .M_AXI_AWREADY(awready),
+        .M_AXI_WDATA(wdata), .M_AXI_WSTRB(wstrb), .M_AXI_WLAST(wlast), .M_AXI_WVALID(wvalid), .M_AXI_WREADY(wready),
+        .M_AXI_BRESP(2'b00), .M_AXI_BVALID(bvalid), .M_AXI_BREADY(),
         .M_AXI_ARADDR(araddr), .M_AXI_ARLEN(arlen), .M_AXI_ARSIZE(), .M_AXI_ARBURST(),
         .M_AXI_ARLOCK(), .M_AXI_ARCACHE(), .M_AXI_ARPROT(), .M_AXI_ARQOS(), .M_AXI_ARUSER(),
         .M_AXI_ARVALID(arvalid), .M_AXI_ARREADY(arready),
@@ -69,6 +71,55 @@ module tb_npu;
         end
     end
 
+    // AXI write slave：AW 排隊（最多 4 個，NPU 不該超過 2 個在等 B），W 寫進 mem（照 WSTRB），
+    // WLAST 之後隨機延遲回 B。wr_ok = 0 時 NPU 不准寫。
+    reg        wr_ok = 0;
+    reg [31:0] aw_q_addr [0:3];  reg [8:0] aw_q_len [0:3];
+    integer    aw_n = 0, w_cnt = 0, b_pend = 0, b_wait = 0, outst = 0, max_outst = 0, n_wbeats = 0;
+    reg [31:0] w_addr;
+    integer    qi2;
+    always @(posedge clk) begin
+        if (!rst_n) begin
+            awready <= 0; wready <= 0; bvalid <= 0;
+        end else begin
+            // AW
+            if (awvalid && awready) begin
+                if (!wr_ok) begin $display("ERROR: NPU wrote while not allowed"); errors = errors + 1; end
+                if (awaddr[1:0] != 0) begin $display("ERROR: unaligned AW %h", awaddr); errors = errors + 1; end
+                if ((awaddr[11:0] + (awlen + 1) * 4) > 4096) begin $display("ERROR: write burst crosses 4KB"); errors = errors + 1; end
+                aw_q_addr[aw_n] = awaddr;  aw_q_len[aw_n] = awlen + 1;  aw_n = aw_n + 1;
+                outst = outst + 1;  if (outst > max_outst) max_outst = outst;
+                if (outst > 2) begin $display("ERROR: more than 2 writes outstanding"); errors = errors + 1; end
+            end
+            awready <= (aw_n < 4) && ($random % 3 != 0);
+            // W：寫最舊的 AW
+            if (wvalid && wready) begin
+                if (aw_n == 0) begin $display("ERROR: W before AW"); errors = errors + 1; end
+                else begin
+                    w_addr = aw_q_addr[0] + w_cnt * 4;
+                    if (wstrb[0]) mem[w_addr]     = wdata[7:0];
+                    if (wstrb[1]) mem[w_addr + 1] = wdata[15:8];
+                    if (wstrb[2]) mem[w_addr + 2] = wdata[23:16];
+                    if (wstrb[3]) mem[w_addr + 3] = wdata[31:24];
+                    n_wbeats = n_wbeats + 1;
+                    w_cnt = w_cnt + 1;
+                    if (wlast !== (w_cnt == aw_q_len[0])) begin $display("ERROR: WLAST wrong"); errors = errors + 1; end
+                    if (w_cnt == aw_q_len[0]) begin
+                        for (qi2 = 0; qi2 < 3; qi2 = qi2 + 1) begin aw_q_addr[qi2] = aw_q_addr[qi2+1]; aw_q_len[qi2] = aw_q_len[qi2+1]; end
+                        aw_n = aw_n - 1;  w_cnt = 0;  b_pend = b_pend + 1;
+                    end
+                end
+            end
+            wready <= (aw_n > 0) && ($random % 4 != 0);
+            // B
+            if (bvalid) begin bvalid <= 0; b_pend = b_pend - 1; outst = outst - 1; end
+            else if (b_pend > 0) begin
+                if (b_wait == 0) begin bvalid <= 1; b_wait = $random & 15; end
+                else b_wait = b_wait - 1;
+            end
+        end
+    end
+
     // ---- 發一個 NPU 指令，等 done ----
     integer cyc;
     task npu_op(input [2:0] fn, input [31:0] a, input [31:0] b, output [31:0] res);
@@ -80,7 +131,6 @@ module tb_npu;
                 if (cyc > 2000000) begin $display("ERROR: timeout fn=%0d", fn); $finish; end
             end
             res = npu_out;
-            if (awvalid || wvalid) begin $display("ERROR: NPU wrote"); errors = errors + 1; end
         end
     endtask
 
@@ -125,12 +175,12 @@ module tb_npu;
         for (t = 0; t < 40; t = t + 1) begin
             // 隨機尺寸（前幾個固定成邊界情況）
             case (t)
-                0: begin M = 1;   Kw = 1;   N = 1;  end
+                0: begin M = 1;   Kw = 2;   N = 1;  end
                 1: begin M = 3;   Kw = 2;   N = 16; end
                 2: begin M = 125; Kw = 16;  N = 20; end
                 3: begin M = 2;   Kw = 512; N = 3;  end
                 4: begin M = 125; Kw = 32;  N = 125; end
-                default: begin M = 1 + ($random & 32'h7f) % 130; Kw = 1 + ($random & 32'hff) % 64; N = 1 + ($random & 32'h3f); end
+                default: begin M = 1 + ($random & 32'h7f) % 130; Kw = 2 * (1 + ($random & 32'hff) % 32); N = 1 + ($random & 32'h3f); end
             endcase
             K = Kw * 4;
             ones = (t % 3) != 1;
@@ -219,11 +269,134 @@ module tb_npu;
                 end
             end
             $display("test %0d: M=%0d K=%0d N=%0d ones=%0d run=%0d cycles (ideal %0d)  errors=%0d",
-                     t, M, K, N, ones, run_cycles, (M + ones) * Kw, errors);
+                     t, M, K, N, ones, run_cycles, (M + ones) * Kw / 2, errors);
+        end
+        // ================= 非同步 GEMM：W / C 雙緩衝 =================
+        // 和新的 npu_gemm.cc 一樣的順序：LOAD_W(t+1) 和 RUN(t+1) 在背景跑，同時讀 tile t 的結果
+        begin : async_tests
+            integer at, T, tt, bk, nl2, lanes2, achk, nt, use_wb, oa;
+            achk = 0;
+            for (at = 0; at < 12; at = at + 1) begin
+                case (at)
+                    0: begin M = 125; Kw = 128; N = 64;  end   // QKV / out-proj 的形狀（縮小 N）
+                    1: begin M = 125; Kw = 16;  N = 125; end   // attention：K = 64
+                    2: begin M = 63;  Kw = 512; N = 20;  end   // FFN2：K = 2048
+                    3: begin M = 1;   Kw = 2;   N = 33;  end
+                    default: begin M = 1 + ($random & 32'h7fffffff) % 130; Kw = 2 * (1 + ($random & 32'h7fffffff) % 32);
+                                   N = 1 + ($random & 32'h7fffffff) % 70; end
+                endcase
+                if (at % 2 == 0) N = ((N + 3) / 4) * 4;   // 偶數的測試：N 是 4 的倍數，結果用 WB 寫回
+                use_wb = 0;   // WB 已移除
+                K = Kw * 4;
+                ones = (at % 3) != 1;
+                xa = 4096;
+                wa = xa + M * K + 256;
+                oa = 196608;   // WB 的輸出（M * N ≤ 130 * 128 < 64 KB）
+                if (wa + N * K >= MEMB) begin N = (MEMB - wa) / K - 1; end
+                for (s = 0; s < M * K; s = s + 1) mem[xa + s] = $random;
+                for (s = 0; s < N * K; s = s + 1) mem[wa + s] = $random;
+                T = (N + 15) / 16;
+                npu_op(1, xa, M * Kw, r);
+                // 這次的 requant 參數（每個 tile 都一樣）
+                q_mult  = 32'sh40000000 + ($random & 32'h3fffffff);
+                q_shift = -(($random & 32'h7fffffff) % 20);
+                q_off   = ($random % 128);  q_min = -128;  q_max = 127;  q_rowen = 0;
+                npu_op(6, 32'h2000, q_mult, r);  npu_op(6, 32'h2001, q_shift, r);
+                npu_op(6, 32'h2002, q_off, r);   npu_op(6, 32'h2003, q_min, r);
+                npu_op(6, 32'h2004, q_max, r);   npu_op(6, 32'h2005, 0, r);
+                // prologue：tile 0 → bank 0
+                lanes2 = (N < 16) ? N : 16;
+                npu_op(2, wa, (lanes2 << 16) | Kw, r);
+                npu_op(3, M | (ones << 16), Kw, r);
+                for (tt = 0; tt < T; tt = tt + 1) begin
+                    bk = tt & 1;
+                    lanes2 = (N - tt * 16 < 16) ? N - tt * 16 : 16;
+                    if (tt + 1 < T) begin
+                        nt = (N - (tt + 1) * 16 < 16) ? N - (tt + 1) * 16 : 16;
+                        if (at % 2) repeat ($random & 255) @(negedge clk);
+                        npu_op(2, wa + (tt + 1) * 16 * K, (nt << 16) | Kw | ((bk ^ 1) << 24), r);
+                        npu_op(3, M | (ones << 16) | ((bk ^ 1) << 18) | ((bk ^ 1) << 19), Kw, r);
+                    end
+                    // tile tt 的結果（bank bk），RUN(tt+1) 同時在跑
+                    for (l = 0; l < lanes2; l = l + 1) begin
+                        for (m = 0; m < M; m = m + 1) begin
+                            sum = 0;
+                            for (k = 0; k < K; k = k + 1)
+                                sum = sum + $signed(mem[xa + m * K + k]) * $signed(mem[wa + (tt * 16 + l) * K + k]);
+                            sumc[l][m] = sum;
+                            if ((m % 7) == (l % 7)) begin   // 抽查 READ_C（全部都由 QSTART 檢查）
+                                npu_op(4, m | (bk << 9), l, r);
+                                achk = achk + 1;
+                                if ($signed(r) !== sum) begin
+                                    if (errors < 10) $display("ERROR async t=%0d tile=%0d n=%0d m=%0d: got %0d exp %0d",
+                                                              at, tt, tt * 16 + l, m, $signed(r), sum);
+                                    errors = errors + 1;
+                                end
+                            end
+                        end
+                        if (ones) begin
+                            sumw = 0;
+                            for (k = 0; k < K; k = k + 1) sumw = sumw + $signed(mem[wa + (tt * 16 + l) * K + k]);
+                            npu_op(4, M | (bk << 9), l, r);
+                            achk = achk + 1;
+                            if ($signed(r) !== sumw) begin
+                                if (errors < 10) $display("ERROR async ones t=%0d tile=%0d n=%0d: got %0d exp %0d",
+                                                          at, tt, tt * 16 + l, $signed(r), sumw);
+                                errors = errors + 1;
+                            end
+                        end
+                    end
+                    for (l = 0; l < 16; l = l + 1) begin
+                        chanv[l] = $random % (1 << 22);
+                        npu_op(6, l, chanv[l], r);
+                    end
+                    if (use_wb) begin
+                        wr_ok = 1;
+                        npu_op(6, 32'h6000, oa + tt * 16, r);           // base
+                        npu_op(6, 32'h6001, N, r);                      // stride
+                        npu_op(6, 32'h6002, lanes2 / 4, r);             // G
+                        npu_op(6, 32'h6003, M, r);                      // rows
+                        npu_op(6, 32'h6004, 4'hf, r);
+                        npu_op(6, 32'h6005, 0, r);                      // start
+                        npu_op(5, M | (bk << 9), (lanes2 + 3) / 4, r);  // QSTART
+                        npu_op(7, 3, 0, r);                             // WAIT
+                        wr_ok = 0;
+                        for (m = 0; m < M; m = m + 1)
+                            for (j = 0; j < lanes2; j = j + 1) begin
+                                achk = achk + 1;
+                                if ($signed(mem[oa + m * N + tt * 16 + j]) !== ref_q(sumc[j][m] + chanv[j])) begin
+                                    if (errors < 10) $display("ERROR WB gemm t=%0d tile=%0d m=%0d lane=%0d got %0d exp %0d",
+                                        at, tt, m, j, $signed(mem[oa + m * N + tt * 16 + j]), ref_q(sumc[j][m] + chanv[j]));
+                                    errors = errors + 1;
+                                end
+                            end
+                    end else begin
+                    npu_op(5, M | (bk << 9), (lanes2 + 3) / 4, r);      // QSTART（bank bk）
+                    for (m = 0; m < M; m = m + 1)
+                        for (g = 0; g < 4; g = g + 1)
+                            if (4 * g < lanes2) begin
+                                if (at % 4 == 3) repeat ($random & 15) @(negedge clk);
+                                npu_op(7, 1, 0, r);
+                                for (j = 0; j < 4; j = j + 1)
+                                    if (4 * g + j < lanes2) begin
+                                        achk = achk + 1;
+                                        if ($signed(r[j*8 +: 8]) !== ref_q(sumc[4*g+j][m] + chanv[4*g+j])) begin
+                                            if (errors < 10) $display("ERROR async Q t=%0d tile=%0d m=%0d lane=%0d got %0d exp %0d",
+                                                at, tt, m, 4*g+j, $signed(r[j*8 +: 8]), ref_q(sumc[4*g+j][m] + chanv[4*g+j]));
+                                            errors = errors + 1;
+                                        end
+                                    end
+                            end
+                    end
+                    npu_op(7, 2, 0, r);                                 // STOP
+                end
+                $display("async test %0d: M=%0d K=%0d N=%0d tiles=%0d ones=%0d wb=%0d errors=%0d", at, M, K, N, T, ones, use_wb, errors);
+            end
+            $display("async values checked: %0d", achk);
         end
         // ================= VEC：逐元素運算 =================
         begin : vec_tests
-            integer vt, n, Ha, Pa, Hb, Pb, kind, e, ia, ib, ta, tb2, sv, nw, aa, bb, vchk;
+            integer vt, n, Ha, Pa, Hb, Pb, kind, e, ia, ib, ta, tb2, sv, nw, aa, bb, vchk, ob, vwb;
             reg signed [31:0] tab1 [0:255];
             reg signed [31:0] tab2 [0:255];
             reg signed [7:0]  av, bv, expv;
@@ -259,10 +432,22 @@ module tb_npu;
                 npu_op(6, 32'h5003, Hb, r);  npu_op(6, 32'h5004, Pb, r);
                 npu_op(1, aa, (Pa + 3) / 4, r);                 // A → X_mem
                 npu_op(1, bb, ((Pb + 3) / 4) | 32'h80000000, r);  // B → B_mem
-                npu_op(7, 0, 0, r);                             // START
                 nw = (n + 3) / 4;
+                vwb = 0;   // WB 已移除
+                ob = 163840;
+                if (vwb) begin
+                    mem[ob + n] = 8'h5a;  mem[ob + n + 1] = 8'h5a;  mem[ob + n + 2] = 8'h5a;   // 後面不能被寫到
+                    wr_ok = 1;
+                    npu_op(6, 32'h6000, ob, r);  npu_op(6, 32'h6001, 0, r);
+                    npu_op(6, 32'h6002, nw, r);  npu_op(6, 32'h6003, 1, r);
+                    npu_op(6, 32'h6004, (n % 4 == 0) ? 4'hf : ((1 << (n % 4)) - 1), r);
+                    npu_op(6, 32'h6005, 0, r);
+                end
+                npu_op(7, 0, 0, r);                             // START
+                if (vwb) begin npu_op(7, 3, 0, r); wr_ok = 0; end   // WAIT
                 for (e = 0; e < n; e = e + 1) begin
-                    if (e % 4 == 0) begin
+                    if (vwb) r[(e%4)*8 +: 8] = mem[ob + e];
+                    else if (e % 4 == 0) begin
                         if (vt % 2) repeat ($random & 31) @(negedge clk);   // 慢慢讀
                         npu_op(7, 1, 0, r);
                     end
@@ -283,12 +468,117 @@ module tb_npu;
                         errors = errors + 1;
                     end
                 end
+                if (vwb && (mem[ob + n] !== 8'h5a || mem[ob + n + 1] !== 8'h5a || mem[ob + n + 2] !== 8'h5a)) begin
+                    $display("ERROR VEC WB wrote past the end (n=%0d)", n);  errors = errors + 1;
+                end
                 npu_op(7, 2, 0, r);                             // STOP
                 $display("vec test %0d: kind=%0d n=%0d Ha=%0d Pa=%0d Hb=%0d Pb=%0d last VEC read %0d cycles errors=%0d",
                          vt, kind, n, Ha, Pa, Hb, Pb, cyc, errors);
             end
             $display("VEC elements checked: %0d", vchk);
         end
+        // ================= SMX：int8 softmax =================
+        begin : smx_tests
+            integer st, L, R, n, e, rr, c, xa2, sum_ref, nw, schk, dd;
+            reg [31:0] expT [0:255];
+            reg [31:0] accT [0:255];
+            reg [7:0]  mxv  [0:1023];
+            reg [30:0] scv  [0:1023];
+            reg [4:0]  exv  [0:1023];
+            reg signed [7:0] xv, mxr;
+            reg [63:0] p;
+            reg [31:0] h, msk, rres, o, expo;
+            schk = 0;
+            for (st = 0; st < 10; st = st + 1) begin
+                case (st)
+                    0: begin L = 125; R = 8;    end   // 一個 head 的幾列
+                    1: begin L = 1;   R = 5;    end
+                    2: begin L = 511; R = 2;    end
+                    3: begin L = 125; R = 1024; end   // 整個 attention 張量（8 head × 125 列）
+                    4: begin L = 7;   R = 3;    end
+                    default: begin L = 1 + ($random & 32'h7fffffff) % 200; R = 1 + ($random & 32'h7fffffff) % 60; end
+                endcase
+                n = L * R;
+                xa2 = 4096;
+                for (e = 0; e < n; e = e + 1) begin
+                    // 有時候值域很窄（很多重複的 d），有時候很寬
+                    if (st % 3 == 0) mem[xa2 + e] = ($random % 20) - 30;
+                    else mem[xa2 + e] = $random;
+                end
+                // 表格：expT 單調遞減、超過有效範圍填 0；accT 在 2^19 以內
+                dd = 100 + ($random & 32'h7fffffff) % 157;   // 有效的 d 個數
+                for (e = 0; e < 256; e = e + 1) begin
+                    expT[e] = (e < dd) ? (32'h7fffffff >> (e / 16)) - (($random & 32'hffff)) : 32'd0;
+                    accT[e] = (e < dd) ? (32'h80000 >> (e / 16)) - (e < 16 ? 0 : ($random & 32'hff)) : 32'd0;
+                    npu_op(0, 32'h50000000 | e, expT[e], r);
+                    npu_op(0, 32'h50000100 | e, accT[e], r);
+                end
+                npu_op(1, xa2, (n + 3) / 4, r);                       // 資料 → X_mem
+                npu_op(0, 32'h10000000 | L, R, r);                  // START_A
+                for (rr = 0; rr < R; rr = rr + 1) begin
+                    mxr = -128;
+                    for (c = 0; c < L; c = c + 1) begin
+                        xv = mem[xa2 + rr * L + c];
+                        if (xv > mxr) mxr = xv;
+                    end
+                    mxv[rr] = mxr;
+                    sum_ref = 0;
+                    for (c = 0; c < L; c = c + 1) begin
+                        xv = mem[xa2 + rr * L + c];
+                        sum_ref = sum_ref + accT[(mxr - xv) & 8'hff];
+                    end
+                    if (st % 2) repeat ($random & 63) @(negedge clk);
+                    npu_op(0, 32'h20000000, rr, r);                 // READ_SUM
+                    schk = schk + 1;
+                    if (r !== sum_ref) begin
+                        if (errors < 10) $display("ERROR SMX sum st=%0d row=%0d got %0d exp %0d", st, rr, r, sum_ref);
+                        errors = errors + 1;
+                    end
+                    scv[rr] = 31'h40000000 + ($random & 32'h3fffffff);
+                    exv[rr] = 20 + ($random & 32'h7fffffff) % 12;
+                    npu_op(0, 32'h30000000 | (exv[rr] << 16) | rr, scv[rr], r);   // SET_ROW
+                end
+                if (0) begin   // WB 已移除
+                    mem[133120 + n] = 8'h5a;
+                    wr_ok = 1;
+                    npu_op(6, 32'h6000, 133120, r);  npu_op(6, 32'h6001, 0, r);
+                    npu_op(6, 32'h6002, (n + 3) / 4, r);  npu_op(6, 32'h6003, 1, r);
+                    npu_op(6, 32'h6004, (n % 4 == 0) ? 4'hf : ((1 << (n % 4)) - 1), r);
+                    npu_op(6, 32'h6005, 0, r);
+                end
+                npu_op(0, 32'h40000000, 0, r);                      // START_B
+                if (0) begin npu_op(7, 3, 0, r); wr_ok = 0; end
+                for (e = 0; e < n; e = e + 1) begin
+                    if (0) r[(e%4)*8 +: 8] = mem[133120 + e];
+                    else if (e % 4 == 0) begin
+                        npu_op(7, 1, 0, r);
+                    end
+                    rr = e / L;
+                    xv = mem[xa2 + e];
+                    mxr = mxv[rr];
+                    expo = expT[(mxr - xv) & 8'hff];
+                    p = expo * scv[rr] + 64'd1073741824;
+                    h = p[62:31];
+                    msk = (32'd1 << exv[rr]) - 1;
+                    rres = (h >> exv[rr]) + (((h & msk) > (msk >> 1)) ? 1 : 0);
+                    o = rres - 128;
+                    if ($signed(o) > 127) o = 127;
+                    schk = schk + 1;
+                    if (r[(e%4)*8 +: 8] !== o[7:0]) begin
+                        if (errors < 10) $display("ERROR SMX out st=%0d e=%0d got %0d exp %0d", st, e,
+                                                  $signed(r[(e%4)*8 +: 8]), $signed(o[7:0]));
+                        errors = errors + 1;
+                    end
+                end
+                if (0 && mem[133120 + n] !== 8'h5a && (n % 4 != 0)) begin
+                    $display("ERROR SMX WB wrote past the end");  errors = errors + 1;
+                end
+                npu_op(7, 2, 0, r);                                 // STOP
+                $display("smx test %0d: L=%0d rows=%0d valid_d=%0d errors=%0d", st, L, R, dd, errors);
+            end
+            $display("SMX values checked: %0d", schk);
+        end
+        $display("WB beats written: %0d, max outstanding writes: %0d", n_wbeats, max_outst);
         if (errors == 0) $display("ALL PASS"); else $display("FAILED: %0d errors", errors);
         $finish;
     end

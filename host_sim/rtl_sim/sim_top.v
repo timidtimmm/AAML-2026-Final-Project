@@ -18,7 +18,7 @@ module sim_top (
 
     // NPU AXI (32-bit)
     output [31:0] n_awaddr, output [7:0] n_awlen, output n_awvalid, input n_awready,
-    output [31:0] n_wdata,  output n_wlast, output n_wvalid, input n_wready,
+    output [31:0] n_wdata,  output [3:0] n_wstrb, output n_wlast, output n_wvalid, input n_wready,
     input  n_bvalid, output n_bready,
     output [31:0] n_araddr, output [7:0] n_arlen, output n_arvalid, input n_arready,
     input  [31:0] n_rdata,  input n_rlast, input n_rvalid, output n_rready,
@@ -104,7 +104,7 @@ module sim_top (
         .M_AXI_AWADDR(n_awaddr), .M_AXI_AWLEN(n_awlen), .M_AXI_AWSIZE(), .M_AXI_AWBURST(),
         .M_AXI_AWLOCK(), .M_AXI_AWCACHE(), .M_AXI_AWPROT(), .M_AXI_AWQOS(), .M_AXI_AWUSER(),
         .M_AXI_AWVALID(n_awvalid), .M_AXI_AWREADY(n_awready),
-        .M_AXI_WDATA(n_wdata), .M_AXI_WSTRB(), .M_AXI_WLAST(n_wlast), .M_AXI_WVALID(n_wvalid),
+        .M_AXI_WDATA(n_wdata), .M_AXI_WSTRB(n_wstrb), .M_AXI_WLAST(n_wlast), .M_AXI_WVALID(n_wvalid),
         .M_AXI_WREADY(n_wready), .M_AXI_BRESP(2'b00), .M_AXI_BVALID(n_bvalid), .M_AXI_BREADY(n_bready),
         .M_AXI_ARADDR(n_araddr), .M_AXI_ARLEN(n_arlen), .M_AXI_ARSIZE(), .M_AXI_ARBURST(),
         .M_AXI_ARLOCK(), .M_AXI_ARCACHE(), .M_AXI_ARPROT(), .M_AXI_ARQOS(), .M_AXI_ARUSER(),

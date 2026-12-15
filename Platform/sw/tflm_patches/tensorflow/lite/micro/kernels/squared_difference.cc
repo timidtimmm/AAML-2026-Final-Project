@@ -180,7 +180,10 @@ void EvalQuantizedSquaredDifference(TfLiteContext* context, TfLiteNode* node,
                    tflite::micro::GetTensorData<int8_t>(input2),
                    tflite::micro::GetTensorShape(output),
                    tflite::micro::GetTensorData<int8_t>(output))));
-  if (data->requires_broadcast) {
+  // AAML: decided from the shapes seen now (bert_plan may run this op on a
+  // reduced shape), not the ones Prepare saw.
+  if (!(tflite::micro::GetTensorShape(input1) ==
+        tflite::micro::GetTensorShape(input2))) {
     reference_integer_ops::BroadcastBinaryFunction4DSlow(
         op_data->arithmetic_params, tflite::micro::GetTensorShape(input1),
         tflite::micro::GetTensorData<T>(input1),

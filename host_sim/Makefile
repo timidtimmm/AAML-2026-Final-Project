@@ -19,7 +19,7 @@ TFLM_SRCS := $(shell find $(SRC) \( -name "*.cc" -o -name "*.c" \) 2>/dev/null |
                grep -vE "_test.cc|_benchmark.cc|arc_mli|ethosu|/tools/|/examples/|fft2d|debug_log.cc|/testing/|test_helper|recording_|mock_|kernel_runner|conv_test_common|/testdata/|spectrogram|mfcc")
 TFLM_OBJS := $(patsubst $(SRC)/%,$(OBJ)/tflm/%.o,$(TFLM_SRCS))
 APP_SRCS  := host_main.cc host_npu.cc $(SW)/app/model_io.cc $(SW)/project/tflm_ops.cc \
-             $(SW)/models/bert_stream_fe_profile.cc $(wildcard $(SW)/project/npu_*.cc)
+             $(SW)/models/bert_stream_fe_profile.cc $(wildcard $(SW)/project/npu_*.cc) $(SW)/project/bert_plan.cc
 APP_OBJS  := $(patsubst %,$(OBJ)/app/%.o,$(notdir $(APP_SRCS)))
 vpath %.cc . $(SW)/app $(SW)/project $(SW)/models
 

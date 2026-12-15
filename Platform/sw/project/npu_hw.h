@@ -11,12 +11,29 @@
 #include "cfu.h"
 
 #define NPU_LOAD_X 1   // rs1 = addr, rs2 = words (rs2[31] = 1: into B_mem)
-#define NPU_LOAD_W 2   // rs1 = addr, rs2 = (lanes << 16) | Kw
-#define NPU_RUN    3   // rs1 = M | (ones << 16), rs2 = Kw
-#define NPU_READ_C 4   // rs1 = m, rs2 = lane
-#define NPU_READ_Q 5   // QSTART: rs1 = rows, rs2 = groups; results via NPU_VEC read
+#define NPU_LOAD_W 2   // rs1 = addr, rs2 = (bank << 24) | (lanes << 16) | Kw   (async)
+#define NPU_RUN    3   // rs1 = M | (ones << 16) | (onesw << 17) | (w bank << 18) | (c bank << 19), rs2 = Kw   (async)
+#define NPU_READ_C 4   // rs1 = m | (c bank << 9), rs2 = lane
+#define NPU_READ_Q 5   // QSTART: rs1 = rows | (c bank << 9), rs2 = groups; results via NPU_VEC read
 #define NPU_SET    6   // rs1 = selector, rs2 = value
 #define NPU_VEC    7   // rs1 = 0 start, 1 next 4 element-wise results, 2 stop
+#define NPU_SMX    0   // int8 softmax: rs1[31:28] = sub-op (see NPU.v)
+
+// SMX sub-ops (rs1[31:28])
+#define NPU_SMX_START_A 0x10000000u   // | L,  rs2 = rows
+#define NPU_SMX_READSUM 0x20000000u   // rs2 = row
+#define NPU_SMX_SETROW  0x30000000u   // | exponent << 16 | row,  rs2 = scale
+#define NPU_SMX_START_B 0x40000000u
+#define NPU_SMX_SETTAB  0x50000000u   // | 0x100 (accT) | d,  rs2 = value
+
+// Feature switches (all 1 = fastest). Turning one off falls back to the
+// previous, simpler path; useful when bringing up a new bitstream.
+#ifndef NPU_LAZY_RESHAPE    // int8 RESHAPE copy deferred to the next op
+#define NPU_LAZY_RESHAPE 1
+#endif
+#ifndef NPU_HW_MEAN         // MEAN row sums on the NPU
+#define NPU_HW_MEAN 1
+#endif
 
 namespace npu_hw {
 
@@ -30,7 +47,50 @@ inline uint32_t op(uint32_t f3, uintptr_t a, uintptr_t b) {
     case NPU_READ_Q: return cfu_raw_op(NPU_READ_Q, 0, a, b);
     case NPU_SET:    return cfu_raw_op(NPU_SET, 0, a, b);
     case NPU_VEC:    return cfu_raw_op(NPU_VEC, 0, a, b);
+    case NPU_SMX:    return cfu_raw_op(NPU_SMX, 0, a, b);
     default:         return cfu_raw_op(NPU_READ_C, 0, a, b);
+  }
+}
+
+// cbo.zero (Zicboz): the D-cache line holding `p` becomes all zero and dirty,
+// without reading it from memory first. Used right before the CPU overwrites a
+// whole output line, so the store does not have to fetch the old line from DDR
+// (write-allocate). Turn off with NPU_CBO_ZERO=0 (e.g. on an older bitstream).
+#ifndef NPU_CBO_ZERO
+#define NPU_CBO_ZERO 1
+#endif
+inline void cbo_zero_line(void* p) {
+#if defined(__riscv) && NPU_CBO_ZERO
+  register uintptr_t a0 asm("a0") = (uintptr_t)p;
+  __asm__ volatile(".balign 4\n\t.word 0x0045200F" : "+r"(a0) : : "memory");
+#else
+  (void)p;
+#endif
+}
+// Zero every line that lies entirely inside [p, p + n) (the caller then
+// writes all of [p, p + n), so nothing else in those lines is lost).
+inline void zero_lines(void* p, size_t n) {
+#if defined(__riscv) && NPU_CBO_ZERO
+  uintptr_t a = ((uintptr_t)p + kLine - 1) & ~(kLine - 1);
+  const uintptr_t e = (uintptr_t)p + n;
+  for (; a + kLine <= e; a += kLine) cbo_zero_line((void*)a);
+#else
+  (void)p;
+  (void)n;
+#endif
+}
+// Store n_words results from the FIFO (VEC READ) to the word-aligned out,
+// zeroing each whole line first.
+inline void fifo_to_words(uint32_t* o, int n_words) {
+  uint32_t* const end = o + n_words;
+  while (o < end) {
+    if (NPU_CBO_ZERO && ((uintptr_t)o & (kLine - 1)) == 0 && end - o >= 8) {
+      cbo_zero_line(o);
+      for (int k = 0; k < 8; ++k) o[k] = op(NPU_VEC, 1, 0);
+      o += 8;
+    } else {
+      *o++ = op(NPU_VEC, 1, 0);
+    }
   }
 }
 

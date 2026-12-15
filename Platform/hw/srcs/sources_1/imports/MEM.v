@@ -88,6 +88,7 @@ module MEM
     ,output          dcache_flush_o
     ,output          dcache_invalidate_o
     ,output          dcache_writeback_o
+    ,output          dcache_zero_o       // cbo.zero
     ,output          dcache_clean_all_o  // fence.i: level request, held until dcache_clean_done_i
     ,input           dcache_clean_done_i
     ,input   [31:0]  dcache_resp_data_i
@@ -200,9 +201,9 @@ lsu u_lsu (
     .writeback_value_o (lsu_writeback_value), .writeback_valid_o (lsu_writeback_valid)
 );
 
-// dcache_zero_o and icache_invalidate_o are left unconnected: dcache_pro.v has
-// no zero port (cbo.zero is decoded but never reaches the cache), and the
-// I-cache invalidate now travels through Backend_top's redirect path instead.
+// icache_invalidate_o is left unconnected: the I-cache invalidate travels
+// through Backend_top's redirect path instead. cbo.zero goes to dcache_pro's
+// zero_i (AAML final project: zero a line without reading it from memory).
 mmu u_mmu (
     .clk_i               (clk_i), .rst_i               (rst_i), .priv_i              (2'b00),
     .lsu_in_addr_i       (lsu_mmu_addr), .lsu_in_data_i       (lsu_mmu_data),
@@ -216,7 +217,7 @@ mmu u_mmu (
     .dcache_rd_o         (mmu_dcache_rd), .dcache_wr_o         (mmu_dcache_wr),
     .dcache_mask_o       (mmu_dcache_mask), .dcache_flush_o      (dcache_flush_o),
     .dcache_invalidate_o (dcache_invalidate_o), .dcache_writeback_o  (dcache_writeback_o),
-    .dcache_zero_o       (), .cdma_data_i         (cdma_data_i),
+    .dcache_zero_o       (dcache_zero_o), .cdma_data_i         (cdma_data_i),
     .cdma_valid_i        (cdma_valid_i), .cdma_wr_o           (cdma_wr_o), .cdma_rd_o           (cdma_rd_o),
     .icache_invalidate_o ()
 );

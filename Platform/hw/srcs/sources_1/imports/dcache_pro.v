@@ -40,6 +40,7 @@ module dcache_pro(
 	input invalidate_i,
 	input flush_i,
 	input writeback_i,
+	input zero_i,            // cbo.zero: the whole line becomes 0 (dirty), without reading memory
 	input clean_all_i,       // fence.i: write back every dirty line (level, held until clean_done_o)
 	output clean_done_o,     // one-cycle pulse when the whole-cache writeback walk has finished
 	
@@ -101,6 +102,7 @@ module dcache_pro(
     reg hold_match1;
     reg hold_wb;
 	reg hold_flush;
+	reg hold_zero;
 	reg [17:0]hold_tag0;
 	reg [17:0]hold_tag1;
 	
@@ -135,6 +137,7 @@ module dcache_pro(
 	parameter CL_WM = 8;        // fence.i walk: write that line to memory
 	parameter CL_WMEND = 9;     // fence.i walk: wait for the write response, then clear dirty
 	parameter CL_DONE = 10;     // fence.i walk: all 512 sets clean
+	parameter ZFILL = 11;       // cbo.zero miss: install a zero line in the LRU way (after writing back a dirty victim)
 
     reg [3:0]cs, ns;
 
@@ -177,6 +180,7 @@ module dcache_pro(
 			hold_data_i      <= 0;
 			hold_flush       <= 0;
 			hold_wb          <= 0;
+			hold_zero        <= 0;
 			hold_mask        <= 0;
 			hold_match0      <= 0;
             hold_match1      <= 0;end
@@ -190,6 +194,7 @@ module dcache_pro(
             hold_data_i      <=  cpu_data_i;
 			hold_flush       <=  flush_i;
             hold_wb          <=  writeback_i;
+            hold_zero        <=  zero_i;
             hold_mask        <=  mask_i; 
             hold_match0      <= match0;
             hold_match1      <= match1;end
@@ -212,6 +217,8 @@ module dcache_pro(
 					else if(flush_i | writeback_i)begin
 						ns = (match1 & dty_1 | match0 & dty_0) ? WM : IDLE;
 					end
+					else if(zero_i)
+						ns = match ? IDLE : (is_dty ? WM : ZFILL);
 					else if(invalidate_i | hit | !comp_mode ) begin
 						ns = IDLE;
 					end
@@ -224,7 +231,7 @@ module dcache_pro(
 					else
 						ns = WM;
 			WMEND: 	if(wm_complete & wm_success)begin //update cache block&status
-						ns = (hold_wb | hold_flush) ? IDLE : RM;
+						ns = (hold_wb | hold_flush) ? IDLE : (hold_zero ? ZFILL : RM);
 					end
 				    else if(wm_complete & ~wm_success)
 				        ns = IDLE;
@@ -257,6 +264,7 @@ module dcache_pro(
 					else
 						ns = CL_WMEND;
 			CL_DONE: ns = IDLE;
+			ZFILL  : ns = IDLE;
 			default:ns = IDLE;
 		endcase
 	end
@@ -275,6 +283,17 @@ module dcache_pro(
 			IDLE :  if(flush_i | writeback_i)begin
 						wr_vld = flush_i ? {match1& ~dty_1,match0& ~dty_0} : 2'b00;
 						data_vld = ns == IDLE;
+					end
+					else if(zero_i) begin
+						if(match) begin          // hit: overwrite the line with zeros, mark dirty
+							mem_wr = {match1, match0};
+							wr_vld = mem_wr;
+							vld_i  = 1;
+							wr_dty = mem_wr;
+							dty_i  = 1;
+							do_lru = 1;
+							data_vld = 1;
+						end
 					end
 					else if(invalidate_i) begin
                         wr_vld = {match1,match0};
@@ -309,6 +328,15 @@ module dcache_pro(
 				        {exception_saf,exception_laf} = {hold_cpu_wr,~hold_cpu_wr};
 			CL_WMEND: if(wm_complete)   // clear dirty even on a failed write, so the walk always terminates
 						wr_dty = {walk_way, ~walk_way};
+			ZFILL : begin               // same way choice as a refill (RMEND), data = 0, dirty
+						mem_wr = {lru, ~lru};
+						wr_vld = mem_wr;
+						vld_i  = 1;
+						wr_dty = mem_wr;
+						dty_i  = 1;
+						do_lru = 1;
+						data_vld = 1;
+					end
 			RECOMP: begin
                         //cpu_wr = {(hold_tag_i == tag_1) & hold_cpu_wr, (hold_tag_i == tag_0) & hold_cpu_wr};
                         cpu_wr = {lru & hold_cpu_wr, ~lru & hold_cpu_wr};
@@ -337,7 +365,7 @@ module dcache_pro(
 			cache_idx_i = idx_i;
 			cache_ofs_i = word_ofs_i;
 			cache_mask = mask_i;
-			cache_mem_data_i = rm_data;
+			cache_mem_data_i = zero_i ? 256'd0 : rm_data;
 			cache_cpu_data_i = cpu_data_i;end
 		else if(cs == WM)begin //RO cache, tag & data
 			cache_tag_i = hold_tag_i;
@@ -373,6 +401,13 @@ module dcache_pro(
 			cache_ofs_i = 0;
 			cache_mask = 0;
 			cache_mem_data_i = rm_data;
+			cache_cpu_data_i = 0;end
+		else if(cs == ZFILL)begin
+			cache_tag_i = hold_tag_i;
+			cache_idx_i = hold_idx_i;
+			cache_ofs_i = 0;
+			cache_mask = 0;
+			cache_mem_data_i = 256'd0;
 			cache_cpu_data_i = 0;end
 		else if(cs == RECOMP)begin
 			cache_tag_i = hold_tag_i;

@@ -182,7 +182,7 @@ int main(int argc, char** argv) {
     const uint32_t d_awaddr = t->d_awaddr, n_awaddr = t->n_awaddr;
     uint32_t d_wdata[8];
     memcpy(d_wdata, t->d_wdata.data(), 32);
-    const uint32_t d_wstrb = t->d_wstrb, n_wdata = t->n_wdata;
+    const uint32_t d_wstrb = t->d_wstrb, n_wdata = t->n_wdata, n_wstrb = t->n_wstrb;
     const bool d_wlast = t->d_wlast, n_wlast = t->n_wlast;
     const uint32_t m_awaddr = t->m_awaddr, m_wdata = t->m_wdata, m_araddr = t->m_araddr;
     const bool retire = t->dbg_ex_retire;
@@ -216,7 +216,9 @@ int main(int argc, char** argv) {
     if (d_b) { dw.bpend = false; dw.busy = false; }
     if (n_aw) { nw.busy = true; nw.addr = n_awaddr; }
     if (n_w) {
-      memcpy(mem(nw.addr), &n_wdata, 4);
+      uint8_t* np = mem(nw.addr);
+      for (int b = 0; b < 4; ++b)
+        if (n_wstrb >> b & 1) np[b] = (uint8_t)(n_wdata >> (8 * b));
       nw.addr += 4;
       if (n_wlast) nw.bpend = true;
     }

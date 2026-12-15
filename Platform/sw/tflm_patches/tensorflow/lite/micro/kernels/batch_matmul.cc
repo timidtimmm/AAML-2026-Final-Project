@@ -13,6 +13,9 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include "tensorflow/lite/kernels/internal/reference/batch_matmul.h"
 
 #include <algorithm>
@@ -27,6 +30,7 @@ limitations under the License.
 #include "tensorflow/lite/kernels/kernel_util.h"
 #include "tensorflow/lite/micro/kernels/kernel_util.h"
 #include "tensorflow/lite/micro/micro_log.h"
+#include "fast_ops.h"  // AAML: deferred RESHAPE / TRANSPOSE
 
 namespace tflite {
 namespace {
@@ -457,6 +461,116 @@ TfLiteStatus EvalInt16(TfLiteContext* context, const OpData& data,
 // LHS <..., A, B>  X  RHS<..., B, C>
 // where the leading dimensions of LHS and RHS obey broadcasting rules
 // (this Op will apply broadcasting rules).
+// AAML final project: int8 x int8 with a single LHS row (attention P x V once
+// bert_plan has found that every row of P is the same, and the last layer's
+// row 0). out[c] = sum_k (lhs[k] - zl) * (rhs[k][c] - zr), read straight from
+// the untransposed RHS, so the RHS transpose (and the NPU repack of K = 125)
+// is not needed. Same integer sum and requantization as the reference.
+// rrow / rb2: if non-zero, the RHS is read with row stride rrow and stride
+// rb2 along the third batch dim (a lazy TRANSPOSE, fastops::LazyTr); the
+// result is then built in a buffer first, as the output may overlap the RHS.
+bool GemvRowInt8(const OpData& data, const RuntimeShape& lhs_s, const int8_t* lhs,
+                 const RuntimeShape& rhs_s, const int8_t* rhs,
+                 const RuntimeShape& out_s, int8_t* out, int rrow = 0, int rb2 = 0) {
+  if (lhs_s.DimensionsCount() > 5 || rhs_s.DimensionsCount() > 5 ||
+      out_s.DimensionsCount() > 5) return false;
+  const RuntimeShape l = RuntimeShape::ExtendedShape(5, lhs_s);
+  const RuntimeShape r = RuntimeShape::ExtendedShape(5, rhs_s);
+  const RuntimeShape o = RuntimeShape::ExtendedShape(5, out_s);
+  const int K = l.Dims(4), N = r.Dims(4);
+  if (l.Dims(3) != 1 || r.Dims(3) != K || o.Dims(3) != 1 || o.Dims(4) != N ||
+      N > 512) return false;
+  int ls[3], rs[3];
+  for (int i = 0; i < 3; ++i) {
+    if ((l.Dims(i) != 1 && l.Dims(i) != o.Dims(i)) ||
+        (r.Dims(i) != 1 && r.Dims(i) != o.Dims(i))) return false;
+  }
+  ls[2] = l.Dims(2) == 1 ? 0 : K;
+  ls[1] = l.Dims(1) == 1 ? 0 : K * l.Dims(2);
+  ls[0] = l.Dims(0) == 1 ? 0 : K * l.Dims(2) * l.Dims(1);
+  rs[2] = r.Dims(2) == 1 ? 0 : K * N;
+  rs[1] = r.Dims(1) == 1 ? 0 : K * N * r.Dims(2);
+  rs[0] = r.Dims(0) == 1 ? 0 : K * N * r.Dims(2) * r.Dims(1);
+  const int row_stride = rrow ? rrow : N;
+  static int8_t tmp[4096];
+  int8_t* const out_final = out;
+  const int out_n = o.FlatSize();
+  if (rrow) {
+    if (r.Dims(0) != 1 || r.Dims(1) != 1 || out_n > (int)sizeof(tmp)) return false;
+    rs[2] = r.Dims(2) == 1 ? 0 : rb2;
+    out = tmp;
+  }
+  const QuantizationOpData& q = *data.quantization;
+  const int32_t zl = q.lhs_zero_point, zr = q.rhs_zero_point;
+  int32_t acc[512];
+  for (int b0 = 0; b0 < o.Dims(0); ++b0)
+    for (int b1 = 0; b1 < o.Dims(1); ++b1)
+      for (int b2 = 0; b2 < o.Dims(2); ++b2) {
+        const int8_t* lp = lhs + b0 * ls[0] + b1 * ls[1] + b2 * ls[2];
+        const int8_t* rp = rhs + b0 * rs[0] + b1 * rs[1] + b2 * rs[2];
+        int8_t* op = out + ((b0 * o.Dims(1) + b1) * o.Dims(2) + b2) * N;
+        int32_t psum = 0;
+        bool same = true;
+        for (int k = 0; k < K; ++k) {
+          psum += lp[k] - zl;
+          same &= lp[k] == lp[0];
+        }
+        // Every P[k] equal (the softmax of a constant row, layers where the
+        // attention scores are constant): sum_k p * V[k][c] = p * sum_k V[k][c].
+        // Column sums 4 bytes at a time: u = v + 128 in [0, 255], two 16-bit
+        // lanes per word; K <= 257 rows cannot overflow a lane (257 * 255 < 65536).
+        if (same && (N & 3) == 0 && (row_stride & 3) == 0 && N <= 512 && K <= 257 &&
+            ((uintptr_t)rp & 3) == 0) {
+          uint32_t ev[128], od[128];   // lanes: bytes 0/2 and 1/3 of each word
+          const int nw = N / 4;
+          for (int w = 0; w < nw; ++w) ev[w] = od[w] = 0;
+          const uint32_t* row = reinterpret_cast<const uint32_t*>(rp);
+          const int rw = row_stride / 4;
+          for (int k = 0; k < K; ++k, row += rw)
+            for (int w = 0; w < nw; ++w) {
+              const uint32_t u = row[w] ^ 0x80808080u;
+              ev[w] += u & 0x00ff00ffu;
+              od[w] += (u >> 8) & 0x00ff00ffu;
+            }
+          const int32_t pk = lp[0] - zl, bias = 128 * K;
+          for (int w = 0; w < nw; ++w) {
+            acc[4 * w + 0] = pk * ((int32_t)(ev[w] & 0xffff) - bias);
+            acc[4 * w + 1] = pk * ((int32_t)(od[w] & 0xffff) - bias);
+            acc[4 * w + 2] = pk * ((int32_t)(ev[w] >> 16) - bias);
+            acc[4 * w + 3] = pk * ((int32_t)(od[w] >> 16) - bias);
+          }
+        } else {
+        // 8 output channels at a time, accumulators in registers
+        int c0 = 0;
+        for (; c0 + 8 <= N; c0 += 8) {
+          int32_t a0 = 0, a1 = 0, a2 = 0, a3 = 0, a4 = 0, a5 = 0, a6 = 0, a7 = 0;
+          const int8_t* row = rp + c0;
+          for (int k = 0; k < K; ++k, row += row_stride) {
+            const int32_t pk = lp[k] - zl;
+            a0 += pk * row[0]; a1 += pk * row[1]; a2 += pk * row[2]; a3 += pk * row[3];
+            a4 += pk * row[4]; a5 += pk * row[5]; a6 += pk * row[6]; a7 += pk * row[7];
+          }
+          acc[c0] = a0; acc[c0 + 1] = a1; acc[c0 + 2] = a2; acc[c0 + 3] = a3;
+          acc[c0 + 4] = a4; acc[c0 + 5] = a5; acc[c0 + 6] = a6; acc[c0 + 7] = a7;
+        }
+        for (; c0 < N; ++c0) {
+          int32_t a = 0;
+          for (int k = 0; k < K; ++k) a += (lp[k] - zl) * rp[k * row_stride + c0];
+          acc[c0] = a;
+        }
+        }
+        for (int c = 0; c < N; ++c) {
+          int32_t v = MultiplyByQuantizedMultiplier(acc[c] - zr * psum, q.output_multiplier,
+                                                    q.output_shift) + q.output_zero_point;
+          if (v < q.output_activation_min) v = q.output_activation_min;
+          if (v > q.output_activation_max) v = q.output_activation_max;
+          op[c] = static_cast<int8_t>(v);
+        }
+      }
+  if (rrow) memcpy(out_final, tmp, out_n);
+  return true;
+}
+
 // We assume that LHS and RHS are both row oriented (adjacent values in memory
 // are in the same row) and will output in the same memory layout. However,
 // our fast GEMM libraries assume RCC layout (LHS row oriented,
@@ -500,6 +614,42 @@ TfLiteStatus BatchMatMulEval(TfLiteContext* context, TfLiteNode* node) {
       lhs_dims_count = orig_lhs_shape.DimensionsCount();
     }
   }
+
+  // AAML: one LHS row and an RHS that would need transposing: GEMV directly.
+  // The RHS may still be a lazy TRANSPOSE (fastops::LazyTr): read its source.
+  fastops::LazyTr& lt = fastops::LazyT();
+  const bool lazy_rhs = lt.pending && lt.dst == tflite::micro::GetTensorData<int8_t>(rhs) &&
+                        rhs_dims_count == 4 && orig_rhs_shape.Dims(1) == lt.d2 &&
+                        orig_rhs_shape.Dims(2) == lt.d1 && orig_rhs_shape.Dims(3) == lt.d3;
+  if (lt.pending && !lazy_rhs) fastops::LazyFlush();
+  if (lhs->type == kTfLiteInt8 && !adj_x && !adj_y &&
+      orig_lhs_shape.Dims(lhs_dims_count - 2) == 1) {
+    int8_t* out_data = tflite::micro::GetTensorData<int8_t>(output);
+    if (GemvRowInt8(*op_data, orig_lhs_shape, tflite::micro::GetTensorData<int8_t>(lhs),
+                    orig_rhs_shape,
+                    lazy_rhs ? lt.src : tflite::micro::GetTensorData<int8_t>(rhs),
+                    tflite::micro::GetTensorShape(output), out_data,
+                    lazy_rhs ? lt.d2 * lt.d3 : 0, lazy_rhs ? lt.d3 : 0)) {
+      if (lazy_rhs) lt.pending = false;
+#if FASTOPS_VERIFY
+      // host check: recompute through the normal path and compare
+      static int8_t keep[65536];
+      const int n = tflite::micro::GetTensorShape(output).FlatSize();
+      memcpy(keep, out_data, n);
+      TransposeRowsColumns(*rhs, op_data->rhs_transposed_tensor);
+      EvalInt8(context, *op_data, SwapRowColumnDims(orig_lhs_shape), *lhs,
+               SwapRowColumnDims(orig_rhs_shape), *op_data->rhs_transposed_tensor,
+               tflite::micro::GetTensorShape(output), output);
+      if (memcmp(keep, out_data, n) != 0) {
+        fprintf(stderr, "BATCH_MATMUL GEMV mismatch\n");
+        abort();
+      }
+#endif
+      return kTfLiteOk;
+    }
+  }
+
+  fastops::LazyFlush();   // anything still deferred must be real before it is read below
 
   TfLiteEvalTensor* rhs_tensor = adj_y ? const_cast<TfLiteEvalTensor*>(rhs)
                                        : op_data->rhs_transposed_tensor;

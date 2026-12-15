@@ -25,7 +25,103 @@
 #endif
 
 
+namespace bertplan {
+bool OutputFeedsGemv();   // bert_plan.cc
+}
+
 namespace fastops {
+
+// ---------------------------------------------------------------------------
+// Deferred RESHAPE copy. An int8 RESHAPE (micro/kernels/reshape.cc) only
+// records src -> dst; the next op reads src directly (LazyTake), which saves a
+// 64 KB copy per RESHAPE. In this model every int8 RESHAPE is followed directly
+// by TRANSPOSE or FULLY_CONNECTED, which take it. Any other patched kernel
+// calls LazyFlush() first, which does the copy, so the result is the same
+// whatever runs next. src is never overwritten in between: nothing runs
+// between the RESHAPE and its consumer, and the consumer falls back to the
+// real copy if its output overlaps src.
+// ---------------------------------------------------------------------------
+struct LazyCopy {
+  const int8_t* src;
+  int8_t* dst;
+  size_t n;
+  bool pending;
+};
+inline LazyCopy& Lazy() {
+  static LazyCopy l;   // .bss, no constructor needed
+  return l;
+}
+// ---------------------------------------------------------------------------
+// Deferred TRANSPOSE: [1, d1, d2, d3] with perm (0, 2, 1, 3), only when
+// bert_plan says the very next op is the single-row BATCH_MATMUL (GEMV) that
+// reads this output as its RHS. The GEMV reads row k of head h straight from
+// src + (k * d2 + h) * d3 instead. Anything else that finds it pending
+// (LazyFlush) does the real transpose first, through a scratch copy if the
+// output overlaps the source. Nothing runs between the TRANSPOSE and its
+// consumer, so src is still intact then.
+// ---------------------------------------------------------------------------
+struct LazyTr {
+  const int8_t* src;
+  int8_t* dst;
+  int d1, d2, d3;
+  bool pending;
+};
+inline LazyTr& LazyT() {
+  static LazyTr t;   // .bss
+  return t;
+}
+inline int8_t* LazyScratch() {
+  static int8_t s[65536];
+  return s;
+}
+inline void LazyTrFlush() {
+  LazyTr& t = LazyT();
+  if (!t.pending) return;
+  t.pending = false;
+  const size_t n = (size_t)t.d1 * t.d2 * t.d3;
+  const int8_t* s = t.src;
+  const uintptr_t a = (uintptr_t)s, b = (uintptr_t)t.dst;
+  if (a < b + n && b < a + n) {
+    if (n > 65536) abort();
+    memcpy(LazyScratch(), s, n);
+    s = LazyScratch();
+  }
+  for (int h = 0; h < t.d2; ++h)
+    for (int k = 0; k < t.d1; ++k)
+      memcpy(t.dst + ((size_t)h * t.d1 + k) * t.d3, s + ((size_t)k * t.d2 + h) * t.d3, t.d3);
+}
+
+inline void LazyFlush() {
+  LazyTrFlush();
+  LazyCopy& l = Lazy();
+  if (!l.pending) return;
+  l.pending = false;
+  memcpy(l.dst, l.src, l.n);
+}
+// Input `p` (n bytes) of an op that writes [o, o + on): where to read it from.
+inline const int8_t* LazyTake(const int8_t* p, size_t n, const void* o, size_t on) {
+  LazyCopy& l = Lazy();
+  if (!l.pending) return p;
+  const uintptr_t s = (uintptr_t)l.src, ob = (uintptr_t)o;
+  const bool overlap = ob < s + l.n && s < ob + on;
+  if (p == l.dst && n <= l.n && !overlap) {
+    l.pending = false;
+#if FASTOPS_VERIFY
+    // host builds still copied in RESHAPE: src must be unchanged
+    if (memcmp(l.src, l.dst, l.n) != 0) {
+      fprintf(stderr, "LAZY RESHAPE: source changed before its consumer\n");
+      abort();
+    }
+#endif
+    return l.src;
+  }
+  LazyFlush();
+  return p;
+}
+// The consumer could not use its fast path after LazyTake: make dst real.
+inline void LazyMaterialize(const int8_t* taken, const int8_t* p, size_t n) {
+  if (taken != p) memcpy(const_cast<int8_t*>(p), taken, n);
+}
 
 // ---------------------------------------------------------------------------
 // tflite::MultiplyByQuantizedMultiplier (gemmlowp double rounding), exact:
@@ -325,8 +421,8 @@ inline bool Vec(int kind, const int32_t* t1, const int32_t* t2, int32_t mult,
 
   int e = 0;
   if (((uintptr_t)out & 3) == 0) {
-    uint32_t* o = reinterpret_cast<uint32_t*>(out);
-    for (; e + 4 <= n; e += 4) *o++ = op(NPU_VEC, 1, 0);
+    fifo_to_words(reinterpret_cast<uint32_t*>(out), n / 4);
+    e = n & ~3;
   } else {
     for (; e + 4 <= n; e += 4) {
       const uint32_t w = op(NPU_VEC, 1, 0);
@@ -370,6 +466,7 @@ inline bool Scaled(ScaledKind kind, const tflite::ArithmeticParams& p,
                    const tflite::RuntimeShape& s1, const int8_t* a,
                    const tflite::RuntimeShape& s2, const int8_t* b,
                    const tflite::RuntimeShape& so, int8_t* out) {
+  LazyFlush();
   const ScaledTables t(p);
   const Requant rq(p.output_multiplier, p.output_shift);
   const int32_t off = p.output_offset;
@@ -437,6 +534,7 @@ inline bool Mul(const tflite::ArithmeticParams& p,
                 const tflite::RuntimeShape& s1, const int8_t* a,
                 const tflite::RuntimeShape& s2, const int8_t* b,
                 const tflite::RuntimeShape& so, int8_t* out) {
+  LazyFlush();
   const Requant rq(p.output_multiplier, p.output_shift);
   const int32_t o1 = p.input1_offset, o2 = p.input2_offset;
   const int32_t off = p.output_offset;
@@ -481,7 +579,40 @@ inline bool Transpose8(const tflite::TransposeParams& params,
                        const tflite::RuntimeShape& in_shape, const int8_t* in,
                        const tflite::RuntimeShape& out_shape, int8_t* out) {
   const int dims = in_shape.DimensionsCount();
-  if (dims < 1 || dims > 6 || params.perm_count != dims) return false;
+  if (dims < 1 || dims > 6 || params.perm_count != dims) { LazyFlush(); return false; }
+  if (dims == 4 && params.perm[0] == 0 && params.perm[1] == 2 && params.perm[2] == 1 &&
+      params.perm[3] == 3 && in_shape.Dims(0) == 1 && bertplan::OutputFeedsGemv()) {
+    LazyTrFlush();
+    const size_t n = (size_t)in_shape.FlatSize();
+    const int8_t* s = in;
+    LazyCopy& l = Lazy();
+    if (l.pending) {
+      if (in == l.dst && n <= l.n) { s = l.src; l.pending = false; }
+      else LazyFlush();
+    }
+    LazyTr& t = LazyT();
+#if FASTOPS_VERIFY
+    // host check builds: keep a private copy as the source and also write the
+    // real output, so the reference kernels (and the BMM check) can compare
+    static int8_t keep[65536];
+    if (n > sizeof(keep)) abort();
+    memcpy(keep, s, n);
+    s = keep;
+#endif
+    t.src = s;
+    t.dst = out;
+    t.d1 = in_shape.Dims(1);
+    t.d2 = in_shape.Dims(2);
+    t.d3 = in_shape.Dims(3);
+    t.pending = true;
+#if FASTOPS_VERIFY
+    for (int h = 0; h < t.d2; ++h)
+      for (int k = 0; k < t.d1; ++k)
+        memcpy(out + ((size_t)h * t.d1 + k) * t.d3, s + ((size_t)k * t.d2 + h) * t.d3, t.d3);
+#endif
+    return true;
+  }
+  in = LazyTake(in, (size_t)in_shape.FlatSize(), out, (size_t)out_shape.FlatSize());
   int in_stride[6], st[6], ext[6], idx[6];
   in_stride[dims - 1] = 1;
   for (int i = dims - 2; i >= 0; --i)
@@ -499,6 +630,7 @@ inline bool Transpose8(const tflite::TransposeParams& params,
   for (int r = 0; r < rows; ++r) {
     const int8_t* p = in + base;
     if (s == 1) {
+      npu_hw::zero_lines(out, (size_t)n);
       memcpy(out, p, n);
     } else {
       for (int c = 0; c < n; ++c) out[c] = p[c * s];
@@ -522,12 +654,32 @@ inline bool Transpose8(const tflite::TransposeParams& params,
 template <typename In, typename Out>
 inline bool SumLastAxis(const In* in, const int* in_dims, int num_dims,
                         const int* axis, int num_axis, Out* out) {
+  LazyFlush();
   if (num_axis != 1 || num_dims < 1) return false;
   const int ax = axis[0] < 0 ? axis[0] + num_dims : axis[0];
   if (ax != num_dims - 1) return false;
   const int inner = in_dims[num_dims - 1];
   int rows = 1;
   for (int i = 0; i < num_dims - 1; ++i) rows *= in_dims[i];
+  // int8 rows on the NPU: RUN with W = all ones gives C[.][m] = sum_k X[m][k]
+  // (exact integer sums, any order). Rows of whole word pairs, up to 255 per RUN.
+  if (NPU_HW_MEAN && sizeof(In) == 1 && (In)-1 < 0 && sizeof(Out) == 4 && (inner & 7) == 0 &&
+      inner <= 2048 && rows * inner >= 4096 && ((uintptr_t)in & 3) == 0) {
+    using namespace npu_hw;
+    const int kw = inner / 4;
+    int step = 32768 / kw;   // X_mem words
+    if (step > 255) step = 255;
+    clean_range(in, (size_t)rows * inner);
+    for (int r0 = 0; r0 < rows; r0 += step) {
+      const int rc = rows - r0 < step ? rows - r0 : step;
+      const In* p = in + (size_t)r0 * inner;
+      op(NPU_LOAD_X, after_mem_idle(p, (uintptr_t)p), (uintptr_t)(rc * kw));
+      op(NPU_RUN, (uintptr_t)rc | (1u << 17), (uintptr_t)kw);
+      for (int r = 0; r < rc; ++r)
+        out[r0 + r] = (Out)(out[r0 + r] + (Out)(int32_t)op(NPU_READ_C, (uintptr_t)r, 0));
+    }
+    return true;
+  }
   for (int r = 0; r < rows; ++r) {
     int32_t s = 0;
     const In* p = in + (size_t)r * inner;

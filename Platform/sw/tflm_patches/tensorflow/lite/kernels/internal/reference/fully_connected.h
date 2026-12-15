@@ -23,6 +23,7 @@ limitations under the License.
 #include "tensorflow/lite/kernels/internal/quantization_util.h"
 #include "tensorflow/lite/kernels/internal/types.h"
 #include "npu_gemm.h"  // AAML final project: NPU GEMM driver
+#include "fast_ops.h"  // AAML final project: deferred RESHAPE input (LazyTake)
 
 namespace tflite {
 namespace reference_ops {
@@ -334,11 +335,18 @@ inline bool FullyConnectedInt8Npu(
   const int batches = FlatSizeSkipDim(output_shape, output_dim_count - 1);
   const int output_depth = output_shape.Dims(output_dim_count - 1);
   const int accum_depth = filter_shape.Dims(filter_dim_count - 1);
-  return npu_gemm_s8(filter_data, output_depth, input_data, batches, accum_depth,
-                     params.weights_offset, params.input_offset, bias_data,
-                     params.output_multiplier, params.output_shift,
-                     params.output_offset, params.quantized_activation_min,
-                     params.quantized_activation_max, output_data);
+  // input may still be a deferred RESHAPE copy: read its source directly
+  const size_t in_bytes = (size_t)batches * accum_depth;
+  const int8_t* x = fastops::LazyTake(input_data, in_bytes, output_data,
+                                      (size_t)batches * output_depth);
+  const bool ok =
+      npu_gemm_s8(filter_data, output_depth, x, batches, accum_depth,
+                  params.weights_offset, params.input_offset, bias_data,
+                  params.output_multiplier, params.output_shift,
+                  params.output_offset, params.quantized_activation_min,
+                  params.quantized_activation_max, output_data);
+  if (!ok) fastops::LazyMaterialize(x, input_data, in_bytes);
+  return ok;
 }
 
 }  // namespace reference_ops

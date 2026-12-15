@@ -10,14 +10,22 @@
 //   CPU 讀進來的 X、W 都由 NPU 自己用 AXI burst 從 DDR 讀（CPU 先用 CBO 把 dirty 的 cache line 寫回）。
 //
 // CPU 指令（CUSTOM-0，funct3 決定功能；CPU 會停在 EX 等 NPU_done）：
-//   funct3 = 1  LOAD_X：rs1 = X 位址（4 byte 對齊），rs2 = word 數         → X_mem[0 .. rs2-1]
+// W_mem、C_mem 各有 2 個 bank（雙緩衝）：LOAD_W、RUN 不用等做完就回 done，在背景跑，
+// CPU 這段時間可以讀上一塊的結果。用到還在忙的資源的指令，NPU 會先不收（CPU 照樣停在 EX 等），
+// 所以只用 bank 0 的舊寫法（LOAD_W → RUN → READ_C → QSTART）結果完全一樣。
+//
+//   funct3 = 1  LOAD_X：rs1 = X 位址（4 byte 對齊），rs2 = word 數         → X_mem[0 .. rs2-1]（做完才回 done）
 //   funct3 = 2  LOAD_W：rs1 = W 位址（4 byte 對齊），rs2[15:0] = Kw（每列幾個 word），
-//                       rs2[20:16] = lane 數（1..16）                       → 第 i 個 word 放 lane i/Kw、第 i%Kw 格
-//   funct3 = 3  RUN   ：rs1[8:0] = M（列數），rs1[16] = 多算一列「全 1」（得到每條 lane 的 ΣW），rs2 = Kw
+//                       rs2[20:16] = lane 數（1..16），rs2[24] = W bank       → 第 i 個 word 放 lane i/Kw、第 i%Kw 格
+//                       （非同步：馬上回 done，在背景讀）
+//   funct3 = 3  RUN   ：rs1[8:0] = M（列數），rs1[16] = 多算一列「全 1」（得到每條 lane 的 ΣW），rs2 = Kw（必須是偶數：
+//                       一拍算一對 word = 8 個 MAC，16 lane 共 128 MAC/拍）
 //                       rs1[17] = 1：W 全部當成 1 → C[lane][m] = Σ_k X[m][k]（X 每列的總和）
-//                       → C[lane][m]，m = 0..M-1；若 rs1[16] = 1，C[lane][M] = Σ_k W[lane][k]
-//   funct3 = 4  READ_C：rs1 = m，rs2 = lane → 回傳 C[lane][m]
-//   funct3 = 5  QSTART：rs1 = 列數 M，rs2 = 每列幾組 G（1..4）→ 開始依序（m = 0..M-1、g = 0..G-1）算
+//                       rs1[18] = 讀哪個 W bank，rs1[19] = 寫哪個 C bank
+//                       → C[lane][m]，m = 0..M-1；若 rs1[16] = 1，C[lane][M] = Σ_k W[lane][k]（M + 全 1 列 ≤ 256）
+//                       （非同步：馬上回 done；那個 W bank 載完才開始算）
+//   funct3 = 4  READ_C：rs1[8:0] = m，rs1[9] = C bank，rs2 = lane → 回傳 C[lane][m]
+//   funct3 = 5  QSTART：rs1[8:0] = 列數 M，rs1[9] = C bank，rs2 = 每列幾組 G（1..4）→ 開始依序（m = 0..M-1、g = 0..G-1）算
 //                       lane 4g..4g+3 在第 m 列 requant 後的 4 個 int8（lane 4g 在 [7:0]），放進 VEC 的 FIFO；
 //                       CPU 用 VEC READ 一格一格拿，用完 VEC STOP。每個值：
 //                       v = C[lane][m] + chan[lane] + (row_en ? row[m] : 0)
@@ -36,10 +44,21 @@
 //                       ta = vt1[a]、tb = vt2[b]；s = ta+tb / ta-tb / ta*tb / (ta-tb)^2
 //                       out = clamp(MBQM(s, mult, shift) + out_off, act_min, act_max)（和 READ_Q 同一套參數）
 //   LOAD_X 的 rs2[31] = 1：讀進 B_mem（VEC 的 b，最多 16384 word）
+//   funct3 = 0  SMX（int8 softmax，資料是 X_mem 裡從 byte 0 開始、連續的 rows 列 × 每列 L 個 int8）
+//                       rs1[31:28] = 1 START_A：rs1[8:0] = L（1..511），rs2[10:0] = rows（1..1024）
+//                                    → 背景跑 pass A：每列先找 max，再算 sum = Σ accT[max - x]
+//                       rs1[31:28] = 2 READ_SUM：rs2 = 列 r → 等第 r 列算完，回傳 sum
+//                       rs1[31:28] = 3 SET_ROW：rs1[9:0] = 列 r，rs1[20:16] = exponent，rs2 = scale
+//                       rs1[31:28] = 4 START_B：pass B，依序算每個元素
+//                                    out = clamp(RDBP((scale * expT[max - x] + 2^30) >> 31, exponent) - 128)
+//                                    結果 4 個一組放進 FIFO，CPU 用 VEC READ 拿、VEC STOP 結束
+//                       rs1[31:28] = 5 SET_TAB：rs1[8] = 0 → expT[rs1[7:0]] = rs2；1 → accT[rs1[7:0]] = rs2
+//                       和 TFLM 的 int8 softmax（gemmlowp）逐位元相同：表格由 CPU 用原本的公式算好，
+//                       d = max - x 超出有效範圍的格子填 0（sum 不加、輸出 -128）
 //   其他 funct3：直接回 done
 //
-// 容量：X_mem 32768 word（M*Kw ≤ 32768；VEC 的 A ≤ 128 KiB），W_mem 每條 lane 512 word（Kw ≤ 512，K ≤ 2048），
-//       C 每條 lane 512 格（M+1 ≤ 512）
+// 容量：X_mem 32768 word（M*Kw ≤ 32768；VEC、SMX 的 A ≤ 128 KiB），
+//       W_mem 每條 lane 2 bank × 512 word（Kw ≤ 512，K ≤ 2048），C 每條 lane 2 bank × 256 格（M+1 ≤ 256）
 
 module NPU (
     input clk,
@@ -134,14 +153,10 @@ module NPU (
     localparam F3_READ_Q = 3'd5;
     localparam F3_SET    = 3'd6;
     localparam F3_VEC    = 3'd7;
+    localparam F3_SMX    = 3'd0;
 
-    localparam S_IDLE   = 4'd0;
-    localparam S_PREP   = 4'd1;   // 算這次 burst 讀幾個
-    localparam S_AR     = 4'd2;
-    localparam S_R      = 4'd3;
-    localparam S_RNEXT  = 4'd4;   // 還要再讀一段嗎？
-    localparam S_RUN    = 4'd5;   // 每拍送一組 X/W 位址進管線
-    localparam S_DRAIN  = 4'd6;   // 等管線最後一組寫進 C
+    // 主狀態機只處理 CPU 指令；AXI 讀（loader）和 RUN 各有自己的狀態機（下面）
+    localparam S_IDLE   = 5'd0;
     localparam S_RC1    = 4'd7;   // READ_C：C_mem 讀出中
     localparam S_RC2    = 4'd8;   // READ_C：選 lane
     localparam S_DONE   = 4'd9;
@@ -153,6 +168,9 @@ module NPU (
     localparam S_Q6     = 4'd15;  // + out_off、clamp、打包
     localparam S_VPOP   = 5'd16;  // VEC READ：等 FIFO 有東西
     localparam S_VDRAIN = 5'd17;  // VEC STOP：等管線清空
+    localparam S_SMRD1  = 5'd18;  // SMX READ_SUM：等第 r 列算完
+    localparam S_SMRD2  = 5'd19;  // SMX READ_SUM：sum_mem 讀出
+    localparam S_LDWAIT = 5'd20;  // LOAD_X：等 loader 讀完
 
     reg [4:0]  state;
 
@@ -167,14 +185,25 @@ module NPU (
     wire [8:0] plan_beats  = (rd_left < beats_to_1k) ? rd_left[8:0] : beats_to_1k;
 
     assign M_AXI_ARLEN  = burst_beats - 1'b1;
-    assign M_AXI_RREADY = (state == S_R);
+
+    // loader 自己一個狀態機：LOAD_W 不用等它（在背景讀進另一個 W bank），LOAD_X 會等它讀完
+    localparam LD_IDLE = 3'd0;
+    localparam LD_PREP = 3'd1;   // 算這次 burst 讀幾個
+    localparam LD_AR   = 3'd2;
+    localparam LD_R    = 3'd3;
+    localparam LD_NEXT = 3'd4;   // 還要再讀一段嗎？
+    reg [2:0]  ld_state;
+    wire       ld_busy = (ld_state != LD_IDLE);
+    reg        ld_wb;         // LOAD_W 寫進哪一個 W bank
+    reg [9:0]  ld_Kw;         // LOAD_W：每條 lane 幾個 word
+    assign M_AXI_RREADY = (ld_state == LD_R);
 
     // X 寫入位置
     reg [15:0] x_widx;
     // W 寫入位置：第幾條 lane、第幾格
     reg [3:0]  w_lane;
     reg [8:0]  w_row;
-    reg [9:0]  Kw_r;          // 每列幾個 word（1..512）
+    reg [9:0]  Kw_r;          // RUN：每列幾個 word（1..512）
 
     // ===================== ② 計算（RUN）=====================
     reg [8:0]  M_r;           // 要算幾列（含全 1 那列）
@@ -183,20 +212,47 @@ module NPU (
     reg [8:0]  run_m;         // 目前送的是第幾列
     reg [8:0]  run_q;         // 這列的第幾個 word
     reg [15:0] run_xa;        // X_mem 位址（= m*Kw + q，照順序 +1）
+    // RUN 自己一個狀態機：CPU 下完 RUN 就繼續（例如讀上一塊的結果），NPU 在背景算
+    localparam RS_IDLE  = 2'd0;
+    localparam RS_RUN   = 2'd1;   // 每拍送一組 X/W 位址進管線
+    localparam RS_DRAIN = 2'd2;   // 等管線最後一組寫進 C
+    reg [1:0]  rs_state;
+    reg        run_pend;      // RUN 收下了，等它要用的 W bank 載完
+    wire       run_busy = (rs_state != RS_IDLE) || run_pend;
+    reg        run_wb;        // RUN 讀哪個 W bank
+    reg        run_cb;        // RUN 寫哪個 C bank
 
     // 管線的「標籤」：跟著資料往下走，告訴後面這拍的資料是什麼
     //   v：有效   f：這列第一個 word（acc 從 0 開始）   l：這列最後一個 word（要寫 C）
     //   one：這列是全 1 列     m：第幾列
-    reg        v1, v2, v3, v4;
+    reg        v1, v2, v3, v4, v5;
     reg        f1, f2, f3, f4;
-    reg        l1, l2, l3, l4;
+    reg        l1, l2, l3, l4, l5;
     reg        o1, o2;
-    reg [8:0]  m1, m2, m3, m4;
+    reg [8:0]  m1, m2, m3, m4, m5;
     reg [2:0]  drain_cnt;
 
     // ===================== ③ READ_C / READ_Q =====================
     reg [8:0]  rc_m;
     reg [3:0]  rc_lane;
+    reg        rc_b;          // READ_C / QSTART 讀哪個 C bank
+
+    // ---- 指令互鎖：用到忙碌中資源的指令先不收（CPU 本來就停在 EX 等 done，運算元也一直保持著）----
+    //   LOAD_X、VEC START、SMX START_A / START_B：loader 和 RUN 都要閒著（會用到 X_mem / run_xa）
+    //   LOAD_W：loader 閒著，而且不能寫正在被 RUN（或等著 RUN）用的 W bank
+    //   RUN：前一個 RUN 做完
+    //   READ_C、QSTART：要讀的 C bank 沒有 RUN 正在寫
+    reg        cmd_pend;
+    wire [2:0] cf3 = funct3_i[2:0];
+    wire       quiet = !ld_busy && !run_busy;
+    wire       cmd_ok = (cf3 == F3_LOAD_X) ? quiet :
+                        (cf3 == F3_LOAD_W) ? (!ld_busy && !(run_busy && run_wb == rs2_i[24])) :
+                        (cf3 == F3_RUN)    ? !run_busy :
+                        (cf3 == F3_READ_C || cf3 == F3_READ_Q) ? !(run_busy && run_cb == rs1_i[9]) :
+                        (cf3 == F3_VEC)    ? (rs1_i[1:0] != 2'd0 || quiet) :
+                        (cf3 == F3_SMX)    ? ((rs1_i[31:28] != 4'd1 && rs1_i[31:28] != 4'd4) || quiet) :
+                        1'b1;
+    wire       npu_cmd = (state == S_IDLE) && (NPU_start || cmd_pend) && cmd_ok;
 
     // ---- requant 參數（SET 設定）----
     reg signed [31:0] chan [0:LANES-1];   // 每條 lane 的常數：bias + x_off*ΣW + K*w_off*x_off
@@ -206,7 +262,7 @@ module NPU (
     reg               row_en;
     reg        [31:0] row_mem [0:511];    // 每列的常數：w_off*ΣX[m]
     reg signed [31:0] row_q;
-    wire row_we = (state == S_IDLE) && NPU_start && (funct3_i[2:0] == F3_SET) &&
+    wire row_we = npu_cmd && (funct3_i[2:0] == F3_SET) &&
                   (rs1_i[15:12] == 4'd1);
     always @(posedge clk) begin
         if (row_we) row_mem[rs1_i[8:0]] <= rs2_i;
@@ -226,9 +282,15 @@ module NPU (
     wire [31:0] q_mask = (32'd1 << q_right) - 32'd1;
 
     // ---- 記憶體 ----
-    reg [31:0] X_mem [0:32767];   // 32K word（128 KiB）：64K 會用掉 64 塊 BRAM，佈線太擠，CPU timing 過不了
-    reg [31:0] xr1, xr2;      // X 讀出（2 拍，讓 Vivado 用 BRAM 的 output register）
-    wire [31:0] x_use = o2 ? 32'h01010101 : xr2;
+    // X_mem 共 32K word（128 KiB）：64K 會用掉 64 塊 BRAM，佈線太擠，CPU timing 過不了。
+    // 拆成偶數 word（X_lo）和奇數 word（X_hi）兩塊，各 16K word，BRAM 數量不變：
+    // RUN 一拍讀一對（2 個 word = 8 個 int8），VEC / SMX 一拍用其中一個 word。
+    reg [31:0] X_lo [0:16383];
+    reg [31:0] X_hi [0:16383];
+    reg [31:0] xl1, xh1, xl2, xh2;   // 讀出（2 拍，讓 Vivado 用 BRAM 的 output register）
+    reg        xs1;                  // 這個 word 是奇數（VEC / SMX 用）
+    reg [31:0] xr2;                  // VEC / SMX 要的那一個 word
+    wire [63:0] x_use = o2 ? 64'h0101010101010101 : {xh2, xl2};
 
     wire x_we = M_AXI_RVALID && M_AXI_RREADY && to_X && !to_B;
     wire b_we = M_AXI_RVALID && M_AXI_RREADY && to_X && to_B;
@@ -271,9 +333,14 @@ module NPU (
     wire [17:0] va_next = !va_wrap ? v_pa : ((v_pa + 1'b1 == {1'b0, v_Pa}) ? 18'd0 : v_pa + 1'b1);
 
     always @(posedge clk) begin
-        if (x_we) X_mem[x_widx[14:0]] <= M_AXI_RDATA;
-        xr1 <= X_mem[run_xa[14:0]];
-        xr2 <= xr1;
+        if (x_we && !x_widx[0]) X_lo[x_widx[14:1]] <= M_AXI_RDATA;
+        if (x_we &&  x_widx[0]) X_hi[x_widx[14:1]] <= M_AXI_RDATA;
+        xl1 <= X_lo[run_xa[14:1]];
+        xh1 <= X_hi[run_xa[14:1]];
+        xs1 <= run_xa[0];
+        xl2 <= xl1;
+        xh2 <= xh1;
+        xr2 <= xs1 ? xh1 : xl1;
         if (b_we) B_mem[x_widx[13:0]] <= M_AXI_RDATA;
         br1 <= B_mem[v_pb[15:2]];
         br2 <= br1;
@@ -283,7 +350,9 @@ module NPU (
     wire signed [31:0] v_o_raw = vr + q_off;
     wire signed [31:0] v_o = (v_o_raw < q_min) ? q_min : ((v_o_raw > q_max) ? q_max : v_o_raw);
     wire       q_push = qv5;
-    wire       v_push = (vv9 && (vj9 == 2'd3)) || q_push;
+    wire       s_push;            // SMX pass B（下面定義）
+    wire [31:0] s_word;
+    wire       v_push = (vv9 && (vj9 == 2'd3)) || q_push || s_push;
     wire       v_pop  = (state == S_VPOP) && (vf_cnt != 5'd0);
     // QSTART 最後一級：+ out_off、clamp、打包 4 個
     reg [31:0] q_word;
@@ -298,13 +367,13 @@ module NPU (
             q_word[qk*8 +: 8] = o[7:0];
         end
     end
-    always @(posedge clk) if (v_push) vfifo[vf_wr] <= q_push ? q_word : {v_o[7:0], vres[23:0]};
+    always @(posedge clk) if (v_push) vfifo[vf_wr] <= q_push ? q_word : s_push ? s_word : {v_o[7:0], vres[23:0]};
 
     wire signed [7:0] v_a = xr2[{vsa2, 3'b000} +: 8];
     wire signed [7:0] v_b = br2[{vsb2, 3'b000} +: 8];
 
     // 表格寫入（SET 3、4）
-    wire vt_we = (state == S_IDLE) && NPU_start && (funct3_i[2:0] == F3_SET);
+    wire vt_we = npu_cmd && (funct3_i[2:0] == F3_SET);
     always @(posedge clk) begin
         if (vt_we && rs1_i[15:12] == 4'd3) vt1[rs1_i[7:0]] <= rs2_i;
         if (vt_we && rs1_i[15:12] == 4'd4) vt2[rs1_i[7:0]] <= rs2_i;
@@ -334,39 +403,167 @@ module NPU (
         end
     end
 
+    // ===================== ⑤ SMX：int8 softmax =====================
+    // pass A（每列）：送 L 個元素找 max → 再送同樣 L 個元素，sum += accT[max - x] → 寫 max_mem、sum_mem
+    // pass B（全部元素）：out = clamp(RDBP((scale[r] * expT[max[r] - x] + 2^30) >> 31, exp[r]) - 128)
+    // 兩個 pass 都用 run_xa 讀 X_mem（一拍一個元素），和 VEC 一樣「run_xa 提前一拍放好要送出的元素」。
+    reg        sa_active;          // pass A 在跑
+    reg        sb_active;          // pass B 在跑
+    reg [8:0]  sm_L;               // 每列幾個元素
+    reg [10:0] sm_rows;            // 幾列
+    reg [16:0] sm_ba;              // 這拍送出的元素的 byte 位址（X_mem 裡）
+    reg [16:0] sm_rs;              // 這列第一個元素的 byte 位址
+    reg [8:0]  sm_c;               // 這列的第幾個元素
+    reg [10:0] sm_r;               // 送出的元素在第幾列
+    reg        sm_ph;              // pass A：0 找 max、1 加總
+    reg [10:0] sm_done;            // pass A 已經寫好 sum 的列數
+    reg [10:0] sm_rd_r;            // READ_SUM 要的列
+
+    // pass A 管線：1 送出 → 2 資料到（max / 算 d）→ 3 查 accT → 4 累加 → 5 寫 sum_mem
+    reg        sav1, sav2, sav3, sav4, sav5;   // 3 之後只剩加總的元素
+    reg        sap1, sap2;                     // phase
+    reg        saf1, saf2, saf3, saf4;         // 這個 phase 的第一個元素
+    reg        sal1, sal2, sal3, sal4, sal5;   // 這個 phase 的最後一個元素
+    reg [1:0]  sas1, sas2;                     // 元素在 word 裡的第幾個 byte
+    reg [9:0]  sar1, sar2, sar3, sar4, sar5;   // 第幾列
+    reg signed [7:0] sm_mx;
+    reg [7:0]  sa_d;
+    reg [31:0] sa_e, sa_acc;
+
+    // pass B 管線：1 送出（讀列參數）→ 2 資料到（d）→ 3 查 expT → 4 乘 → 5 乘法管線 → 6 RDBP → 7 -128、打包
+    reg        sbv1, sbv2, sbv3, sbv4, sbv5, sbv6, sbv7;
+    reg [1:0]  sbj1, sbj2, sbj3, sbj4, sbj5, sbj6, sbj7;   // 輸出在 word 裡的第幾個 byte
+    reg        sbl1, sbl2, sbl3, sbl4, sbl5, sbl6, sbl7;   // 最後一個元素
+    reg [7:0]  sb_d;
+    reg [30:0] sb_sc3, sb_sc4;
+    reg [4:0]  sb_ex3, sb_ex4, sb_ex5, sb_ex6;
+    reg [31:0] sb_e;
+    reg [62:0] sb_p, sb_p2;
+    reg [31:0] sb_r;
+    reg [23:0] sres;
+
+    // 表格、每列的參數
+    reg [31:0] sm_expT [0:255];
+    reg [31:0] sm_accT [0:255];
+    reg [7:0]  max_mem [0:1023];
+    reg [31:0] sum_mem [0:1023];
+    reg [35:0] sp_mem  [0:1023];   // {exponent[4:0], scale[30:0]}
+    reg [31:0] sum_q;
+    reg [7:0]  pm1_max, pm2_max;
+    reg [35:0] pm1_sp, pm2_sp;
+
+    wire sm_cmd = npu_cmd && (funct3_i[2:0] == F3_SMX);
+    wire sb_go  = sb_active && (vf_cnt < 5'd12);   // 管線裡最多 7 個元素 + 3 個在組 word → 最多再 3 個 word
+
+    wire signed [7:0] sm_b  = xr2[{sas2, 3'b000} +: 8];          // pass A 的元素
+    wire signed [7:0] sb_b  = xr2[{sbj2, 3'b000} +: 8];          // pass B 的元素（輸出位置 = 輸入位置）
+    wire signed [7:0] mx_new = (saf2 || sm_b > sm_mx) ? sm_b : sm_mx;
+
+    always @(posedge clk) begin
+        // 表格、每列參數的寫入（CPU）
+        if (sm_cmd && rs1_i[31:28] == 4'd5 && !rs1_i[8]) sm_expT[rs1_i[7:0]] <= rs2_i;
+        if (sm_cmd && rs1_i[31:28] == 4'd5 &&  rs1_i[8]) sm_accT[rs1_i[7:0]] <= rs2_i;
+        if (sm_cmd && rs1_i[31:28] == 4'd3) sp_mem[rs1_i[9:0]] <= {rs1_i[20:16], rs2_i[30:0]};
+        sum_q <= sum_mem[sm_rd_r[9:0]];
+
+        // ---- pass A ----
+        sap2 <= sap1;  saf2 <= saf1;  sal2 <= sal1;  sas2 <= sas1;  sar2 <= sar1;
+        saf3 <= saf2;  sal3 <= sal2;  sar3 <= sar2;
+        saf4 <= saf3;  sal4 <= sal3;  sar4 <= sar3;
+        sal5 <= sal4;  sar5 <= sar4;
+        // 2：max（這列的 max 在加總開始前一拍一定已經更新好）；加總的元素算 d = max - x（0..255）
+        if (sav2 && !sap2) sm_mx <= mx_new;
+        if (sav2 && !sap2 && sal2) max_mem[sar2] <= mx_new;
+        sa_d  <= sm_mx - sm_b;
+        // 3、4
+        sa_e  <= sm_accT[sa_d];
+        if (sav4) sa_acc <= (saf4 ? 32'd0 : sa_acc) + sa_e;
+        // 5
+        if (sav5 && sal5) sum_mem[sar5] <= sa_acc;
+
+        // ---- pass B ----
+        pm1_max <= max_mem[sm_r[9:0]];
+        pm1_sp  <= sp_mem[sm_r[9:0]];
+        pm2_max <= pm1_max;
+        pm2_sp  <= pm1_sp;
+        sbj2 <= sbj1;  sbj3 <= sbj2;  sbj4 <= sbj3;  sbj5 <= sbj4;  sbj6 <= sbj5;  sbj7 <= sbj6;
+        sbl2 <= sbl1;  sbl3 <= sbl2;  sbl4 <= sbl3;  sbl5 <= sbl4;  sbl6 <= sbl5;  sbl7 <= sbl6;
+        // 2
+        sb_d   <= pm2_max - sb_b;
+        sb_sc3 <= pm2_sp[30:0];
+        sb_ex3 <= pm2_sp[35:31];
+        // 3
+        sb_e   <= sm_expT[sb_d];
+        sb_sc4 <= sb_sc3;
+        sb_ex4 <= sb_ex3;
+        // 4、5：乘法（兩級，給 DSP 的管線暫存器用；兩個數都 ≥ 0）
+        sb_p   <= sb_e[30:0] * sb_sc4;
+        sb_ex5 <= sb_ex4;
+        sb_p2  <= sb_p;
+        sb_ex6 <= sb_ex5;
+        // 6：h = (p + 2^30) >> 31；RoundingDivideByPOT(h, exponent)（h ≥ 0）
+        begin : smx_rdbp
+            reg [62:0] t;
+            reg [31:0] h, msk;
+            t   = sb_p2 + 63'd1073741824;
+            h   = {1'b0, t[61:31]};
+            msk = (32'd1 << sb_ex6) - 32'd1;
+            sb_r <= (h >> sb_ex6) + (((h & msk) > (msk >> 1)) ? 32'd1 : 32'd0);
+        end
+        // 7：打包
+        if (sbv7 && !(sbj7 == 2'd3 || sbl7)) sres[sbj7*8 +: 8] <= s_o;
+    end
+
+    // 7：-128、clamp（結果 ≥ -128）
+    wire [31:0] s_o_raw = sb_r - 32'd128;
+    wire [7:0]  s_o     = ($signed(s_o_raw) > 32'sd127) ? 8'd127 : s_o_raw[7:0];
+    assign s_push = sbv7 && (sbj7 == 2'd3 || sbl7);
+    assign s_word = (sbj7 == 2'd0) ? {24'd0, s_o} :
+                    (sbj7 == 2'd1) ? {16'd0, s_o, sres[7:0]} :
+                    (sbj7 == 2'd2) ? {8'd0, s_o, sres[15:0]} : {s_o, sres[23:0]};
+
     // 每條 lane 自己的 W_mem、乘法、累加、C_mem
     wire [31:0] c_rd [0:LANES-1];
 
     genvar g;
     generate
         for (g = 0; g < LANES; g = g + 1) begin : lane
-            reg [31:0] W_mem [0:511];
-            reg [31:0] wr1, wr2;
-            wire [31:0] w_use = onesw_r ? 32'h01010101 : wr2;
-            reg signed [15:0] p0, p1, p2, p3;
+            // 2 個 bank × 512 word，拆成偶數 / 奇數 word 各 2 × 256（一拍讀一對）
+            reg [31:0] W_lo [0:511];
+            reg [31:0] W_hi [0:511];
+            reg [31:0] wl1, wh1, wl2, wh2;
+            wire [63:0] w_use = onesw_r ? 64'h0101010101010101 : {wh2, wl2};
+            reg signed [15:0] p [0:7];
+            reg signed [17:0] sa, sb;
             reg signed [31:0] acc;
-            reg [31:0] C_mem [0:511];
+            integer k8;
+            reg [31:0] C_mem [0:511];     // 2 個 bank × 256 列（和原本一樣是 512 格，BRAM 數量不變）
             reg [31:0] c_q;
 
             always @(posedge clk) begin
-                if (w_we && w_lane == g) W_mem[w_row] <= M_AXI_RDATA;
-                wr1 <= W_mem[run_q];
-                wr2 <= wr1;
+                if (w_we && w_lane == g && !w_row[0]) W_lo[{ld_wb, w_row[8:1]}] <= M_AXI_RDATA;
+                if (w_we && w_lane == g &&  w_row[0]) W_hi[{ld_wb, w_row[8:1]}] <= M_AXI_RDATA;
+                wl1 <= W_lo[{run_wb, run_q[7:0]}];
+                wh1 <= W_hi[{run_wb, run_q[7:0]}];
+                wl2 <= wl1;
+                wh2 <= wh1;
 
-                // 第 3 拍：4 個乘法（byte 0 是 k 最小的那個，little endian）
-                p0 <= $signed(x_use[ 7: 0]) * $signed(w_use[ 7: 0]);
-                p1 <= $signed(x_use[15: 8]) * $signed(w_use[15: 8]);
-                p2 <= $signed(x_use[23:16]) * $signed(w_use[23:16]);
-                p3 <= $signed(x_use[31:24]) * $signed(w_use[31:24]);
+                // 第 3 拍：8 個乘法（一對 word = 8 個 int8；順序不影響總和）
+                for (k8 = 0; k8 < 8; k8 = k8 + 1)
+                    p[k8] <= $signed(x_use[k8*8 +: 8]) * $signed(w_use[k8*8 +: 8]);
 
-                // 第 4 拍：加起來、累加
-                if (v3) acc <= (f3 ? 32'sd0 : acc) + p0 + p1 + p2 + p3;
+                // 第 4 拍：兩組各 4 個加起來（多切一級，加法樹不會比原本 4 個乘法時長）
+                sa <= p[0] + p[1] + p[2] + p[3];
+                sb <= p[4] + p[5] + p[6] + p[7];
 
-                // 第 5 拍：這列做完 → 寫 C
-                if (v4 && l4) C_mem[m4] <= acc;
+                // 第 5 拍：累加
+                if (v4) acc <= (f4 ? 32'sd0 : acc) + sa + sb;
+
+                // 第 6 拍：這列做完 → 寫 C
+                if (v5 && l5) C_mem[{run_cb, m5[7:0]}] <= acc;
 
                 // READ_C
-                c_q <= C_mem[rc_m];
+                c_q <= C_mem[{rc_b, rc_m[7:0]}];
             end
             assign c_rd[g] = c_q;
         end
@@ -391,8 +588,11 @@ module NPU (
             vsa1 <= 2'd0; vsa2 <= 2'd0; vsb1 <= 2'd0; vsb2 <= 2'd0;
             vres <= 32'd0;
             x_widx <= 16'd0;  w_lane <= 4'd0;  w_row <= 9'd0;  Kw_r <= 10'd1;
+            ld_state <= LD_IDLE;  ld_wb <= 1'b0;  ld_Kw <= 10'd1;
+            rs_state <= RS_IDLE;  run_pend <= 1'b0;  run_wb <= 1'b0;  run_cb <= 1'b0;
+            rc_b <= 1'b0;  cmd_pend <= 1'b0;
             M_r <= 9'd0;  ones_r <= 1'b0;  onesw_r <= 1'b0;  run_m <= 9'd0;  run_q <= 9'd0;  run_xa <= 16'd0;
-            v1 <= 1'b0; v2 <= 1'b0; v3 <= 1'b0; v4 <= 1'b0;
+            v1 <= 1'b0; v2 <= 1'b0; v3 <= 1'b0; v4 <= 1'b0; v5 <= 1'b0;
             f1 <= 1'b0; f2 <= 1'b0; f3 <= 1'b0; f4 <= 1'b0;
             l1 <= 1'b0; l2 <= 1'b0; l3 <= 1'b0; l4 <= 1'b0;
             o1 <= 1'b0; o2 <= 1'b0;
@@ -403,6 +603,13 @@ module NPU (
             qv1 <= 1'b0;  qv2 <= 1'b0;  qv3 <= 1'b0;  qv4 <= 1'b0;  qv5 <= 1'b0;  qg1 <= 2'd0;
             q_mult <= 32'sd0;  q_left <= 5'd0;  q_right <= 5'd0;
             q_off <= 32'sd0;  q_min <= -32'sd128;  q_max <= 32'sd127;  row_en <= 1'b0;
+            sa_active <= 1'b0;  sb_active <= 1'b0;  sm_L <= 9'd1;  sm_rows <= 11'd0;
+            sm_ba <= 17'd0;  sm_rs <= 17'd0;  sm_c <= 9'd0;  sm_r <= 11'd0;  sm_ph <= 1'b0;
+            sm_done <= 11'd0;  sm_rd_r <= 11'd0;
+            sav1 <= 1'b0; sav2 <= 1'b0; sav3 <= 1'b0; sav4 <= 1'b0; sav5 <= 1'b0;
+            sap1 <= 1'b0; saf1 <= 1'b0; sal1 <= 1'b0; sas1 <= 2'd0; sar1 <= 10'd0;
+            sbv1 <= 1'b0; sbv2 <= 1'b0; sbv3 <= 1'b0; sbv4 <= 1'b0; sbv5 <= 1'b0; sbv6 <= 1'b0; sbv7 <= 1'b0;
+            sbj1 <= 2'd0; sbl1 <= 1'b0;
             for (qi = 0; qi < LANES; qi = qi + 1) chan[qi] <= 32'sd0;
             for (qi = 0; qi < 4; qi = qi + 1) begin
                 qa[qi] <= 32'sd0;  qp[qi] <= 64'sd0;  qp2[qi] <= 64'sd0;  qr[qi] <= 32'sd0;
@@ -410,8 +617,8 @@ module NPU (
         end else begin
             NPU_done <= 1'b0;
 
-            // ---- 管線標籤：每拍往下推一格（S_RUN 才會送有效的）----
-            v1 <= (state == S_RUN);
+            // ---- 管線標籤：每拍往下推一格（RUN 狀態機在 RS_RUN 才會送有效的）----
+            v1 <= (rs_state == RS_RUN);
             f1 <= (run_q == 9'd0);
             l1 <= (run_q == Kw_r - 1'b1);
             o1 <= ones_r && (run_m == M_r - 1'b1);
@@ -419,6 +626,7 @@ module NPU (
             v2 <= v1;  f2 <= f1;  l2 <= l1;  o2 <= o1;  m2 <= m1;
             v3 <= v2;  f3 <= f2;  l3 <= l2;              m3 <= m2;
             v4 <= v3;  f4 <= f3;  l4 <= l3;              m4 <= m3;
+            v5 <= v4;              l5 <= l4;              m5 <= m4;
 
             // VEC 管線標籤
             vv1  <= v_go;  vj1 <= v_cnt;  vsa1 <= v_pa[1:0];  vsb1 <= v_pb[1:0];
@@ -473,46 +681,165 @@ module NPU (
                 qr[qi] <= (h >>> q_right) +
                           (((h & q_mask) > ((q_mask >> 1) + {31'd0, h[31]})) ? 32'sd1 : 32'sd0);
             end
+            // ===== 指令在等資源 =====
+            if (state == S_IDLE && NPU_start && !cmd_ok) cmd_pend <= 1'b1;
+            if (npu_cmd) cmd_pend <= 1'b0;
+
+            // ===== loader：AXI burst 讀，每段最多 256 個 word，切在 1KB 邊界 =====
+            case (ld_state)
+                LD_PREP: begin
+                    burst_beats   <= plan_beats;
+                    M_AXI_ARVALID <= 1'b1;
+                    ld_state      <= LD_AR;
+                end
+                LD_AR: if (M_AXI_ARVALID && M_AXI_ARREADY) begin
+                    M_AXI_ARVALID <= 1'b0;
+                    ld_state      <= LD_R;
+                end
+                LD_R: if (M_AXI_RVALID && M_AXI_RREADY) begin
+                    if (to_X) begin
+                        x_widx <= x_widx + 1'b1;
+                    end else if (w_row == ld_Kw - 1'b1) begin   // 這條 lane 滿了，換下一條
+                        w_row  <= 9'd0;
+                        w_lane <= w_lane + 1'b1;
+                    end else begin
+                        w_row  <= w_row + 1'b1;
+                    end
+                    if (M_AXI_RLAST) ld_state <= LD_NEXT;
+                end
+                LD_NEXT: begin
+                    if (rd_left > burst_beats) begin
+                        rd_left      <= rd_left - burst_beats;
+                        M_AXI_ARADDR <= M_AXI_ARADDR + {burst_beats, 2'b00};
+                        ld_state     <= LD_PREP;
+                    end else begin
+                        ld_state <= LD_IDLE;
+                    end
+                end
+                default: ;
+            endcase
+
+            // ===== RUN：要用的 W bank 載完就開始；每拍送一對 word 的位址（X[run_xa]、W[run_q]）=====
+            case (rs_state)
+                RS_IDLE: if (run_pend && !(ld_busy && !to_X && ld_wb == run_wb)) begin
+                    run_pend <= 1'b0;
+                    run_m    <= 9'd0;
+                    run_q    <= 9'd0;
+                    run_xa   <= 16'd0;
+                    rs_state <= RS_RUN;
+                end
+                RS_RUN: begin
+                    run_xa <= run_xa + 2'd2;   // 一拍一對 word（X_lo / X_hi 同一個位址）
+                    if (run_q == Kw_r - 1'b1) begin
+                        run_q <= 9'd0;
+                        run_m <= run_m + 1'b1;
+                        if (run_m == M_r - 1'b1) begin   // 最後一組送出去了
+                            drain_cnt <= 3'd0;
+                            rs_state  <= RS_DRAIN;
+                        end
+                    end else begin
+                        run_q <= run_q + 1'b1;
+                    end
+                end
+                // 最後一組：送出 → v1 → v2 → v3 → v4 → v5 寫 C；多等幾拍確定寫完
+                RS_DRAIN: begin
+                    drain_cnt <= drain_cnt + 1'b1;
+                    if (drain_cnt == 3'd6) rs_state <= RS_IDLE;
+                end
+                default: rs_state <= RS_IDLE;
+            endcase
+
+            // ===== SMX：管線的有效位元、pass A / pass B 送元素 =====
+            sav1 <= sa_active;
+            sav2 <= sav1;  sav3 <= sav2 && sap2;  sav4 <= sav3;  sav5 <= sav4;
+            sbv1 <= sb_go;
+            sbv2 <= sbv1;  sbv3 <= sbv2;  sbv4 <= sbv3;  sbv5 <= sbv4;  sbv6 <= sbv5;  sbv7 <= sbv6;
+            if (sav5 && sal5) sm_done <= sm_done + 1'b1;
+            if (sa_active) begin
+                sap1 <= sm_ph;
+                saf1 <= (sm_c == 9'd0);
+                sal1 <= (sm_c == sm_L - 1'b1);
+                sas1 <= sm_ba[1:0];
+                sar1 <= sm_r[9:0];
+                if (sm_c == sm_L - 1'b1) begin
+                    sm_c <= 9'd0;
+                    if (!sm_ph) begin                 // max 找完 → 同一列從頭再送一次做加總
+                        sm_ph  <= 1'b1;
+                        sm_ba  <= sm_rs;
+                        run_xa <= sm_rs[16:2];
+                    end else begin                    // 加總送完 → 下一列
+                        sm_ph  <= 1'b0;
+                        sm_rs  <= sm_rs + sm_L;
+                        sm_ba  <= sm_rs + sm_L;
+                        run_xa <= (sm_rs + sm_L) >> 2;
+                        sm_r   <= sm_r + 1'b1;
+                        if (sm_r == sm_rows - 1'b1) sa_active <= 1'b0;
+                    end
+                end else begin
+                    sm_c   <= sm_c + 1'b1;
+                    sm_ba  <= sm_ba + 1'b1;
+                    run_xa <= (sm_ba + 1'b1) >> 2;
+                end
+            end
+            if (sb_go) begin
+                sbj1   <= sm_ba[1:0];
+                sbl1   <= (sm_r == sm_rows - 1'b1) && (sm_c == sm_L - 1'b1);
+                sm_ba  <= sm_ba + 1'b1;
+                run_xa <= (sm_ba + 1'b1) >> 2;
+                if (sm_c == sm_L - 1'b1) begin
+                    sm_c <= 9'd0;
+                    sm_r <= sm_r + 1'b1;
+                    if (sm_r == sm_rows - 1'b1) sb_active <= 1'b0;
+                end else begin
+                    sm_c <= sm_c + 1'b1;
+                end
+            end
+
             if (v_push) vf_wr <= vf_wr + 1'b1;
             if (v_pop)  vf_rd <= vf_rd + 1'b1;
             vf_cnt <= vf_cnt + (v_push ? 5'd1 : 5'd0) - (v_pop ? 5'd1 : 5'd0);
 
             case (state)
-                S_IDLE: if (NPU_start) begin
+                S_IDLE: if (npu_cmd) begin
                     case (funct3_i[2:0])
-                        F3_LOAD_X: begin
+                        F3_LOAD_X: begin   // 同步：等 loader 讀完才回 done
                             M_AXI_ARADDR <= rs1_i;
                             rd_left      <= rs2_i[16:0];
                             to_X         <= 1'b1;
                             to_B         <= rs2_i[31];
                             x_widx       <= 16'd0;
-                            state        <= (rs2_i[16:0] == 17'd0) ? S_DONE : S_PREP;
+                            if (rs2_i[16:0] != 17'd0) ld_state <= LD_PREP;
+                            state        <= (rs2_i[16:0] == 17'd0) ? S_DONE : S_LDWAIT;
                         end
-                        F3_LOAD_W: begin
+                        F3_LOAD_W: begin   // 非同步：loader 在背景讀進 W bank rs2[24]
                             M_AXI_ARADDR <= rs1_i;
-                            Kw_r         <= rs2_i[9:0];
+                            ld_Kw        <= rs2_i[9:0];
+                            ld_wb        <= rs2_i[24];
                             rd_left      <= rs2_i[9:0] * rs2_i[20:16];   // Kw × lane 數
                             to_X         <= 1'b0;
                             w_lane       <= 4'd0;
                             w_row        <= 9'd0;
-                            state        <= (rs2_i[9:0] == 10'd0 || rs2_i[20:16] == 5'd0) ? S_DONE : S_PREP;
+                            if (rs2_i[9:0] != 10'd0 && rs2_i[20:16] != 5'd0) ld_state <= LD_PREP;
+                            state        <= S_DONE;
                         end
-                        F3_RUN: begin
+                        F3_RUN: begin      // 非同步：W bank rs1[18]、C bank rs1[19]
                             M_r          <= rs1_i[8:0] + rs1_i[16];      // 全 1 列也算一列
                             ones_r       <= rs1_i[16];
                             onesw_r      <= rs1_i[17];
-                            Kw_r         <= rs2_i[9:0];
-                            run_m        <= 9'd0;
-                            run_q        <= 9'd0;
-                            run_xa       <= 16'd0;
-                            state        <= (rs2_i[9:0] == 10'd0 || (rs1_i[8:0] + rs1_i[16]) == 9'd0) ? S_DONE : S_RUN;
+                            run_wb       <= rs1_i[18];
+                            run_cb       <= rs1_i[19];
+                            Kw_r         <= {1'b0, rs2_i[9:1]};   // 一對 word 一拍（Kw 必須是偶數）
+                            run_pend     <= !(rs2_i[9:1] == 9'd0 || (rs1_i[8:0] + rs1_i[16]) == 9'd0);
+                            state        <= S_DONE;
                         end
                         F3_READ_C: begin
                             rc_m         <= rs1_i[8:0];
+                            rc_b         <= rs1_i[9];
                             rc_lane      <= rs2_i[3:0];
                             state        <= S_RC1;
                         end
                         F3_READ_Q: begin   // QSTART
+                            rc_b     <= rs1_i[9];
                             q_rows   <= rs1_i[8:0];
                             q_groups <= rs2_i[2:0];
                             q_m      <= 9'd0;
@@ -562,72 +889,44 @@ module NPU (
                                 default: begin           // STOP
                                     v_active <= 1'b0;
                                     q_active <= 1'b0;
+                                    sa_active <= 1'b0;
+                                    sb_active <= 1'b0;
                                     state    <= S_VDRAIN;
                                 end
+                            endcase
+                        end
+                        F3_SMX: begin
+                            case (rs1_i[31:28])
+                                4'd1: begin   // START_A
+                                    sm_L      <= rs1_i[8:0];
+                                    sm_rows   <= rs2_i[10:0];
+                                    sm_ba     <= 17'd0;  sm_rs <= 17'd0;  sm_c <= 9'd0;  sm_r <= 11'd0;
+                                    sm_ph     <= 1'b0;
+                                    sm_done   <= 11'd0;
+                                    run_xa    <= 16'd0;
+                                    sa_active <= (rs1_i[8:0] != 9'd0) && (rs2_i[10:0] != 11'd0);
+                                    state     <= S_DONE;
+                                end
+                                4'd2: begin   // READ_SUM
+                                    sm_rd_r <= rs2_i[10:0];
+                                    state   <= S_SMRD1;
+                                end
+                                4'd4: begin   // START_B
+                                    sm_ba     <= 17'd0;  sm_c <= 9'd0;  sm_r <= 11'd0;
+                                    run_xa    <= 16'd0;
+                                    vf_wr     <= 4'd0;  vf_rd <= 4'd0;  vf_cnt <= 5'd0;
+                                    sb_active <= (sm_L != 9'd0) && (sm_rows != 11'd0);
+                                    state     <= S_DONE;
+                                end
+                                default: state <= S_DONE;   // SET_ROW、SET_TAB：寫入在 SMX 的 always
                             endcase
                         end
                         default: state <= S_DONE;
                     endcase
                 end
 
-                // ===== AXI burst 讀：每段最多 256 個 word，切在 1KB 邊界 =====
-                S_PREP: begin
-                    burst_beats   <= plan_beats;
-                    M_AXI_ARVALID <= 1'b1;
-                    state         <= S_AR;
-                end
-
-                S_AR: begin
-                    if (M_AXI_ARVALID && M_AXI_ARREADY) begin
-                        M_AXI_ARVALID <= 1'b0;
-                        state         <= S_R;
-                    end
-                end
-
-                S_R: begin
-                    if (M_AXI_RVALID && M_AXI_RREADY) begin
-                        if (to_X) begin
-                            x_widx <= x_widx + 1'b1;
-                        end else if (w_row == Kw_r - 1'b1) begin   // 這條 lane 滿了，換下一條
-                            w_row  <= 9'd0;
-                            w_lane <= w_lane + 1'b1;
-                        end else begin
-                            w_row  <= w_row + 1'b1;
-                        end
-                        if (M_AXI_RLAST) state <= S_RNEXT;
-                    end
-                end
-
-                S_RNEXT: begin
-                    if (rd_left > burst_beats) begin
-                        rd_left      <= rd_left - burst_beats;
-                        M_AXI_ARADDR <= M_AXI_ARADDR + {burst_beats, 2'b00};
-                        state        <= S_PREP;
-                    end else begin
-                        state <= S_DONE;
-                    end
-                end
-
-                // ===== 計算：每拍送一組位址（X_mem[run_xa]、W_mem[run_q]）=====
-                S_RUN: begin
-                    run_xa <= run_xa + 1'b1;
-                    if (run_q == Kw_r - 1'b1) begin
-                        run_q <= 9'd0;
-                        run_m <= run_m + 1'b1;
-                        if (run_m == M_r - 1'b1) begin   // 最後一組送出去了
-                            drain_cnt <= 3'd0;
-                            state     <= S_DRAIN;
-                        end
-                    end else begin
-                        run_q <= run_q + 1'b1;
-                    end
-                end
-
-                // 最後一組：送出 → 1 拍 v1 → v2 → v3 → v4 寫 C。等 v4 那拍寫完再回 done
-                S_DRAIN: begin
-                    drain_cnt <= drain_cnt + 1'b1;
-                    if (drain_cnt == 3'd5) state <= S_DONE;
-                end
+                // ===== LOAD_X：等 loader 讀完 =====
+                S_LDWAIT: if (!ld_busy) state <= S_DONE;
 
                 // ===== READ_C：C_mem 讀出要 1 拍，再選 lane =====
                 S_RC1: state <= S_RC2;
@@ -650,7 +949,18 @@ module NPU (
                 // ===== VEC STOP：等管線裡的元素都走完 =====
                 S_VDRAIN: begin
                     if (!(vv1 | vv2 | vv3 | vv4 | vv5 | vv6 | vv7 | vv8 | vv9 |
-                          qv1 | qv2 | qv3 | qv4 | qv5)) state <= S_DONE;
+                          qv1 | qv2 | qv3 | qv4 | qv5 |
+                          sav1 | sav2 | sav3 | sav4 | sav5 |
+                          sbv1 | sbv2 | sbv3 | sbv4 | sbv5 | sbv6 | sbv7)) state <= S_DONE;
+                end
+
+                // ===== SMX READ_SUM：等第 r 列的 sum 寫好（sum_q 在下一拍就是新的值）=====
+                S_SMRD1: if (sm_done > sm_rd_r) state <= S_SMRD2;
+
+                S_SMRD2: begin
+                    NPU_out  <= sum_q;
+                    NPU_done <= 1'b1;
+                    state    <= S_IDLE;
                 end
 
                 S_DONE: begin
