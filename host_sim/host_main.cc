@@ -170,7 +170,7 @@ int main(int argc, char** argv) {
     auto t1 = std::chrono::steady_clock::now();
     model_io_verify_output(interp.output(0), s);
     { const bertplan::Stats& st = bertplan::GetStats();
-      printf("plan: L=%d flags=%d dead ops=%d reduced ops=%d\n", st.last_L, st.last_flags, st.ops_dead, st.ops_reduced); }
+      printf("plan: L=%d flags=%d dead ops=%d reduced ops=%d prepared=%d\n", st.last_L, st.last_flags, st.ops_dead, st.ops_reduced, st.prepared); }
     printf("host time %.1f s\n", std::chrono::duration<double>(t1 - t0).count());
   }
   print_profile_summary();

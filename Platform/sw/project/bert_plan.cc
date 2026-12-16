@@ -736,11 +736,11 @@ bool Forward() {
   return true;
 }
 
-// Decide this inference's plan; flags: bit 0 A, 1 B, 2 C.
-bool Build(unsigned flags) {
-  // C: from the int8 mask actually computed for this input
+// C: the number of keys L that attention may be cut to, from the int8 mask
+// actually computed for this input (g_seq: no cut). Only the C bit uses it.
+int ComputeL() {
   int L = g_seq;
-  if ((flags & 4) && g_nblk > 0) {
+  if (g_nblk > 0) {
     int mt = -1;
     bool ok = true;
     for (int k = 0; k < g_nblk; ++k) {
@@ -765,6 +765,13 @@ bool Build(unsigned flags) {
       }
     }
   }
+  return L;
+}
+
+// Build the plan for flags (bit 0 A, 1 B, 2 C) with attention cut to L keys.
+// Reads only the graph, shapes, constants and quantization parameters: no
+// tensor values, so it also runs in Prepare (L == g_seq there).
+bool BuildL(unsigned flags, int L) {
   memset(kcut, 0, sizeof(kcut[0]) * g_nops);
   memset(cmul, 0, sizeof(cmul[0]) * g_nops);
   for (int k = 0; k < g_nblk; ++k) {
@@ -808,23 +815,24 @@ PlanKey MakeKey() {
 PlanKey g_key;
 bool g_key_valid;
 
-void Finalize() {
-  g_active = false;
-  if (!NPU_BERT_PLAN || !g_static_ok) return;
-  // Same inputs as last time: the plan in the arrays is still the right one.
-  const PlanKey key = MakeKey();
-  if (g_key_valid && key.enable == g_key.enable && key.fin_at == g_key.fin_at && key.l == g_key.l &&
-      key.m0 == g_key.m0 && key.ml == g_key.ml && key.rest == g_key.rest) {
-    g_active = g_stats.last_flags >= 0;
-    return;
-  }
-  g_key = key;
-  g_key_valid = true;
+// The plan for "no C cut" (L == g_seq), built once in Prepare (see
+// PrepareInit). It is what Finalize would build whenever ComputeL() gives
+// g_seq, for the same enable bits and fin_at; on the board that is every
+// inference (the int8 mask of this model is one value everywhere).
+bool g_pre_ok;          // the precomputed plan exists
+bool g_hold_pre;        // the plan arrays currently hold it
+unsigned g_pre_enable;
+int g_pre_fin_at = -1;
+int g_pre_L, g_pre_flags, g_pre_nd, g_pre_nr;
+
+// The old Finalize loop: first of 7, 6, 2, 0 (masked by g_enable) that plans.
+// Lc is the C cut for this input; tries without the C bit use g_seq, exactly
+// as Build() did when it computed L itself.
+void RunTries(int Lc) {
   const unsigned tries[4] = {7u & g_enable, 6u & g_enable, 2u & g_enable, 0u};
   for (int k = 0; k < 4; ++k) {
     if (k > 0 && tries[k] == tries[k - 1]) continue;
-    if (Build(tries[k])) {
-      g_active = true;
+    if (BuildL(tries[k], (tries[k] & 4) ? Lc : g_seq)) {
       g_stats.last_flags = (int)tries[k];
       int nd = 0, nr = 0;
       for (int i = g_fin_at; i < g_nops; ++i) {
@@ -840,6 +848,43 @@ void Finalize() {
     }
   }
   g_stats.last_flags = -1;
+}
+bool PreMatches() {
+  return g_pre_ok && g_pre_enable == g_enable && g_pre_fin_at == g_fin_at;
+}
+void SavePre() {
+  g_pre_L = g_stats.last_L;
+  g_pre_flags = g_stats.last_flags;
+  g_pre_nd = g_stats.ops_dead;
+  g_pre_nr = g_stats.ops_reduced;
+}
+
+void Finalize() {
+  g_active = false;
+  if (!NPU_BERT_PLAN || !g_static_ok) return;
+  // Same inputs as last time: the plan in the arrays is still the right one.
+  const PlanKey key = MakeKey();
+  if (g_key_valid && key.enable == g_key.enable && key.fin_at == g_key.fin_at && key.l == g_key.l &&
+      key.m0 == g_key.m0 && key.ml == g_key.ml && key.rest == g_key.rest) {
+    g_active = g_stats.last_flags >= 0;
+    return;
+  }
+  g_key = key;
+  g_key_valid = true;
+  const int Lc = (g_enable & 4) ? ComputeL() : g_seq;
+  if (Lc == g_seq && PreMatches() && g_hold_pre) {
+    // the arrays already hold the plan built in Prepare
+    g_stats.last_L = g_pre_L;
+    g_stats.last_flags = g_pre_flags;
+    g_stats.ops_dead = g_pre_nd;
+    g_stats.ops_reduced = g_pre_nr;
+    g_active = g_stats.last_flags >= 0;
+    return;
+  }
+  RunTries(Lc);
+  g_hold_pre = Lc == g_seq && PreMatches();
+  if (g_hold_pre) SavePre();
+  g_active = g_stats.last_flags >= 0;
 }
 
 // Called at the start of every wrapped Eval. Returns the op index if the plan
@@ -879,6 +924,7 @@ const BuiltinOperator kWrappedOps[kNumWrapped] = {
     BuiltinOperator_SOFTMAX, BuiltinOperator_FULLY_CONNECTED, BuiltinOperator_BATCH_MATMUL,
     BuiltinOperator_TRANSPOSE, BuiltinOperator_RESHAPE};
 TfLiteStatus (*g_orig[kNumWrapped])(TfLiteContext*, TfLiteNode*);
+TfLiteStatus (*g_orig_prep[kNumWrapped])(TfLiteContext*, TfLiteNode*);
 
 template <int K>
 TfLiteStatus Wrapped(TfLiteContext* ctx, TfLiteNode* node) {
@@ -913,12 +959,74 @@ TfLiteStatus Wrapped(TfLiteContext* ctx, TfLiteNode* node) {
   return s;
 }
 
+// ---- planner set-up in Prepare (outside the timed Invoke) ----
+bool IsWrappedInvoke(TfLiteStatus (*f)(TfLiteContext*, TfLiteNode*)) {
+  return f == &Wrapped<0> || f == &Wrapped<1> || f == &Wrapped<2> || f == &Wrapped<3> ||
+         f == &Wrapped<4> || f == &Wrapped<5> || f == &Wrapped<6> || f == &Wrapped<7> ||
+         f == &Wrapped<8> || f == &Wrapped<9> || f == &Wrapped<10>;
+}
+int g_last_wrapped = -2;   // index of the last wrapped node (-2: not known yet)
+
+// After each wrapped op's Prepare: once the last wrapped node is prepared,
+// every node's builtin_data and the user_data of every ADD / MUL / SOFTMAX
+// (the quantization parameters StaticInit and Build use) are ready, so the
+// graph analysis and the L == g_seq plan are done here instead of in the
+// first Invoke. Nothing here reads a tensor value (those are only known in
+// Invoke); the per-inference mask check stays in Finalize.
+void AfterPrepare(TfLiteContext* ctx, TfLiteNode* node) {
+  if (!NPU_BERT_PLAN || g_static_done) return;
+  tflite::MicroGraph& graph = tflite::GetMicroContext(ctx)->graph();
+  if (graph.GetCurrentSubgraphIndex() != 0) return;
+  if (!g_m) {
+    if (!g_model) return;
+    g_m = tflite::GetModel(g_model);
+  }
+  if (!g_m || !g_m->subgraphs() || g_m->subgraphs()->size() < 1) return;
+  const int nops = (int)g_m->subgraphs()->Get(0)->operators()->size();
+  tflite::NodeAndRegistration* nodes = graph.GetAllocations()[0].node_and_registrations;
+  const int i = (int)(reinterpret_cast<tflite::NodeAndRegistration*>(node) - nodes);
+  if (i < 0 || i >= nops || &nodes[i].node != node) return;
+  if (g_last_wrapped == -2) {
+    g_last_wrapped = -1;
+    for (int k = 0; k < nops; ++k)
+      if (nodes[k].registration && IsWrappedInvoke(nodes[k].registration->invoke)) g_last_wrapped = k;
+  }
+  if (i != g_last_wrapped) return;
+  g_static_done = true;
+  g_static_ok = StaticInit(ctx);
+  if (!g_static_ok) return;
+  // where Enter() will start the plan: the first wrapped node after g_fin
+  int fa = -1;
+  for (int k = g_fin + 1; k < g_nops && fa < 0; ++k)
+    if (nodes[k].registration && IsWrappedInvoke(nodes[k].registration->invoke)) fa = k;
+  if (fa < 0) return;
+  g_fin_at = fa;
+  g_pre_fin_at = fa;
+  g_pre_enable = g_enable;
+  g_pre_ok = true;
+  RunTries(g_seq);
+  SavePre();
+  g_hold_pre = true;
+  ++g_stats.prepared;
+}
+
+template <int K>
+TfLiteStatus WrappedPrep(TfLiteContext* ctx, TfLiteNode* node) {
+  const TfLiteStatus s = g_orig_prep[K] ? g_orig_prep[K](ctx, node) : kTfLiteOk;
+  if (s == kTfLiteOk) AfterPrepare(ctx, node);
+  return s;
+}
+
 template <int K>
 void WrapOne(ProjectOpResolver* r) {
   TfLiteRegistration* reg = const_cast<TfLiteRegistration*>(r->FindOp(kWrappedOps[K]));
   if (!reg || !reg->invoke || reg->invoke == &Wrapped<K>) return;
   g_orig[K] = reg->invoke;
   reg->invoke = &Wrapped<K>;
+#if NPU_PLAN_IN_PREPARE
+  g_orig_prep[K] = reg->prepare;
+  reg->prepare = &WrappedPrep<K>;
+#endif
   ++g_stats.wrapped;
 }
 

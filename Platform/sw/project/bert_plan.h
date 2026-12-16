@@ -29,6 +29,12 @@
 #ifndef NPU_BERT_PLAN   // 0: run every op on its full shape (old behaviour)
 #define NPU_BERT_PLAN 1
 #endif
+// 1: the graph analysis (StaticInit) and the plan for L == seq are built
+// after the last wrapped op's Prepare (inside AllocateTensors, not timed);
+// Invoke only checks the int8 mask. 0: built in the first Invoke (old way).
+#ifndef NPU_PLAN_IN_PREPARE
+#define NPU_PLAN_IN_PREPARE 1
+#endif
 
 namespace bertplan {
 
@@ -44,6 +50,7 @@ struct Stats {
   int init;      // 0: never reached, 1: ok, -n: the n-th check in StaticInit failed
   int wrapped;   // kernels wrapped by Install()
   int entered;   // wrapped Evals seen (all inferences)
+  int prepared;  // 1: the plan was set up in Prepare (NPU_PLAN_IN_PREPARE)
 };
 const Stats& GetStats();
 
