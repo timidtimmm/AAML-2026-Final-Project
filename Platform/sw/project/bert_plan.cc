@@ -1068,6 +1068,25 @@ bool OutputFeedsGemv() {
   if (lv.size < 2 || lv.data[lv.size - 2] != 1) return false;
   return T[O[c].in[0]].int8 && T[t].int8;
 }
+int CurrentOp() { return (g_static_ok && g_active) ? g_last_idx : -1; }
+int OutputIsGemvRhsVia(const void* out) {
+  if (!g_active) return -1;
+  const int i = g_last_idx;
+  if (i < g_fin_at || i + 3 >= g_nops) return -1;
+  if (O[i].code != BuiltinOperator_FULLY_CONNECTED || g_evals[O[i].out].data.data != out) return -1;
+  const int t1 = O[i].out, r = i + 1;
+  if (g_cons1[t1] != r || dead[r] || O[r].code != BuiltinOperator_RESHAPE) return -1;
+  const int t2 = O[r].out, tr = i + 2;
+  if (g_cons1[t2] != tr || dead[tr] || O[tr].code != BuiltinOperator_TRANSPOSE) return -1;
+  const int t3 = O[tr].out, c = i + 3;
+  if (g_cons1[t3] != c || dead[c] || !has_view[c]) return -1;
+  if (O[c].code != BuiltinOperator_BATCH_MATMUL || O[c].in[1] != t3 || O[c].in[0] == t3) return -1;
+  const auto* bp = static_cast<const TfLiteBatchMatMulParams*>(g_nodes[c].node.builtin_data);
+  if (!bp || bp->adj_x || bp->adj_y) return -1;
+  const Dims& lv = V[c][0];
+  if (lv.size < 2 || lv.data[lv.size - 2] != 1) return -1;
+  return (T[O[c].in[0]].int8 && T[t3].int8) ? c : -1;
+}
 void SetModel(const void* model_data) { g_m = tflite::GetModel(model_data); }
 void SetMask(unsigned bits) { g_enable = bits & 7; }
 const Stats& GetStats() { return g_stats; }

@@ -31,6 +31,8 @@ limitations under the License.
 #include "tensorflow/lite/micro/kernels/kernel_util.h"
 #include "tensorflow/lite/micro/micro_log.h"
 #include "fast_ops.h"  // AAML: deferred RESHAPE / TRANSPOSE
+#include "npu_gemm.h"  // AAML: G2 column sums captured by the V projection
+#include "bert_plan.h"
 
 namespace tflite {
 namespace {
@@ -582,8 +584,19 @@ bool GemvRowInt8(const OpData& data, const RuntimeShape& lhs_s, const int8_t* lh
     if (same) {
       uint32_t ev[128], od[128];
       const int nw = rrow / 4;
+      // G2: the V projection already summed its columns while writing V
+      GemmColSums& cs = gemm_colsums();
+      const bool have = cs.op >= 0 && cs.op == bertplan::CurrentOp() &&
+                        cs.inf == bertplan::GetStats().inferences && cs.buf == fastops::LazyT().orig &&
+                        cs.rows == K && cs.n == rrow;
+      cs.op = -1;   // one use
+      if (have) {
+        ++cs.used;
+        for (int w = 0; w < nw; ++w) { ev[w] = cs.ev[w]; od[w] = cs.od[w]; }
+      } else
       // 4-word column strips: the 8 lane sums stay in registers while the K
       // rows are walked (a strip's K lines also serve the next strip)
+      {
       const uint32_t* base = reinterpret_cast<const uint32_t*>(rhs);
       for (int w = 0; w < nw; w += 4) {
         uint32_t e0 = 0, e1 = 0, e2 = 0, e3 = 0, o0 = 0, o1 = 0, o2 = 0, o3 = 0;
@@ -598,6 +611,7 @@ bool GemvRowInt8(const OpData& data, const RuntimeShape& lhs_s, const int8_t* lh
         }
         ev[w] = e0; ev[w + 1] = e1; ev[w + 2] = e2; ev[w + 3] = e3;
         od[w] = o0; od[w + 1] = o1; od[w + 2] = o2; od[w + 3] = o3;
+      }
       }
       const int32_t bias = 128 * K;
       for (int h = 0; h < H; ++h) {

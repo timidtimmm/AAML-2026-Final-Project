@@ -11,6 +11,7 @@
 
 #include "npu_hw.h"
 #include "fast_ops.h"
+#include "bert_plan.h"
 
 // The model flatbuffer (constant weights). Weak: absent in host builds.
 extern "C" const uint8_t g_model[] __attribute__((weak));
@@ -84,6 +85,20 @@ inline uint32_t npu(uint32_t f3, uintptr_t a, uintptr_t b) { return npu_hw::op(f
 
 }  // namespace
 
+GemmColSums& gemm_colsums() {
+  static GemmColSums c = {-1, -1, 0, 0, nullptr, {0}, {0}, 0, 0};
+  return c;
+}
+
+namespace {
+// x ^ 0x80 per byte, split into the even / odd byte lanes
+inline void colsum_add(uint32_t w, uint32_t& e, uint32_t& o) {
+  const uint32_t u = w ^ 0x80808080u;
+  e += u & 0x00ff00ffu;
+  o += (u >> 8) & 0x00ff00ffu;
+}
+}  // namespace
+
 static bool npu_gemm_impl(const int8_t* W, int N, const int8_t* X, int M, int K,
                           int32_t w_off, int32_t x_off, const int32_t* bias,
                           int32_t mult, int shift, int32_t out_off,
@@ -126,6 +141,19 @@ static bool npu_gemm_impl(const int8_t* W, int N, const int8_t* X, int M, int K,
     }
   }
 #endif
+  // G2: this output's column sums are wanted by a later single-row GEMV
+  GemmColSums* cs = nullptr;
+  if (NPU_GEMM_COLSUM && (N % kLanes) == 0 && N <= 512 && M <= 257) {
+    const int cons = bertplan::OutputIsGemvRhsVia(out);
+    if (cons >= 0) {
+      cs = &gemm_colsums();
+      cs->op = -1;   // valid only once complete
+      for (int w = 0; w < N / 4; ++w) cs->ev[w] = cs->od[w] = 0;
+      cs->buf = out;
+      cs->rows = M;
+      cs->n = N;
+    }
+  }
   const int32_t kxw = K * w_off * x_off;
   const uint32_t ones = (x_off != 0) ? 1u : 0u;   // need sum_k W[n][k]
 
@@ -200,6 +228,19 @@ static bool npu_gemm_impl(const int8_t* W, int N, const int8_t* X, int M, int K,
         const bool second = nl == kLanes && (a0 & 31) == 16 && pending_half;
         if (first) {
           npu(NPU_READ_Q, (uintptr_t)mc | bank, 4u);   // QSTART
+          if (cs) {
+            uint32_t e0 = 0, e1 = 0, e2 = 0, e3 = 0, o0 = 0, o1 = 0, o2 = 0, o3 = 0;
+            for (int m = 0; m < mc; ++m) {
+              uint32_t* h = half_buf + 4 * m;
+              h[0] = npu(NPU_VEC, 1, 0); colsum_add(h[0], e0, o0);
+              h[1] = npu(NPU_VEC, 1, 0); colsum_add(h[1], e1, o1);
+              h[2] = npu(NPU_VEC, 1, 0); colsum_add(h[2], e2, o2);
+              h[3] = npu(NPU_VEC, 1, 0); colsum_add(h[3], e3, o3);
+            }
+            const int w0 = n0 / 4;
+            cs->ev[w0] += e0; cs->ev[w0 + 1] += e1; cs->ev[w0 + 2] += e2; cs->ev[w0 + 3] += e3;
+            cs->od[w0] += o0; cs->od[w0 + 1] += o1; cs->od[w0 + 2] += o2; cs->od[w0 + 3] += o3;
+          } else
           for (int m = 0; m < mc; ++m) {
             uint32_t* h = half_buf + 4 * m;
             h[0] = npu(NPU_VEC, 1, 0);
@@ -215,6 +256,24 @@ static bool npu_gemm_impl(const int8_t* W, int N, const int8_t* X, int M, int K,
           npu(NPU_READ_Q, (uintptr_t)mc | bank, 4u);   // QSTART
           uint32_t* o = reinterpret_cast<uint32_t*>(out + (size_t)m0 * N + n0 - kLanes);
           const int stride = N / 4;
+          if (cs) {
+            uint32_t e0 = 0, e1 = 0, e2 = 0, e3 = 0, o0 = 0, o1 = 0, o2 = 0, o3 = 0;
+            for (int m = 0; m < mc; ++m, o += stride) {
+              const uint32_t* h = half_buf + 4 * m;
+              npu_hw::cbo_zero_line(o);
+              o[0] = h[0];
+              o[1] = h[1];
+              o[2] = h[2];
+              o[3] = h[3];
+              const uint32_t r4 = npu(NPU_VEC, 1, 0); o[4] = r4; colsum_add(r4, e0, o0);
+              const uint32_t r5 = npu(NPU_VEC, 1, 0); o[5] = r5; colsum_add(r5, e1, o1);
+              const uint32_t r6 = npu(NPU_VEC, 1, 0); o[6] = r6; colsum_add(r6, e2, o2);
+              const uint32_t r7 = npu(NPU_VEC, 1, 0); o[7] = r7; colsum_add(r7, e3, o3);
+            }
+            const int w0 = n0 / 4;
+            cs->ev[w0] += e0; cs->ev[w0 + 1] += e1; cs->ev[w0 + 2] += e2; cs->ev[w0 + 3] += e3;
+            cs->od[w0] += o0; cs->od[w0 + 1] += o1; cs->od[w0 + 2] += o2; cs->od[w0 + 3] += o3;
+          } else
           for (int m = 0; m < mc; ++m, o += stride) {
             const uint32_t* h = half_buf + 4 * m;
             npu_hw::cbo_zero_line(o);
@@ -234,6 +293,31 @@ static bool npu_gemm_impl(const int8_t* W, int N, const int8_t* X, int M, int K,
       }
       pending_half = false;
       npu(NPU_READ_Q, (uintptr_t)mc | bank, (uintptr_t)groups);   // QSTART
+      if (cs) {   // G2 (full tiles only: N is a multiple of 16)
+        uint32_t e0 = 0, e1 = 0, e2 = 0, e3 = 0, o0 = 0, o1 = 0, o2 = 0, o3 = 0;
+        const bool al = (((uintptr_t)(out + (size_t)m0 * N + n0)) & 3) == 0;
+        for (int m = 0; m < mc; ++m) {
+          int8_t* o = out + (size_t)(m0 + m) * N + n0;
+          const uint32_t w0 = npu(NPU_VEC, 1, 0), w1 = npu(NPU_VEC, 1, 0);
+          const uint32_t w2 = npu(NPU_VEC, 1, 0), w3 = npu(NPU_VEC, 1, 0);
+          if (al) {
+            uint32_t* q = reinterpret_cast<uint32_t*>(o);
+            q[0] = w0; q[1] = w1; q[2] = w2; q[3] = w3;
+          } else {
+            for (int j = 0; j < 4; ++j) {
+              o[j] = (int8_t)(w0 >> (8 * j)); o[4 + j] = (int8_t)(w1 >> (8 * j));
+              o[8 + j] = (int8_t)(w2 >> (8 * j)); o[12 + j] = (int8_t)(w3 >> (8 * j));
+            }
+          }
+          colsum_add(w0, e0, o0); colsum_add(w1, e1, o1);
+          colsum_add(w2, e2, o2); colsum_add(w3, e3, o3);
+        }
+        const int wi = n0 / 4;
+        cs->ev[wi] += e0; cs->ev[wi + 1] += e1; cs->ev[wi + 2] += e2; cs->ev[wi + 3] += e3;
+        cs->od[wi] += o0; cs->od[wi + 1] += o1; cs->od[wi + 2] += o2; cs->od[wi + 3] += o3;
+        npu(NPU_VEC, 2, 0);   // STOP
+        continue;
+      }
       for (int m = 0; m < mc; ++m) {
         int8_t* o = out + (size_t)(m0 + m) * N + n0;
         for (int g = 0; g < groups; ++g) {
@@ -249,6 +333,11 @@ static bool npu_gemm_impl(const int8_t* W, int N, const int8_t* X, int M, int K,
       }
       npu(NPU_VEC, 2, 0);   // STOP
     }
+  }
+  if (cs && cs->buf == out) {
+    cs->op = bertplan::OutputIsGemvRhsVia(out);
+    cs->inf = bertplan::GetStats().inferences;
+    ++cs->captured;
   }
   return true;
 }

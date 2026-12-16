@@ -58,6 +58,12 @@ const Stats& GetStats();
 // single-row int8 BATCH_MATMUL (as its RHS, no adj)? Then that output may be
 // left lazy (see fastops::LazyTr).
 bool OutputFeedsGemv();
+// For the op running now (a FULLY_CONNECTED writing `out`): is its output the
+// RHS of a single-row int8 BATCH_MATMUL through RESHAPE -> TRANSPOSE? Returns
+// that BATCH_MATMUL's op index, else -1.
+int OutputIsGemvRhsVia(const void* out);
+// Index of the op running now (-1 if unknown).
+int CurrentOp();
 
 }  // namespace bertplan
 

@@ -62,6 +62,7 @@ inline LazyCopy& Lazy() {
 // ---------------------------------------------------------------------------
 struct LazyTr {
   const int8_t* src;
+  const int8_t* orig;   // the real source (src is a private copy in host check builds)
   int8_t* dst;
   int d1, d2, d3;
   bool pending;
@@ -598,6 +599,7 @@ inline bool Transpose8(const tflite::TransposeParams& params,
       else LazyFlush();
     }
     LazyTr& t = LazyT();
+    t.orig = s;
 #if FASTOPS_VERIFY
     // host check builds: keep a private copy as the source and also write the
     // real output, so the reference kernels (and the BMM check) can compare

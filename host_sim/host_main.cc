@@ -14,6 +14,7 @@
 #include "tflm_ops.h"
 #include "fast_ops.h"
 #include "bert_plan.h"
+#include "npu_gemm.h"
 
 extern void reset_profile_state();
 extern void print_profile_summary();
@@ -109,6 +110,7 @@ int main(int argc, char** argv) {
     }
 #if FASTOPS_VERIFY
     printf("verified fast-kernel calls: %ld\n", fastops::VerifiedCalls());
+  printf("G2 colsums: captured %ld used %ld (op %d)\n", gemm_colsums().captured, gemm_colsums().used, gemm_colsums().op);
     printf("bucketed requant tables built: %ld, avg buckets %ld\n", fastops::MonoStats()[0], fastops::MonoStats()[1] / (fastops::MonoStats()[0] ? fastops::MonoStats()[0] : 1));
 #endif
     return 0;
@@ -177,6 +179,7 @@ int main(int argc, char** argv) {
   npu_model_report();
 #if FASTOPS_VERIFY
   printf("verified fast-kernel calls: %ld\n", fastops::VerifiedCalls());
+  printf("G2 colsums: captured %ld used %ld (op %d)\n", gemm_colsums().captured, gemm_colsums().used, gemm_colsums().op);
   printf("bucketed requant tables built: %ld, avg buckets %ld\n", fastops::MonoStats()[0], fastops::MonoStats()[1] / (fastops::MonoStats()[0] ? fastops::MonoStats()[0] : 1));
 #endif
   return 0;
