@@ -88,21 +88,42 @@ inline bool SoftmaxInt8Fast(const SoftmaxParams& params,
   const int depth =
       MatchingDim(input_shape, trailing_dim, output_shape, trailing_dim);
 
-  // table index d = row_max - x (= -diff); only d < n_valid pass diff >= diff_min
-  int32_t exp_raw[256];
-  int32_t acc_raw[256];
-  int n_valid = 0;
-  for (int d = 0; d < 256; ++d) {
-    const int32_t input_diff = -d;
-    if (input_diff < params.diff_min) break;
-    const int32_t input_diff_rescaled = MultiplyByQuantizedMultiplierGreaterThanOne(
-        input_diff, params.input_multiplier, params.input_left_shift);
-    const FixedPoint0 e =
-        exp_on_negative_values(FixedPointScaledDiff::FromRaw(input_diff_rescaled));
-    exp_raw[d] = e.raw();
-    acc_raw[d] = gemmlowp::Rescale<kAccumulationIntegerBits>(e).raw();
-    n_valid = d + 1;
+  // table index d = row_max - x (= -diff); only d < n_valid pass diff >= diff_min.
+  // AAML: the tables depend only on (input_multiplier, input_left_shift,
+  // diff_min): kept per parameter set (full key compared), built as before.
+  struct ExpTables {
+    bool valid;
+    int32_t mult, shift, diff_min;
+    int n_valid;
+    int32_t exp_raw[256];
+    int32_t acc_raw[256];
+  };
+  alignas(8) static uint8_t tab_mem[16 * sizeof(ExpTables)];   // .bss (no constructors on the board)
+  ExpTables* const tabs = reinterpret_cast<ExpTables*>(tab_mem);
+  ExpTables& tb = tabs[((uint32_t)params.input_multiplier * 2654435761u ^
+                        (uint32_t)params.input_left_shift ^ (uint32_t)params.diff_min * 40503u) >> 28];
+  if (!tb.valid || tb.mult != params.input_multiplier || tb.shift != params.input_left_shift ||
+      tb.diff_min != params.diff_min) {
+    tb.n_valid = 0;
+    for (int d = 0; d < 256; ++d) {
+      const int32_t input_diff = -d;
+      if (input_diff < params.diff_min) break;
+      const int32_t input_diff_rescaled = MultiplyByQuantizedMultiplierGreaterThanOne(
+          input_diff, params.input_multiplier, params.input_left_shift);
+      const FixedPoint0 e =
+          exp_on_negative_values(FixedPointScaledDiff::FromRaw(input_diff_rescaled));
+      tb.exp_raw[d] = e.raw();
+      tb.acc_raw[d] = gemmlowp::Rescale<kAccumulationIntegerBits>(e).raw();
+      tb.n_valid = d + 1;
+    }
+    tb.mult = params.input_multiplier;
+    tb.shift = params.input_left_shift;
+    tb.diff_min = params.diff_min;
+    tb.valid = true;
   }
+  const int32_t* const exp_raw = tb.exp_raw;
+  const int32_t* const acc_raw = tb.acc_raw;
+  const int n_valid = tb.n_valid;
 
   // NPU SMX unit: same tables, same per-row reciprocal (computed here on the
   // CPU), the per-element work (max, sum of exps, output scaling) in hardware.
