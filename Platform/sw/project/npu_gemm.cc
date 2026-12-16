@@ -40,12 +40,39 @@ int32_t x_rowsum[kMaxRows + 1];
 #endif
 
 
-// rows x K  ->  rows x Kp (zero padded), 4-byte aligned
+// rows x K  ->  rows x Kp (zero padded), 4-byte aligned.
+// The source rows are usually not word aligned (K = 125), where memcpy falls
+// back to a byte loop. Each destination word is built from the two aligned
+// source words it straddles instead; the bytes are the same. The last row
+// uses memcpy so nothing past the end of src is read.
 const int8_t* pack_rows(const int8_t* src, int rows, int K, int Kp, int8_t* dst) {
   npu_hw::zero_lines(dst, (size_t)rows * Kp);   // whole lines are overwritten below
+  const int full = K / 4, rem = K % 4, Kw = Kp / 4;
   for (int r = 0; r < rows; ++r) {
-    memcpy(dst + r * Kp, src + r * K, K);
-    for (int k = K; k < Kp; ++k) dst[r * Kp + k] = 0;
+    const int8_t* s = src + (size_t)r * K;
+    uint32_t* d = reinterpret_cast<uint32_t*>(dst + (size_t)r * Kp);
+    const unsigned off = (uintptr_t)s & 3;
+    if (r == rows - 1 || off == 0) {
+      memcpy(d, s, K);
+      for (int k = K; k < Kp; ++k) dst[(size_t)r * Kp + k] = 0;
+      continue;
+    }
+    // off != 0 and another row follows, so reading up to 4 bytes past the
+    // end of this row stays inside src
+    const uint32_t* a = reinterpret_cast<const uint32_t*>(s - off);
+    const unsigned lo = 8 * off, hi = 32 - lo;
+    uint32_t w0 = a[0];
+    int i = 0;
+    for (; i < full; ++i) {
+      const uint32_t w1 = a[i + 1];
+      d[i] = (w0 >> lo) | (w1 << hi);
+      w0 = w1;
+    }
+    if (rem) {
+      const uint32_t w = (w0 >> lo) | (a[i + 1] << hi);
+      d[i++] = w & ((1u << (8 * rem)) - 1u);
+    }
+    for (; i < Kw; ++i) d[i] = 0;
   }
   return dst;
 }

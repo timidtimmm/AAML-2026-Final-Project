@@ -631,7 +631,14 @@ inline bool Transpose8(const tflite::TransposeParams& params,
     const int8_t* p = in + base;
     if (s == 1) {
       npu_hw::zero_lines(out, (size_t)n);
-      memcpy(out, p, n);
+      if (((uintptr_t)out & 3) == 0 && ((uintptr_t)p & 3) == 0 && (n & 3) == 0 && n <= 256) {
+        // short aligned rows (64 bytes here): a word loop beats the call
+        uint32_t* o = reinterpret_cast<uint32_t*>(out);
+        const uint32_t* q = reinterpret_cast<const uint32_t*>(p);
+        for (int k = 0; k < n / 4; ++k) o[k] = q[k];
+      } else {
+        memcpy(out, p, n);
+      }
     } else {
       for (int c = 0; c < n; ++c) out[c] = p[c * s];
     }

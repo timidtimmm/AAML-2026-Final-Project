@@ -62,6 +62,21 @@ SIM_FILL=5 SIM_WLAT=45 SIM_LAT_MIN=25 SIM_LAT_MAX=40 SIM_UART_CYCLES=0 \
 
 **試過但沒用：LayerNorm 的列去重。** `r·γ`、`m·g`、`β−b` 這三個 op 的 125 列裡其實只有幾種到幾十種不同的列，只算不同的列再複製回去，結果反而變慢（7.34 → 8.02 × 10⁷）。因為 element-wise 卡在把結果寫回 DDR，複製的寫入量跟原本一樣。B 做完之後寫入變便宜，可以再試一次。
 
+### 12/16 凌晨：再加兩項純軟體（`npu_1215e_sw`）
+
+板子上 `npu_1215d`（軟體包 + D-cache）實測：每筆 7.64～7.86 × 10⁷，5 筆 5951 ms，5/5 PASS，WNS +0.199 ns。模擬（`SIM_WLAT=45`）第 1 筆 7.28 × 10⁷。
+
+| 修改 | 檔案 | 模擬第 1 筆 |
+|---|---|---|
+| 起點 | | 7.28 × 10⁷ |
+| `pack_rows`：K = 125 的列沒有對齊 4 byte，memcpy 退回一次搬 1 byte；改成讀對齊的 word 再移位拼起來 | `npu_gemm.cc` | |
+| TRANSPOSE 每次 64 byte 的對齊列：用 word 迴圈取代 memcpy 呼叫 | `fast_ops.h` | 7.11 × 10⁷ |
+| BMM 的 RHS 轉置（V → Vᵀ）：4 × 4 byte 一塊，4 次 word 讀取 | `micro/kernels/batch_matmul.cc` | **7.05 × 10⁷（−3.2%）** |
+
+都是搬資料的方式不同，bytes 完全一樣。host 上 `FASTOPS_VERIFY=1` 會把新的轉置和原本的逐一比對。
+
+**LayerNorm 列去重在 D-cache 修改之後又試了一次，還是變慢**（7.28 → 7.64 × 10⁷）。少算的 VEC 時間（−4.3 × 10⁶）比不上把列複製回去的成本。element-wise 的瓶頸是「輸出寫多少」，不是「算多少」，這條路可以放棄。
+
 ### 接下來可以做的（照預估效益排序）
 
 | 做法 | 預估 | 備註 |

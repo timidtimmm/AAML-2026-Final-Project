@@ -256,13 +256,77 @@ void TransposeRowsColumnsImpl(const TfLiteEvalTensor& tensor_in,
   reference_ops::Transpose(params, shape, input, transposed_shape, output);
 }
 
+// AAML final project: int8 [..., R, C] -> [..., C, R] in 4 x 4 blocks: four
+// word loads give a 4 x 4 byte block, which is written out transposed. Same
+// bytes as the generic transpose; falls back to it when rows are not word
+// aligned.
+bool TransposeRowsColumnsInt8(const TfLiteEvalTensor& tensor_in,
+                              TfLiteEvalTensor* tensor_out) {
+  const RuntimeShape shape = tflite::micro::GetTensorShape(&tensor_in);
+  const int rank = shape.DimensionsCount();
+  if (rank < 2) return false;
+  const int R = shape.Dims(rank - 2), C = shape.Dims(rank - 1);
+  if (R <= 0 || C <= 0 || (C & 3)) return false;
+  const int8_t* in = tflite::micro::GetTensorData<int8_t>(&tensor_in);
+  int8_t* out = tflite::micro::GetTensorData<int8_t>(tensor_out);
+  if ((uintptr_t)in & 3) return false;
+  const int plane = R * C;
+  const int batches = shape.FlatSize() / plane;
+  npu_hw::zero_lines(out, (size_t)batches * plane);   // all of it is written below
+  const int R4 = R & ~3;
+  for (int b = 0; b < batches; ++b) {
+    const int8_t* ib = in + (size_t)b * plane;
+    int8_t* ob = out + (size_t)b * plane;
+    for (int r = 0; r < R4; r += 4) {
+      const uint32_t* p0 = reinterpret_cast<const uint32_t*>(ib + (size_t)r * C);
+      const uint32_t* p1 = p0 + C / 4;
+      const uint32_t* p2 = p1 + C / 4;
+      const uint32_t* p3 = p2 + C / 4;
+      for (int c4 = 0; c4 < C / 4; ++c4) {
+        const uint32_t w0 = p0[c4], w1 = p1[c4], w2 = p2[c4], w3 = p3[c4];
+        int8_t* o = ob + (size_t)(4 * c4) * R + r;
+        for (int k = 0; k < 4; ++k, o += R) {
+          const int sh = 8 * k;
+          o[0] = (int8_t)(w0 >> sh);
+          o[1] = (int8_t)(w1 >> sh);
+          o[2] = (int8_t)(w2 >> sh);
+          o[3] = (int8_t)(w3 >> sh);
+        }
+      }
+    }
+    for (int r = R4; r < R; ++r)
+      for (int c = 0; c < C; ++c) ob[(size_t)c * R + r] = ib[(size_t)r * C + c];
+  }
+  return true;
+}
+
 TfLiteStatus TransposeRowsColumns(const TfLiteEvalTensor& tensor_in,
                                   TfLiteEvalTensor* tensor_out) {
   if (tensor_in.type == kTfLiteFloat32) {
     TransposeRowsColumnsImpl<float>(tensor_in, tensor_out);
     return kTfLiteOk;
   } else if (tensor_in.type == kTfLiteInt8) {
-    TransposeRowsColumnsImpl<int8_t>(tensor_in, tensor_out);
+    if (!TransposeRowsColumnsInt8(tensor_in, tensor_out)) {
+      TransposeRowsColumnsImpl<int8_t>(tensor_in, tensor_out);
+    }
+#if FASTOPS_VERIFY
+    else {   // host check: same bytes as the generic transpose
+      static int8_t ref[1 << 17];
+      const int n = tflite::micro::GetTensorShape(&tensor_in).FlatSize();
+      if (n > (int)sizeof(ref)) abort();
+      int8_t* got = tflite::micro::GetTensorData<int8_t>(tensor_out);
+      static int8_t keep[1 << 17];
+      memcpy(keep, got, n);
+      TransposeRowsColumnsImpl<int8_t>(tensor_in, tensor_out);
+      memcpy(ref, got, n);
+      memcpy(got, keep, n);
+      ++fastops::VerifiedCalls();
+      if (memcmp(ref, keep, n) != 0) {
+        fprintf(stderr, "TransposeRowsColumnsInt8 mismatch\n");
+        abort();
+      }
+    }
+#endif
     return kTfLiteOk;
   } else if (tensor_in.type == kTfLiteInt16) {
     TransposeRowsColumnsImpl<int16_t>(tensor_in, tensor_out);
