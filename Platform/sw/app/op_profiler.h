@@ -13,6 +13,8 @@
 
 extern uint64_t g_npu_cycles;
 extern uint32_t g_npu_calls;
+extern uint64_t g_op_cyc[11];   // per wrapped op kind (bert_plan.cc kWrappedOps order)
+extern uint32_t g_op_n[11];
 
 void op_profiler_reset(void);
 void op_profiler_print(uint64_t inference_cycles);

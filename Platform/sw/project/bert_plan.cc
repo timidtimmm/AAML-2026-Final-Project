@@ -1,5 +1,9 @@
 // AAML final project: see bert_plan.h for what this does and why it is exact.
 #include "bert_plan.h"
+#if defined(OP_PROFILE) && OP_PROFILE
+#include "op_profiler.h"
+#include "perf.h"
+#endif
 
 #include <stdint.h>
 #include <string.h>
@@ -927,7 +931,7 @@ TfLiteStatus (*g_orig[kNumWrapped])(TfLiteContext*, TfLiteNode*);
 TfLiteStatus (*g_orig_prep[kNumWrapped])(TfLiteContext*, TfLiteNode*);
 
 template <int K>
-TfLiteStatus Wrapped(TfLiteContext* ctx, TfLiteNode* node) {
+TfLiteStatus WrappedImpl(TfLiteContext* ctx, TfLiteNode* node) {
   const int i = Enter(ctx, node);
   if (i < 0) return g_orig[K](ctx, node);
   if (dead[i]) return kTfLiteOk;
@@ -957,6 +961,20 @@ TfLiteStatus Wrapped(TfLiteContext* ctx, TfLiteNode* node) {
   for (int j = kSlots; j >= 0; --j)
     if (idx[j] >= 0) g_evals[idx[j]].dims = saved[j];
   return s;
+}
+
+// Measurement only (OP_PROFILE=1): cycles per wrapped op kind, printed by op_profiler.
+template <int K>
+TfLiteStatus Wrapped(TfLiteContext* ctx, TfLiteNode* node) {
+#if defined(OP_PROFILE) && OP_PROFILE
+  const uint64_t t0 = perf_get_mcycle64();
+  const TfLiteStatus s = WrappedImpl<K>(ctx, node);
+  g_op_cyc[K] += perf_get_mcycle64() - t0;
+  ++g_op_n[K];
+  return s;
+#else
+  return WrappedImpl<K>(ctx, node);
+#endif
 }
 
 // ---- planner set-up in Prepare (outside the timed Invoke) ----
