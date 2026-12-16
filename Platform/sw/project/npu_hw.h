@@ -95,7 +95,23 @@ inline void fifo_to_words(uint32_t* o, int n_words) {
 }
 
 // The NPU reads DDR directly: write back anything the CPU still has dirty in the D-cache.
+// A range larger than the 32 KiB D-cache costs more cbo.clean instructions
+// than the cache has lines: fence.i instead makes the D-cache write back every
+// dirty line (512 sets scanned in hardware) and waits for the writes, so DDR is
+// up to date for any range.
+#ifndef NPU_CLEAN_ALL_MIN
+#define NPU_CLEAN_ALL_MIN 32768
+#endif
+inline void clean_all() {
+#if defined(__riscv)
+  __asm__ volatile(".word 0x0000100F" ::: "memory");   // fence.i
+#endif
+}
 inline void clean_range(const void* p, size_t bytes) {
+  if (NPU_CLEAN_ALL_MIN > 0 && bytes >= NPU_CLEAN_ALL_MIN) {
+    clean_all();
+    return;
+  }
   uintptr_t a = (uintptr_t)p & ~(kLine - 1);
   const uintptr_t end = (uintptr_t)p + bytes;
   for (; a < end; a += kLine) cbo_clean((const void*)a);
