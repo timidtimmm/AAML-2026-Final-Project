@@ -572,7 +572,7 @@ bool GemvRowInt8(const OpData& data, const RuntimeShape& lhs_s, const int8_t* lh
   // all heads at once (the per-head path below reads each row in N-byte pieces,
   // once per head). Same integer sums, same requantization.
   if (rrow && o.Dims(0) == 1 && o.Dims(1) == 1 && rb2 == N && o.Dims(2) * N == rrow &&
-      rrow <= 512 && (rrow & 3) == 0 && ((uintptr_t)rhs & 3) == 0 && K <= 257) {
+      rrow <= 512 && (rrow & 15) == 0 && ((uintptr_t)rhs & 3) == 0 && K <= 257) {
     const int H = o.Dims(2);
     bool same = true;
     for (int h = 0; h < H && same; ++h) {
@@ -582,14 +582,23 @@ bool GemvRowInt8(const OpData& data, const RuntimeShape& lhs_s, const int8_t* lh
     if (same) {
       uint32_t ev[128], od[128];
       const int nw = rrow / 4;
-      for (int w = 0; w < nw; ++w) ev[w] = od[w] = 0;
-      const uint32_t* row = reinterpret_cast<const uint32_t*>(rhs);
-      for (int k = 0; k < K; ++k, row += nw)
-        for (int w = 0; w < nw; ++w) {
-          const uint32_t u = row[w] ^ 0x80808080u;
-          ev[w] += u & 0x00ff00ffu;
-          od[w] += (u >> 8) & 0x00ff00ffu;
+      // 4-word column strips: the 8 lane sums stay in registers while the K
+      // rows are walked (a strip's K lines also serve the next strip)
+      const uint32_t* base = reinterpret_cast<const uint32_t*>(rhs);
+      for (int w = 0; w < nw; w += 4) {
+        uint32_t e0 = 0, e1 = 0, e2 = 0, e3 = 0, o0 = 0, o1 = 0, o2 = 0, o3 = 0;
+        const uint32_t* row = base + w;
+        for (int k = 0; k < K; ++k, row += nw) {
+          const uint32_t u0 = row[0] ^ 0x80808080u, u1 = row[1] ^ 0x80808080u;
+          const uint32_t u2 = row[2] ^ 0x80808080u, u3 = row[3] ^ 0x80808080u;
+          e0 += u0 & 0x00ff00ffu; o0 += (u0 >> 8) & 0x00ff00ffu;
+          e1 += u1 & 0x00ff00ffu; o1 += (u1 >> 8) & 0x00ff00ffu;
+          e2 += u2 & 0x00ff00ffu; o2 += (u2 >> 8) & 0x00ff00ffu;
+          e3 += u3 & 0x00ff00ffu; o3 += (u3 >> 8) & 0x00ff00ffu;
         }
+        ev[w] = e0; ev[w + 1] = e1; ev[w + 2] = e2; ev[w + 3] = e3;
+        od[w] = o0; od[w + 1] = o1; od[w + 2] = o2; od[w + 3] = o3;
+      }
       const int32_t bias = 128 * K;
       for (int h = 0; h < H; ++h) {
         const int32_t pk = lhs[h * ls[2]] - zl;
