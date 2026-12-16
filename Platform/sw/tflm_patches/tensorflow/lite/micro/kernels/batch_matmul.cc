@@ -567,6 +567,48 @@ bool GemvRowInt8(const OpData& data, const RuntimeShape& lhs_s, const int8_t* lh
   const QuantizationOpData& q = *data.quantization;
   const int32_t zl = q.lhs_zero_point, zr = q.rhs_zero_point;
   int32_t acc[512];
+  // Lazy RHS (rows of all heads side by side, row_stride = heads * N) and every
+  // head's P row constant: one sweep over the K rows gives the column sums of
+  // all heads at once (the per-head path below reads each row in N-byte pieces,
+  // once per head). Same integer sums, same requantization.
+  if (rrow && o.Dims(0) == 1 && o.Dims(1) == 1 && rb2 == N && o.Dims(2) * N == rrow &&
+      rrow <= 512 && (rrow & 3) == 0 && ((uintptr_t)rhs & 3) == 0 && K <= 257) {
+    const int H = o.Dims(2);
+    bool same = true;
+    for (int h = 0; h < H && same; ++h) {
+      const int8_t* lp = lhs + h * ls[2];
+      for (int k = 0; k < K; ++k) same &= lp[k] == lp[0];
+    }
+    if (same) {
+      uint32_t ev[128], od[128];
+      const int nw = rrow / 4;
+      for (int w = 0; w < nw; ++w) ev[w] = od[w] = 0;
+      const uint32_t* row = reinterpret_cast<const uint32_t*>(rhs);
+      for (int k = 0; k < K; ++k, row += nw)
+        for (int w = 0; w < nw; ++w) {
+          const uint32_t u = row[w] ^ 0x80808080u;
+          ev[w] += u & 0x00ff00ffu;
+          od[w] += (u >> 8) & 0x00ff00ffu;
+        }
+      const int32_t bias = 128 * K;
+      for (int h = 0; h < H; ++h) {
+        const int32_t pk = lhs[h * ls[2]] - zl;
+        const int32_t zp = zr * (K * pk);   // zr * sum_k (P[k] - zl)
+        int8_t* op = out_final + h * N;
+        for (int c = 0; c < N; ++c) {
+          const int w = (h * N + c) >> 2, j = c & 3;
+          const uint32_t s = (j & 1) ? od[w] : ev[w];
+          const int32_t colsum = (int32_t)((j & 2) ? (s >> 16) : (s & 0xffff)) - bias;
+          int32_t v = MultiplyByQuantizedMultiplier(pk * colsum - zp, q.output_multiplier,
+                                                    q.output_shift) + q.output_zero_point;
+          if (v < q.output_activation_min) v = q.output_activation_min;
+          if (v > q.output_activation_max) v = q.output_activation_max;
+          op[c] = static_cast<int8_t>(v);
+        }
+      }
+      return true;
+    }
+  }
   for (int b0 = 0; b0 < o.Dims(0); ++b0)
     for (int b1 = 0; b1 < o.Dims(1); ++b1)
       for (int b2 = 0; b2 < o.Dims(2); ++b2) {
