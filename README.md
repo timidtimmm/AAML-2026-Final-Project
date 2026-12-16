@@ -28,8 +28,11 @@ Please specify any additional comment you want the TAs to know when grading your
 - **`Platform/sw/runtime/linker.ld`**：把 `.sbss` / `.sdata` 收進開機清零的範圍。原本 8 byte 以下的全域變數開機時不會清成 0，導致 planner 在板子上無法啟動。memory map 沒有更動。
 - **CPU 微架構（D-cache，`dcache_pro.v` 等）**：
   - `cbo.zero`：整條 cache line 會被完整覆寫時，直接配置成 0，不先從 DDR 讀進來。
-  - posted write-back：寫回 dirty line 時不等 DDR 的 B 回應就繼續（最多 4 筆在途）。`cbo.clean`、`cbo.flush`、`cbo.inval` 與 `fence.i` 會等所有寫入完成，所以 NPU 與 I-cache 一定讀得到 CPU 寫入的資料。可用 `dcache_pro.v` 的參數 `WB_POST = 0` 關閉。
+  - posted write-back：寫回 dirty line 時不等 DDR 的 B 回應就繼續（最多 **8** 筆在途）。`fence.i` 的整個 cache 寫回流程也一樣用 posted 寫入，最後才等全部回應。`cbo.clean`、`cbo.flush`、`cbo.inval` 與 `fence.i` 會等所有寫入完成，所以 NPU 與 I-cache 一定讀得到 CPU 寫入的資料。可用 `dcache_pro.v` 的參數 `WB_POST = 0` 關閉。
+  - 軟體在 NPU 讀取 4 KB 以上的資料前，改用 `fence.i` 一次寫回整個 D-cache（`npu_hw.h` 的 `NPU_CLEAN_ALL_MIN`），不再逐條 `cbo.clean`。
   - AXI 介面、AXI 設定、bridge、`build_SoC.tcl`、`.xdc`、mcycle 計數器都沒有更動。
+- **NPU（`NPU.v`）**：`LOAD_X` 的 `rs2[30] = 1` 為非同步載入；VEC 可以在 a 還在載入時開始，每個元素等到它需要的資料寫進 X_mem 才送出（`fast_ops.h` 的 `NPU_VEC_STREAM`）。NPU 的 AXI 介面沒有改。
+- **A 層的 P·V**：P 全部相同時只需要 V 的行總和。V 的 FC 在讀回 NPU 結果時順便累加行總和（`npu_gemm.cc`，`NPU_GEMM_COLSUM`），P·V 直接使用；只有在 `bert_plan` 確認該 FC 的輸出經過 RESHAPE → TRANSPOSE 成為單列 BatchMatMul 的 RHS、而且是同一次推論時才使用，否則照常讀 V。結果與完整計算逐位元相同。
 - FC / BatchMatMul 的 NPU 呼叫除了 `reference/fully_connected.h`、`reference/batch_matmul.h`，也有一部分寫在 `tflm_patches` 的 `micro/kernels/batch_matmul.cc`。
 - 編譯使用助教提供的預設 `Platform/sw/project.mk`，沒有自訂設定。
 
@@ -38,9 +41,10 @@ Please specify any additional comment you want the TAs to know when grading your
 | 版本 | 每筆 cycles | 每筆時間 | 5 筆合計 |
 |---|---|---|---|
 | 原始 baseline（`2d52306`） | 3.19 × 10⁸ | 約 4.9 s | 約 24.5 s |
-| **最終版本** | **6.92～7.09 × 10⁷** | **約 1.07 s** | **約 5.37 s** |
+| 12/16（`ded87f2`） | 6.92～7.09 × 10⁷ | 約 1.07 s | 5.37 s |
+| **12/17（overnight）** | **5.77～5.93 × 10⁷** | **約 0.90 s** | **4.50 s** |
 
-5 筆公開測資全部 PASS。Timing：WNS +0.071 ns、WHS +0.017 ns。NPU 資源：LUT 7,823、FF 5,670、RAMB36 50、RAMB18 52、DSP 159。
+5 筆公開測資全部 PASS。Timing：WNS +0.125 ns、WHS +0.012 ns。NPU 資源：LUT 7,678、FF 5,532、RAMB36 50、RAMB18 52、DSP 159。
 
 ## 系統架構
 

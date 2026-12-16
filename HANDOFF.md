@@ -348,3 +348,44 @@ SIM_FILL=5 SIM_WLAT=45 SIM_LAT_MIN=25 SIM_LAT_MAX=40 SIM_UART_CYCLES=0 \
 | 第 1、4 層（沒有 A）的 Q / K TRANSPOSE 不複製 | 約 2% | 中 | TRANSPOSE 和 BMM 之間還有別的 op，來源可能被覆蓋，要確認記憶體規劃 |
 | GEMM 讀回（QSTART FIFO）加快 | 待 profile | 中高（可能要改 NPU） | GEMM 算力加倍後，瓶頸應該變成 CPU 讀回 requant 結果 |
 | 任何要改 RTL 的項目 | | 高 | slack 只剩 0.071 ns，改完很可能 timing 不過；每試一次 40 分鐘 |
+---
+
+## 12. 12/17 夜間的優化（overnight 分支）
+
+完整的過程（每一步的量測、失敗的嘗試和原因）在 repo 外的 `Final_project/optimization_log.md`。
+
+### 12.1 結果
+
+| 版本 | RTL 模擬第 1 筆 | 板上 5 筆合計 |
+|---|---|---|
+| `d98539a`（main） | — | 5364 ms |
+| + S1（`fence.i` 清 cache）+ G1（GEMV 一次掃所有 head）+ R1/R2（D-cache 8 筆在途、fence.i posted） | 58.37 M | 4797 ms |
+| + V1（VEC 邊載入邊開始） | 57.18 M | 4705 ms |
+| + G2（V 的 FC 讀回時算行總和） | 55.88 M | 4579 ms |
+| + T1（ADD/SUB/SQDIFF 查表快取） | 55.18 M | 4502 ms |
+| + T2（softmax exp 表快取） | 55.19 M（第 2 筆 54.10 M） | **4498 ms** |
+
+### 12.2 找到的瓶頸
+
+- element-wise 和 GEMM 讀回都受 **CPU 寫回 DDR 的吞吐量**限制：複製 64 KB 約 145 K cycles（約 60～70 cycles / line），跟 VEC 跑一個 pass 差不多。原因是 D-cache posted write 最多 4 筆在途，加上 `fence.i` / `cbo.clean` 的寫回是一條一條等回應。R1/R2 改善後，element-wise 改成受 VEC 每拍 1 個元素限制。
+- 因此「只算不重複的列再複製」（LayerNorm 的列去重）沒有用：複製的成本跟重算差不多。patch 留在 `Final_project/attempts/L2_row_dedup.patch`。
+- 時脈：timing 報告裡最差的路徑是 reset 的 recovery 路徑（`cpu_psr` 到 CPU 暫存器的 async CLR）；排除 reset 後，最差的資料路徑是 D-cache hit → pipeline stall → 前端指令佇列（+0.256 ns @65 MHz）。到 70 MHz 會失敗的路徑還包括 D-cache 內部和暫存器檔 → forwarding，要重切 CPU pipeline 才行。
+
+### 12.3 修改的檔案
+
+| 項目 | 檔案 | 開關 |
+|---|---|---|
+| S1 | `npu_hw.h` `clean_range` | `NPU_CLEAN_ALL_MIN`（0 = 關） |
+| R1/R2 | `dcache_pro.v` | `WB_POST`（0 = 舊行為） |
+| V1 | `NPU.v`（LOAD_X `rs2[30]`、VEC START 條件、`v_go`）、`fast_ops.h` `Vec()` | `NPU_VEC_STREAM` |
+| G1 | `micro/kernels/batch_matmul.cc` `GemvRowInt8` | — |
+| G2 | `npu_gemm.cc`、`npu_gemm.h`、`batch_matmul.cc`、`bert_plan.cc`（`OutputIsGemvRhsVia`、`CurrentOp`） | `NPU_GEMM_COLSUM` |
+| T1 | `fast_ops.h` `ScaledTablesFor` | `NPU_SCALED_CACHE` |
+| T2 | `reference/softmax.h` `SoftmaxInt8Fast` | — |
+| per-op profiling | `bert_plan.cc` `Wrapped<K>`、`op_profiler.cc` | `OP_PROFILE`（預設關；要印出還需要在 `tflm_runner.cc` 呼叫 `op_profiler_print`，不要提交那個改動） |
+
+注意：`project.mk` 的 `APP_DEFINES` 只傳給 app 的原始碼，**不會傳給 TFLM kernel**（`fast_ops.h` 在 kernel 裡被編譯），要關掉 kernel 裡的功能請直接改原始碼的預設值。
+
+### 12.4 板子
+
+- 按 CPU Reset 之後再跑「不一樣的程式」有機會卡在 `AllocateTensors()`；先 `make prog`（RTL 沒變時只燒 bitstream，約 1 分鐘）再 `make run` 就正常。助教的流程是 `make prog && make run`，不受影響。
