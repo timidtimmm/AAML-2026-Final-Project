@@ -336,3 +336,15 @@ SIM_FILL=5 SIM_WLAT=45 SIM_LAT_MIN=25 SIM_LAT_MAX=40 SIM_UART_CYCLES=0 \
 - README：範本的 `## Additional Comment` 要寫 Prepare 階段的處理、A / B 的保證、範本以外改過的檔案（`linker.ld`、D-cache）、MEAN 快取會跨測資保留。
 - 投影片（分工表、架構、優化、準確率、延遲、資源用量）。
 - 12/24 10:00 截止，以 main 最後一個 commit 為準；截止後 repo 一定要改成公開。
+
+### 11.9 給接手者的建議
+ 
+**如果還想加速**（先重新 profile 再挑：GEMM 改用 DSP 之後，瓶頸已經換了位置）
+ 
+| 方向 | 預估 | 風險 | 說明 |
+|---|---|---|---|
+| 重新 profile | | 無 | 板子上開 `OP_PROFILE`，模擬裡用 `SIM_PROF`（加 `SIM_FILL`、`SIM_WLAT=45`），看現在時間花在哪 |
+| FFN 融合：FC1 → GELU → FC2 以 tile 為單位一路算完，中間結果不寫回 DDR | 約 3～5% | 中（純軟體但改動大） | 助教 12/7 說跨 op 融合「只要做得到就可以」。element-wise 和 GEMM 讀回都卡在寫 DDR，少寫一次 125 × 2048 的中間結果就有幫助 |
+| 第 1、4 層（沒有 A）的 Q / K TRANSPOSE 不複製 | 約 2% | 中 | TRANSPOSE 和 BMM 之間還有別的 op，來源可能被覆蓋，要確認記憶體規劃 |
+| GEMM 讀回（QSTART FIFO）加快 | 待 profile | 中高（可能要改 NPU） | GEMM 算力加倍後，瓶頸應該變成 CPU 讀回 requant 結果 |
+| 任何要改 RTL 的項目 | | 高 | slack 只剩 0.071 ns，改完很可能 timing 不過；每試一次 40 分鐘 |
