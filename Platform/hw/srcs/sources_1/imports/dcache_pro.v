@@ -154,20 +154,23 @@ module dcache_pro(
 	//     reads DDR after them (the NPU, the I-cache) sees all earlier stores.
 	// WB_POST = 0 gives the old behaviour (every write waits for its response).
 	parameter WB_POST = 1;
-	localparam WB_MAX = 4;
-	reg  [2:0]  wb_cnt;
-	reg  [1:0]  wb_head, wb_tail;
-	reg  [26:0] wb_line [0:3];
+	localparam WB_MAX = 8;
+	reg  [3:0]  wb_cnt;
+	reg  [2:0]  wb_head, wb_tail;
+	reg  [26:0] wb_line [0:7];
 	wire        wb_ok   = (wb_cnt < WB_MAX);
 	wire        w_issue = wm_vld;             // wm_vld is only raised with wm_rdy
 	wire        w_done  = wm_complete;
 	wire [26:0] rd_line = {hold_tag_i, hold_idx_i};
-	wire [1:0]  wb_d0 = 2'd0 - wb_head, wb_d1 = 2'd1 - wb_head,
-	            wb_d2 = 2'd2 - wb_head, wb_d3 = 2'd3 - wb_head;
-	wire rd_hazard = ({1'b0, wb_d0} < wb_cnt && wb_line[0] == rd_line) ||
-	                 ({1'b0, wb_d1} < wb_cnt && wb_line[1] == rd_line) ||
-	                 ({1'b0, wb_d2} < wb_cnt && wb_line[2] == rd_line) ||
-	                 ({1'b0, wb_d3} < wb_cnt && wb_line[3] == rd_line);
+	// entry k is outstanding when its distance from the head is below the count
+	reg rd_hazard;
+	integer hz;
+	always @(*) begin
+		rd_hazard = 1'b0;
+		for (hz = 0; hz < 8; hz = hz + 1)
+			if ({1'b0, hz[2:0] - wb_head} < wb_cnt && wb_line[hz] == rd_line)
+				rd_hazard = 1'b1;
+	end
 	wire posted = WB_POST && !(hold_wb | hold_flush);   // a miss / cbo.zero victim
 	always@(posedge clk or negedge rst_n)begin
 		if(!rst_n)begin
@@ -182,7 +185,7 @@ module dcache_pro(
 			end
 			if(w_done)
 				wb_head <= wb_head + 1'b1;
-			wb_cnt <= wb_cnt + {2'b0, w_issue} - {2'b0, w_done};
+			wb_cnt <= wb_cnt + {3'b0, w_issue} - {3'b0, w_done};
 		end
 	end
 
@@ -303,8 +306,10 @@ module dcache_pro(
 						ns = CL_DONE;
 					else
 						ns = CL_SCAN;
+			// posted: the line is with the bridge, so it is clean; CL_DONE waits
+			// for every outstanding response. Rescan the same set (other way).
 			CL_WM : if(wm_rdy & wb_ok)
-						ns = CL_WMEND;
+						ns = WB_POST ? CL_SCAN : CL_WMEND;
 					else
 						ns = CL_WM;
 			CL_WMEND: if(wm_complete)   // rescan the same set: the other way may be dirty too
@@ -379,6 +384,8 @@ module dcache_pro(
 					end
 				    else if(rm_complete & ~rm_success)
 				        {exception_saf,exception_laf} = {hold_cpu_wr,~hold_cpu_wr};
+			CL_WM : if(wm_rdy & wb_ok & WB_POST)
+						wr_dty = {walk_way, ~walk_way};
 			CL_WMEND: if(wm_complete)   // clear dirty even on a failed write, so the walk always terminates
 						wr_dty = {walk_way, ~walk_way};
 			ZFILL : begin               // same way choice as a refill (RMEND), data = 0, dirty
