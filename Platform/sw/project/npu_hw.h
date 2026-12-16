@@ -95,12 +95,12 @@ inline void fifo_to_words(uint32_t* o, int n_words) {
 }
 
 // The NPU reads DDR directly: write back anything the CPU still has dirty in the D-cache.
-// A range larger than the 32 KiB D-cache costs more cbo.clean instructions
-// than the cache has lines: fence.i instead makes the D-cache write back every
-// dirty line (512 sets scanned in hardware) and waits for the writes, so DDR is
-// up to date for any range.
+// fence.i makes the D-cache write back every dirty line (512 sets scanned in
+// hardware, writes posted, then it waits for all of them), so DDR is up to date
+// for any range. From 4 KiB (128 lines) up that beats one cbo.clean per line
+// (measured in the RTL co-sim: 2 K / 4 K / 8 K / 16 K / 32 K thresholds).
 #ifndef NPU_CLEAN_ALL_MIN
-#define NPU_CLEAN_ALL_MIN 32768
+#define NPU_CLEAN_ALL_MIN 4096
 #endif
 inline void clean_all() {
 #if defined(__riscv)
