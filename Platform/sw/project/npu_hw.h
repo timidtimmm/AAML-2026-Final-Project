@@ -34,6 +34,9 @@
 #ifndef NPU_HW_MEAN         // MEAN row sums on the NPU
 #define NPU_HW_MEAN 1
 #endif
+#ifndef NPU_VEC_STREAM      // VEC starts while a is still loading (needs the bitstream with async LOAD_X)
+#define NPU_VEC_STREAM 1
+#endif
 
 namespace npu_hw {
 

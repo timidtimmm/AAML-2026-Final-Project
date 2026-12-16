@@ -257,7 +257,8 @@ module NPU (
                         (cf3 == F3_LOAD_W) ? (!ld_busy && !(run_busy && run_wb == rs2_i[24])) :
                         (cf3 == F3_RUN)    ? !run_busy :
                         (cf3 == F3_READ_C || cf3 == F3_READ_Q) ? !(run_busy && run_cb == rs1_i[9]) :
-                        (cf3 == F3_VEC)    ? (rs1_i[1:0] != 2'd0 || quiet) :
+                        // VEC START：loader 可以正在把 a 載進 X_mem（非同步 LOAD_X），元素等資料到了才送
+                        (cf3 == F3_VEC)    ? (rs1_i[1:0] != 2'd0 || (!run_busy && (!ld_busy || (to_X && !to_B)))) :
                         (cf3 == F3_SMX)    ? ((rs1_i[31:28] != 4'd1 && rs1_i[31:28] != 4'd4) || quiet) :
                         1'b1;
     wire       npu_cmd = (state == S_IDLE) && (NPU_start || cmd_pend) && cmd_ok;
@@ -327,7 +328,10 @@ module NPU (
     reg [3:0]  vf_wr, vf_rd;
     reg [4:0]  vf_cnt;
     // 還能送新元素嗎：FIFO 用了不到 12 格（管線裡最多再 3 個 word 在路上）
-    wire       v_go   = v_active && (vf_cnt < 5'd12);
+    // a 還在載（非同步 LOAD_X）：這拍要讀的 word（run_xa）至少早兩拍已經寫進 X_mem 才送
+    wire       a_ldg  = ld_busy && to_X && !to_B;
+    wire       v_go   = v_active && (vf_cnt < 5'd12) &&
+                        (!a_ldg || ({1'b0, run_xa} + 17'd2 <= {1'b0, x_widx}));
     // QSTART：從送出到推進 FIFO 要 6 拍 → 最多 6 個 word 在路上，FIFO 少於 10 格才送（9 + 6 ≤ 16）
     // （VEC：最多 10 個元素在管線 + 3 個在組 word → 4 個 word，11 + 4 ≤ 16）
     wire       q_go   = q_active && (vf_cnt < 5'd10);
@@ -877,7 +881,8 @@ module NPU (
                             to_B         <= rs2_i[31];
                             x_widx       <= 16'd0;
                             if (rs2_i[16:0] != 17'd0) ld_state <= LD_PREP;
-                            state        <= (rs2_i[16:0] == 17'd0) ? S_DONE : S_LDWAIT;
+                            // rs2[30] = 1：非同步（loader 在背景讀；給 VEC 邊載邊算用）
+                            state        <= (rs2_i[16:0] == 17'd0 || rs2_i[30]) ? S_DONE : S_LDWAIT;
                         end
                         F3_LOAD_W: begin   // 非同步：loader 在背景讀進 W bank rs2[24]
                             M_AXI_ARADDR <= rs1_i;

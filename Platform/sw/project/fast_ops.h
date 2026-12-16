@@ -415,8 +415,15 @@ inline bool Vec(int kind, const int32_t* t1, const int32_t* t2, int32_t mult,
   op(NPU_SET, 0x5002, (uint32_t)Pa);
   op(NPU_SET, 0x5003, (uint32_t)Hb);
   op(NPU_SET, 0x5004, (uint32_t)Pb);
+#if NPU_VEC_STREAM
+  // b first (synchronous), then a in the background: VEC starts at once and
+  // each element waits only for its own word of a (NPU.v, LOAD_X rs2[30])
+  op(NPU_LOAD_X, after_mem_idle(pb, (uintptr_t)pb), (uintptr_t)((Pb + 3) / 4) | 0x80000000u);
+  op(NPU_LOAD_X, (uintptr_t)pa, (uintptr_t)((Pa + 3) / 4) | 0x40000000u);
+#else
   op(NPU_LOAD_X, after_mem_idle(pa, (uintptr_t)pa), (uintptr_t)((Pa + 3) / 4));
   op(NPU_LOAD_X, (uintptr_t)pb, (uintptr_t)((Pb + 3) / 4) | 0x80000000u);
+#endif
   op(NPU_VEC, 0, 0);
 
   int e = 0;
