@@ -1,6 +1,78 @@
 # BERT-Medium NPU 交接文件
 
-更新日期：2026-12-15 晚上　板子上的基準：commit `5779d81`
+更新日期：2026-12-16 早上　板子上的基準：`npu_1215e_sw`（12/16 的兩包還沒上板）
+
+## 000. 12/16 早上更新（兩包，各自可以單獨套用、單獨退回）先看這裡
+
+起點是 `npu_1215e_sw`。數字都是 RTL 模擬，加 `SIM_FILL=5 SIM_WLAT=45 SIM_LAT_MIN=25 SIM_LAT_MAX=40`（每筆 cycles，× 10⁷）：
+
+| | 第 0 筆 | 第 1 筆 | 第 2 筆 | 第 3 筆 | 第 4 筆 | 5 筆合計 | 結果 |
+|---|---|---|---|---|---|---|---|
+| 起點（`npu_1215e_sw`） | 7.070 | 6.860 | 6.892 | 6.928 | 7.007 | 34.76 | 5/5 |
+| 只套包 1（軟體） | 6.918 | 6.859 | 6.891 | 6.928 | 7.008 | 34.60 | 5/5 |
+| 只套包 2（NPU） | 6.533 | 6.322 | 6.354 | 6.390 | 6.469 | 32.07 | 5/5 |
+| 包 1 + 包 2 | 6.380 | 6.320 | 6.352 | 6.389 | 6.469 | 31.91 | 5/5 |
+
+板子目前約是模擬的 1.11 倍（7.6～7.9 vs 6.86～7.07），照這個比例，兩包都套之後板子上約 7.0～7.1 × 10⁷（65 MHz 約 1.08～1.10 s）。**要上板確認。**
+
+### 包 1：planner 初始化移到 Prepare（純軟體，`npu_1216a_sw`）
+
+先確認了兩件事才做：
+- `tflm_runner.cc` 只在 `interpreter.Invoke()` 前後讀 `mcycle`；`AllocateTensors()`（所有 op 的 Prepare）在計時之外，整個程式只跑一次，5 筆共用。
+- Prepare 階段拿得到 planner 要的東西：eval tensor（dims、常數的 data）在 `StartModelAllocation` 就建好；`builtin_data` 在 Init 之前就解析好；ADD / MUL 的 `OpDataAdd` / `OpDataMul`、SOFTMAX 的 `SoftmaxParams` 在各自的 Prepare 填好。非常數 tensor 的 data 指標要到 `FinishModelAllocation` 才定，但 planner 只有 mask 會讀值，而 mask 本來就要每筆輸入才知道。
+
+做法（`bert_plan.cc`）：
+- `Install()` 除了包 `invoke`，也包 `prepare`。最後一個被包的 node 做完 Prepare 後（`AfterPrepare()`）：跑 `StaticInit()`、算出 `g_fin_at`、建好「C 不成立（L = 125）」的計畫，存起來。
+- 原本的 `Build(flags)` 拆成 `ComputeL()`（讀 mask，算 C 的 L）和 `BuildL(flags, L)`（不讀任何值）。
+- `Finalize()`（每筆 Invoke）：key 和上一筆一樣 → 沿用（同原本）；否則算 `ComputeL()`，L = 125 而且 enable bits、`fin_at` 和 Prepare 時一樣 → 直接用 Prepare 建好的計畫；其他情況照原本 7 → 6 → 2 → 0 的順序當場建。結果和原本逐位元相同。
+- 開關：`bert_plan.h` 的 `NPU_PLAN_IN_PREPARE`（預設 1，設 0 回到原本的寫法）。
+- README 加了「Prepare 階段做的處理」一節（助教要求）。
+
+效果：只有第 0 筆變快（−1.52 × 10⁶，−2.1%），之後幾筆原本就沿用 plan，不變。
+
+驗證：host `./bert_host run`（5/5，`plan: ... prepared=1`）、`cmp 40`（0 / 40 不一致）、`fuzz 20`；RTL 模擬 5/5。
+
+退回：`git checkout` 這 4 個檔：`Platform/sw/project/bert_plan.cc`、`bert_plan.h`、`README.md`、`host_sim/host_main.cc`（只多印 `prepared`），或把 `NPU_PLAN_IN_PREPARE` 設成 0。
+
+### 包 2：GEMM 一拍兩列，乘法全部放進 DSP（`npu_1216b_hw`，要重新合成）
+
+> **12/16 早上第一次合成的問題（已修，`npu_1216c_hw`）**：timing 沒過（WNS −0.665 ns reset recovery、clk_out2 −0.426 ns，最慢的在 CPU），NPU LUT 16,157 → 21,428，其中 LUTRAM 11,638，RAMB18 52 → 36。
+> 原因：C_mem 寫成兩個寫入敘述（a 列、b 列各一個），Vivado 當成兩個寫入 port，推不成 BRAM，16 條 lane 的 C_mem 全部變成 distributed RAM（正好 16 個 RAMB18）。
+> 修法：C 只留一個寫入敘述，`cw_en` / `cw_addr` / `cw_data` 先存一拍再寫（RUN 管線多 1 拍，`RS_DRAIN` 改等 12 拍）；f / l / m / oa / ob / vb 標籤和 `dual_r` / `run_inc` / `binit` 都移出 async reset（只有 v1～v9 接 reset），DSP 前後的暫存器都沒有 reset。
+> 預期：RAMB18 回到 52、RAMB36 不變、LUTRAM 回到原本的量、NPU LUT 約 1.0～1.1 萬（上次 21,428 − 11,638 = 9,790 是非 LUTRAM 的部分）、DSP 159。
+
+**軟體不用改**，RUN 指令的意思完全一樣（只是比較快）。改的只有 `NPU.v`（和 `tb_npu.v`）。
+
+做法：
+- **一拍算兩列**：第 m 列從 X_mem 的 B port 讀（原本就這樣），第 m+1 列從 **A port** 讀。A port 原本只給 loader 寫；RUN 的時候 loader 一定不會寫 X（LOAD_X 要等 RUN 做完），所以拿來讀，位址直接用暫存器 `x_widx`（不經過 mux，避開 REQP-1962）。**BRAM 數量不變**（X 還是 32K word，排列方式也不變）。
+- 兩列共用同一對 W word，所以 **W 的讀取量、W_mem 都不變**。
+- **一個 DSP 做兩個 int8 乘法**：把兩列同一個 k 的 X 打包成 `xa·2^16 + xb`（25 bit，全部 lane 共用，只算一次），乘上 W 的 byte：`(xa·2^16 + xb)·w = (xa·w)·2^16 + xb·w`。每條 lane 8 個 DSP48E1，兩兩用 PCIN 串接成 4 組，第 1 個加常數 BETA = 32640：
+  `p = (xa0·w0 + xa1·w1)·2^16 + (xb0·w0 + xb1·w1 + BETA)`。兩個乘積的和在 [−32512, 32768]，加上 BETA 後在 [128, 65408]，所以 `p[15:0]` 一定是 b 列的和 + BETA（不會借位），`p[32:16]` 是 a 列的和，**完全精確**（所有 int8 都成立，不只 −128 的情況）。b 列累加器從 `binit = −4·BETA·Kw_r` 開始，扣回 BETA。
+- **原本的 128 個 LUT 乘法器全部拿掉**，改成 128 個 DSP（每拍 256 MAC，原本 128）。
+- DSP 的暫存器：AREG = 1、BREG = 2、PREG = 1；每組第 1 個 MREG = 0（加常數），第 2 個 MREG = 1（加 PCIN）。都沒有 reset，Vivado 才會收進 DSP。模組 `npu_dsp_pair` 有 `(* use_dsp = "yes" *)`。
+- C_mem：兩列同時做完，a 列在第 10 拍寫，b 列先放 `hold_b`、第 11 拍寫（只有一個寫入敘述，位址 / 資料先存一拍）（Kw_r ≥ 2 時下一列至少 2 拍後才做完，不會撞）。**C_mem 不加 BRAM**。
+- Kw = 2（Kw_r = 1）時自動退回一拍一列。M 是奇數時，最後一對的 b 列不寫（送 0 進去）。全 1 列可能在 a 或 b，各自處理。
+- RUN 管線從 6 拍變 11 拍（只影響每次 RUN 結束時多等幾拍），`RS_DRAIN` 改等 12 拍。
+
+資源（Vivado 還沒跑，下面是估計）：
+- DSP：NPU 31 → **約 159**（板子 240 個）。
+- LUT：拿掉 128 個 8×8 LUT 乘法器，加上 4 個加 4 個的加法、兩個 32 bit 累加器、`hold_b` 的 mux。用 Yosys、兩邊都不用 DSP、DSP 那組當黑盒比較：NPU 的 LUT 約 47.4k → 27.1k（Yosys 的 LUT 乘法器比 Vivado 大很多，所以實際減少的量會小很多，但一定是減少）。
+- BRAM：Yosys 兩邊都是 54 個 RAMB18 + 50 個 RAMB36，**不變**。X_mem 從 simple dual port 變成 true dual port（A port 讀寫、B port 讀），寬度 32 bit，BRAM 數量不變。
+- 新的 fabric 路徑：打包的 25 bit 加法（一個暫存器到一個暫存器）、DSP 輸出 4 個相加（和原本 `sa` / `sb` 差不多）、32 bit 累加。
+
+驗證：
+- `tb_npu.v`（iverilog）**ALL PASS**，0 個錯誤：原本的隨機 GEMM（含 M 奇數、Kw = 2、全 1 列、W 全 1、非同步雙緩衝）、requant、VEC、SMX；新增 3 種壓 DSP 打包範圍的資料：全部 −128、只用 ±127 / −128 / ±1 / 0 這類極端值、X 全 127 且 W 全 −128。也加了量 RUN 時間（第一個 READ_C 要等多久）。
+- RTL 模擬（真實 CPU + NPU）：只套包 2（舊軟體）5/5、兩包都套 5/5，數字見上表。GEMM 從約 38% 的時間少掉約 0.54 × 10⁷。
+
+**上板要看的**：
+1. `make prog` 之後看 utilization：**DSP 應該變成約 160 個左右、LUT 應該下降**。如果 DSP 沒有增加、LUT 反而大增，就是 Vivado 沒把 `npu_dsp_pair` 放進 DSP，請退回。
+2. timing：WNS、WHS ≥ 0。DSP 裡的路徑都有暫存器；要注意的是 X_mem A port 的讀取（新的）和 `xpk` 打包到 DSP A port 的走線（扇出 16 條 lane）。
+3. `make run` 5/5 PASS。
+
+退回：`git checkout Platform/hw/srcs/NPU.v`（和 `host_sim/tb/tb_npu.v`）再 `make prog`。軟體不用動。
+
+### 接下來
+- 兩包上板後，用 `SIM_PROF` 重新 profile：GEMM 算力加倍之後，GEMM 的瓶頸應該變成 CPU 讀回 requant 結果（QSTART FIFO）。
 
 ## 00. 12/15 晚上更新（板子實測之後）先看這裡
 

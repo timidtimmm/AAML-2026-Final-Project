@@ -163,7 +163,21 @@ module tb_npu;
             ref_q = o[7:0];
         end
     endfunction
-    integer s, sum, sumw;
+    integer s, sum, sumw, pmode;
+    // 測試資料：0 隨機；1 全部 -128；2 只用極端值；3 X = 127、W = -128（壓 DSP 打包的範圍）
+    function automatic [7:0] pat(input integer mode, input integer isw);
+        reg [2:0] r3;
+        begin
+            r3 = $random;
+            case (mode)
+                1: pat = 8'h80;
+                2: case (r3) 0: pat = 8'h80; 1: pat = 8'h7f; 2: pat = 8'h81; 3: pat = 8'h01;
+                             4: pat = 8'hff; 5: pat = 8'h00; 6: pat = 8'h7e; default: pat = 8'h80; endcase
+                3: pat = isw ? 8'h80 : 8'h7f;
+                default: pat = $random;
+            endcase
+        end
+    endfunction
     reg [31:0] r;
     integer run_cycles;
 
@@ -189,15 +203,16 @@ module tb_npu;
             wa = xa + M * K + (($random & 32'hff) * 4);
             if (wa + N * K >= MEMB) wa = 4096 * 8;
             if (xa + M * K >= wa) xa = 0;    // 太大時從 0 開始
-            for (s = 0; s < M * K; s = s + 1) mem[xa + s] = $random;
-            for (s = 0; s < N * K; s = s + 1) mem[wa + s] = $random;
+            pmode = (t >= 5) ? (t % 4) : 0;
+            for (s = 0; s < M * K; s = s + 1) mem[xa + s] = pat(pmode, 0);
+            for (s = 0; s < N * K; s = s + 1) mem[wa + s] = pat(pmode, 1);
 
             npu_op(1, xa, M * Kw, r);
             for (n0 = 0; n0 < N; n0 = n0 + 16) begin
                 lanes = (N - n0 < 16) ? N - n0 : 16;
                 npu_op(2, wa + n0 * K, (lanes << 16) | Kw, r);
                 npu_op(3, M | (ones << 16), Kw, r);
-                run_cycles = cyc;
+                npu_op(4, 0, 0, r);  run_cycles = cyc;   // 第一個 READ_C 要等 RUN 做完：量 RUN 的時間
                 for (l = 0; l < lanes; l = l + 1) begin
                     for (m = 0; m < M; m = m + 1) begin
                         sum = 0;
@@ -268,8 +283,8 @@ module tb_npu;
                     errors = errors + 1;
                 end
             end
-            $display("test %0d: M=%0d K=%0d N=%0d ones=%0d run=%0d cycles (ideal %0d)  errors=%0d",
-                     t, M, K, N, ones, run_cycles, (M + ones) * Kw / 2, errors);
+            $display("test %0d: M=%0d K=%0d N=%0d ones=%0d pat=%0d run=%0d cycles (ideal %0d)  errors=%0d",
+                     t, M, K, N, ones, pmode, run_cycles, (M + ones) * Kw / 2, errors);
         end
         // ================= 非同步 GEMM：W / C 雙緩衝 =================
         // 和新的 npu_gemm.cc 一樣的順序：LOAD_W(t+1) 和 RUN(t+1) 在背景跑，同時讀 tile t 的結果
@@ -293,8 +308,9 @@ module tb_npu;
                 wa = xa + M * K + 256;
                 oa = 196608;   // WB 的輸出（M * N ≤ 130 * 128 < 64 KB）
                 if (wa + N * K >= MEMB) begin N = (MEMB - wa) / K - 1; end
-                for (s = 0; s < M * K; s = s + 1) mem[xa + s] = $random;
-                for (s = 0; s < N * K; s = s + 1) mem[wa + s] = $random;
+                pmode = (at >= 4) ? (at % 4) : 0;
+                for (s = 0; s < M * K; s = s + 1) mem[xa + s] = pat(pmode, 0);
+                for (s = 0; s < N * K; s = s + 1) mem[wa + s] = pat(pmode, 1);
                 T = (N + 15) / 16;
                 npu_op(1, xa, M * Kw, r);
                 // 這次的 requant 參數（每個 tile 都一樣）

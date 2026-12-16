@@ -19,7 +19,9 @@
 //                       rs2[20:16] = lane 數（1..16），rs2[24] = W bank       → 第 i 個 word 放 lane i/Kw、第 i%Kw 格
 //                       （非同步：馬上回 done，在背景讀）
 //   funct3 = 3  RUN   ：rs1[8:0] = M（列數），rs1[16] = 多算一列「全 1」（得到每條 lane 的 ΣW），rs2 = Kw（必須是偶數：
-//                       一拍算一對 word = 8 個 MAC，16 lane 共 128 MAC/拍）
+//                       一拍算一對 word = 8 個 k）
+//                       12/16 起：Kw ≥ 4 時一拍算兩列（第 m、m+1 列共用同一對 W word），每條 lane 8 個 DSP48E1、
+//                       每個 DSP 算 2 個 int8 乘法 → 16 lane × 16 = 256 MAC/拍；Kw = 2 時一拍一列。指令的意思不變。
 //                       rs1[17] = 1：W 全部當成 1 → C[lane][m] = Σ_k X[m][k]（X 每列的總和）
 //                       rs1[18] = 讀哪個 W bank，rs1[19] = 寫哪個 C bank
 //                       → C[lane][m]，m = 0..M-1；若 rs1[16] = 1，C[lane][M] = Σ_k W[lane][k]（M + 全 1 列 ≤ 256）
@@ -225,12 +227,18 @@ module NPU (
     // 管線的「標籤」：跟著資料往下走，告訴後面這拍的資料是什麼
     //   v：有效   f：這列第一個 word（acc 從 0 開始）   l：這列最後一個 word（要寫 C）
     //   one：這列是全 1 列     m：第幾列
-    reg        v1, v2, v3, v4, v5;
-    reg        f1, f2, f3, f4;
-    reg        l1, l2, l3, l4, l5;
-    reg        o1, o2;
-    reg [8:0]  m1, m2, m3, m4, m5;
-    reg [2:0]  drain_cnt;
+    //   （12/16 起一次送兩列：a = 第 m 列（X 的 B port），b = 第 m+1 列（X 的 A port），見 DSP 說明）
+    //   oa / ob：a / b 是全 1 列　　vb：b 這列存在（要寫 C）
+    reg        v1, v2, v3, v4, v5, v6, v7, v8, v9;
+    reg        f1, f2, f3, f4, f5, f6, f7;
+    reg        l1, l2, l3, l4, l5, l6, l7, l8, l9;
+    reg        oa1, oa2, ob1, ob2;
+    reg        vb1, vb2, vb3, vb4, vb5, vb6, vb7, vb8, vb9;
+    reg [8:0]  m1, m2, m3, m4, m5, m6, m7, m8, m9;
+    reg [3:0]  drain_cnt;
+    reg        dual_r;        // 這次 RUN 一次算兩列（Kw_r ≥ 2 才用：兩列的 C 要分兩拍寫）
+    reg [15:0] run_inc;       // 一列（或一對列）做完時位址要加多少：dual ? Kw + 2 : 2（word）
+    reg signed [31:0] binit;  // b 列累加器的起始值：扣掉 DSP 加的偏移 BETA（每拍 4 個）
 
     // ===================== ③ READ_C / READ_Q =====================
     reg [8:0]  rc_m;
@@ -288,9 +296,20 @@ module NPU (
     reg [31:0] X_lo [0:16383];
     reg [31:0] X_hi [0:16383];
     reg [31:0] xl1, xh1, xl2, xh2;   // 讀出（2 拍，讓 Vivado 用 BRAM 的 output register）
+    reg [31:0] xla1, xha1, xla2, xha2;   // A port 讀出：RUN 時是 b 列（第 m+1 列），位址 = x_widx
     reg        xs1;                  // 這個 word 是奇數（VEC / SMX 用）
     reg [31:0] xr2;                  // VEC / SMX 要的那一個 word
-    wire [63:0] x_use = o2 ? 64'h0101010101010101 : {xh2, xl2};
+    wire [63:0] x_use  = oa2 ? 64'h0101010101010101 : {xh2, xl2};     // a 列
+    // b 列不存在（M 是奇數的最後一對、或 Kw_r = 1 一次只算一列）時送 0：
+    // 不送 0 結果也對（任何 int8 都不會影響 a 列，見 npu_dsp_pair），但讀到沒初始化的 X_mem 在模擬裡會是 x
+    wire [63:0] x_useb = ob2 ? 64'h0101010101010101 : (vb2 ? {xha2, xla2} : 64'd0);   // b 列
+    // 兩列的同一個 k 打包成一個 25 bit 的數：xa * 2^16 + xb（全部 lane 共用，只算一次）
+    // 範圍 [-128*65536-128, 127*65536+127]，放得進 DSP48E1 的 25 bit A port
+    reg signed [24:0] xpk [0:7];
+    integer pk;
+    always @(posedge clk)
+        for (pk = 0; pk < 8; pk = pk + 1)
+            xpk[pk] <= ($signed(x_use[pk*8 +: 8]) * 25'sd65536) + $signed(x_useb[pk*8 +: 8]);
 
     wire x_we = M_AXI_RVALID && M_AXI_RREADY && to_X && !to_B;
     wire b_we = M_AXI_RVALID && M_AXI_RREADY && to_X && to_B;
@@ -332,9 +351,19 @@ module NPU (
     wire        va_wrap = (v_ha + 1'b1 == v_Ha);
     wire [17:0] va_next = !va_wrap ? v_pa : ((v_pa + 1'b1 == {1'b0, v_Pa}) ? 18'd0 : v_pa + 1'b1);
 
+    // A port：loader 寫入；RUN 時（loader 不會寫 X）拿來讀 b 列。位址都直接是暫存器 x_widx。
     always @(posedge clk) begin
         if (x_we && !x_widx[0]) X_lo[x_widx[14:1]] <= M_AXI_RDATA;
+        xla1 <= X_lo[x_widx[14:1]];
+    end
+    always @(posedge clk) begin
         if (x_we &&  x_widx[0]) X_hi[x_widx[14:1]] <= M_AXI_RDATA;
+        xha1 <= X_hi[x_widx[14:1]];
+    end
+    // B port：只讀（RUN 的 a 列、VEC、SMX）
+    always @(posedge clk) begin
+        xla2 <= xla1;
+        xha2 <= xha1;
         xl1 <= X_lo[run_xa[14:1]];
         xh1 <= X_hi[run_xa[14:1]];
         xs1 <= run_xa[0];
@@ -533,12 +562,26 @@ module NPU (
             reg [31:0] W_hi [0:511];
             reg [31:0] wl1, wh1, wl2, wh2;
             wire [63:0] w_use = onesw_r ? 64'h0101010101010101 : {wh2, wl2};
-            reg signed [15:0] p [0:7];
-            reg signed [17:0] sa, sb;
-            reg signed [31:0] acc;
-            integer k8;
+            wire signed [47:0] pp [0:3];
+            reg signed [18:0] sa;         // a 列：4 組 DSP 的高位相加（每組 = 2 個乘積）
+            reg        [17:0] sb;         // b 列：4 組 DSP 的低 16 bit 相加（含偏移）
+            reg signed [31:0] acc_a, acc_b, hold_b;
+            // C 的寫入：只有一個寫入敘述，位址 / 資料 / 致能都先存一拍，Vivado 才會推成 RAMB18
+            reg        cw_en;
+            reg  [8:0] cw_addr;
+            reg [31:0] cw_data;
             reg [31:0] C_mem [0:511];     // 2 個 bank × 256 列（和原本一樣是 512 格，BRAM 數量不變）
             reg [31:0] c_q;
+
+            // 8 個 DSP48E1（4 組，每組 2 個串接）：每個 DSP 一個 k，同時算 a、b 兩列的乘積
+            genvar j;
+            for (j = 0; j < 4; j = j + 1) begin : dp
+                npu_dsp_pair u (
+                    .clk(clk),
+                    .a0(xpk[j]),     .b0(w_use[j*8 +: 8]),
+                    .a1(xpk[j + 4]), .b1(w_use[(j+4)*8 +: 8]),
+                    .p(pp[j]));
+            end
 
             always @(posedge clk) begin
                 if (w_we && w_lane == g && !w_row[0]) W_lo[{ld_wb, w_row[8:1]}] <= M_AXI_RDATA;
@@ -548,19 +591,23 @@ module NPU (
                 wl2 <= wl1;
                 wh2 <= wh1;
 
-                // 第 3 拍：8 個乘法（一對 word = 8 個 int8；順序不影響總和）
-                for (k8 = 0; k8 < 8; k8 = k8 + 1)
-                    p[k8] <= $signed(x_use[k8*8 +: 8]) * $signed(w_use[k8*8 +: 8]);
+                // 第 7 拍：拆開 DSP 的結果（P = A*2^16 + B + BETA，B + BETA 一定在 [0, 65535]）
+                sa <= $signed(pp[0][32:16]) + $signed(pp[1][32:16]) + $signed(pp[2][32:16]) + $signed(pp[3][32:16]);
+                sb <= pp[0][15:0] + pp[1][15:0] + pp[2][15:0] + pp[3][15:0];
 
-                // 第 4 拍：兩組各 4 個加起來（多切一級，加法樹不會比原本 4 個乘法時長）
-                sa <= p[0] + p[1] + p[2] + p[3];
-                sb <= p[4] + p[5] + p[6] + p[7];
+                // 第 8 拍：累加（b 列從 binit 開始，抵銷 BETA）
+                if (v7) begin
+                    acc_a <= (f7 ? 32'sd0 : acc_a) + sa;
+                    acc_b <= (f7 ? binit : acc_b) + $signed({14'd0, sb});
+                end
 
-                // 第 5 拍：累加
-                if (v4) acc <= (f4 ? 32'sd0 : acc) + sa + sb;
-
-                // 第 6 拍：這列做完 → 寫 C
-                if (v5 && l5) C_mem[{run_cb, m5[7:0]}] <= acc;
+                // 第 9 拍：選 a 列（第 10 拍寫 C）；第 10 拍：選 b 列（第 11 拍寫 C）
+                // 兩列不會同時：dual 時 Kw_r ≥ 2，下一列最快 2 拍後才做完
+                if (v8 && l8) hold_b <= acc_b;
+                cw_en   <= (v8 && l8) || (v9 && l9 && vb9);
+                cw_addr <= (v8 && l8) ? {run_cb, m8[7:0]} : {run_cb, m9[7:1], 1'b1};
+                cw_data <= (v8 && l8) ? acc_a : hold_b;
+                if (cw_en) C_mem[cw_addr] <= cw_data;
 
                 // READ_C
                 c_q <= C_mem[{rc_b, rc_m[7:0]}];
@@ -571,6 +618,29 @@ module NPU (
 
     // ===================== 控制 =====================
     integer qi;
+    // RUN 管線的標籤（v 以外）和每次 RUN 的常數：不接 reset（v 有 reset，只有 v = 1 時才會用到這些）
+    // dual_r / run_inc / binit 只跟著 Kw_r：Kw_r 在 RUN 指令收下時設定，RS_IDLE → RS_RUN 至少晚一拍，RUN 中不變
+    always @(posedge clk) begin
+        dual_r  <= (Kw_r != 10'd1);
+        run_inc <= (Kw_r != 10'd1) ? {5'd0, Kw_r, 1'b0} + 16'd2 : 16'd2;
+        // 每拍 4 個 BETA，每列 Kw_r 拍：binit = -4 * BETA * Kw_r = Kw_r * 2^9 - Kw_r * 2^17
+        binit   <= $signed({13'd0, Kw_r, 9'd0}) - $signed({5'd0, Kw_r, 17'd0});
+        f1  <= (run_q == 9'd0);
+        l1  <= (run_q == Kw_r - 1'b1);
+        oa1 <= ones_r && (run_m == M_r - 1'b1);
+        ob1 <= ones_r && (run_m + 1'b1 == M_r - 1'b1);
+        vb1 <= dual_r && (run_m + 1'b1 < M_r);
+        m1  <= run_m;
+        f2 <= f1;  l2 <= l1;  oa2 <= oa1;  ob2 <= ob1;  vb2 <= vb1;  m2 <= m1;
+        f3 <= f2;  l3 <= l2;  vb3 <= vb2;  m3 <= m2;
+        f4 <= f3;  l4 <= l3;  vb4 <= vb3;  m4 <= m3;
+        f5 <= f4;  l5 <= l4;  vb5 <= vb4;  m5 <= m4;
+        f6 <= f5;  l6 <= l5;  vb6 <= vb5;  m6 <= m5;
+        f7 <= f6;  l7 <= l6;  vb7 <= vb6;  m7 <= m6;
+                   l8 <= l7;  vb8 <= vb7;  m8 <= m7;
+                   l9 <= l8;  vb9 <= vb8;  m9 <= m8;
+    end
+
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             state <= S_IDLE;  NPU_done <= 1'b0;  NPU_out <= 32'd0;
@@ -593,11 +663,8 @@ module NPU (
             rc_b <= 1'b0;  cmd_pend <= 1'b0;
             M_r <= 9'd0;  ones_r <= 1'b0;  onesw_r <= 1'b0;  run_m <= 9'd0;  run_q <= 9'd0;  run_xa <= 16'd0;
             v1 <= 1'b0; v2 <= 1'b0; v3 <= 1'b0; v4 <= 1'b0; v5 <= 1'b0;
-            f1 <= 1'b0; f2 <= 1'b0; f3 <= 1'b0; f4 <= 1'b0;
-            l1 <= 1'b0; l2 <= 1'b0; l3 <= 1'b0; l4 <= 1'b0;
-            o1 <= 1'b0; o2 <= 1'b0;
-            m1 <= 9'd0; m2 <= 9'd0; m3 <= 9'd0; m4 <= 9'd0;
-            drain_cnt <= 3'd0;
+            v6 <= 1'b0; v7 <= 1'b0; v8 <= 1'b0; v9 <= 1'b0;
+            drain_cnt <= 4'd0;
             rc_m <= 9'd0;  rc_lane <= 4'd0;
             q_active <= 1'b0;  q_rows <= 9'd0;  q_m <= 9'd0;  q_groups <= 3'd0;  q_g <= 3'd0;
             qv1 <= 1'b0;  qv2 <= 1'b0;  qv3 <= 1'b0;  qv4 <= 1'b0;  qv5 <= 1'b0;  qg1 <= 2'd0;
@@ -618,15 +685,10 @@ module NPU (
             NPU_done <= 1'b0;
 
             // ---- 管線標籤：每拍往下推一格（RUN 狀態機在 RS_RUN 才會送有效的）----
+            // 只有 v（有效）接 reset；其他標籤只在 v = 1 時有意義，放在下面沒有 reset 的 always
             v1 <= (rs_state == RS_RUN);
-            f1 <= (run_q == 9'd0);
-            l1 <= (run_q == Kw_r - 1'b1);
-            o1 <= ones_r && (run_m == M_r - 1'b1);
-            m1 <= run_m;
-            v2 <= v1;  f2 <= f1;  l2 <= l1;  o2 <= o1;  m2 <= m1;
-            v3 <= v2;  f3 <= f2;  l3 <= l2;              m3 <= m2;
-            v4 <= v3;  f4 <= f3;  l4 <= l3;              m4 <= m3;
-            v5 <= v4;              l5 <= l4;              m5 <= m4;
+            v2 <= v1;  v3 <= v2;  v4 <= v3;  v5 <= v4;
+            v6 <= v5;  v7 <= v6;  v8 <= v7;  v9 <= v8;
 
             // VEC 管線標籤
             vv1  <= v_go;  vj1 <= v_cnt;  vsa1 <= v_pa[1:0];  vsb1 <= v_pb[1:0];
@@ -726,25 +788,31 @@ module NPU (
                     run_m    <= 9'd0;
                     run_q    <= 9'd0;
                     run_xa   <= 16'd0;
+                    // b 列（第 m+1 列）從 A port 讀：位址 = a 列 + Kw（word）。RUN 時 loader 不寫 X，x_widx 空著
+                    x_widx   <= {5'd0, Kw_r, 1'b0};
                     rs_state <= RS_RUN;
                 end
                 RS_RUN: begin
-                    run_xa <= run_xa + 2'd2;   // 一拍一對 word（X_lo / X_hi 同一個位址）
                     if (run_q == Kw_r - 1'b1) begin
-                        run_q <= 9'd0;
-                        run_m <= run_m + 1'b1;
-                        if (run_m == M_r - 1'b1) begin   // 最後一組送出去了
-                            drain_cnt <= 3'd0;
+                        run_q  <= 9'd0;
+                        // 換下一列（dual：跳過 b 列，下一對）
+                        run_xa <= run_xa + run_inc;
+                        x_widx <= x_widx + run_inc;
+                        run_m  <= run_m + (dual_r ? 9'd2 : 9'd1);
+                        if (run_m + (dual_r ? 10'd2 : 10'd1) >= {1'b0, M_r}) begin   // 最後一組送出去了
+                            drain_cnt <= 4'd0;
                             rs_state  <= RS_DRAIN;
                         end
                     end else begin
-                        run_q <= run_q + 1'b1;
+                        run_q  <= run_q + 1'b1;
+                        run_xa <= run_xa + 2'd2;   // 一拍一對 word（X_lo / X_hi 同一個位址）
+                        x_widx <= x_widx + 2'd2;
                     end
                 end
-                // 最後一組：送出 → v1 → v2 → v3 → v4 → v5 寫 C；多等幾拍確定寫完
+                // 最後一組：送出 → v8 選 a 列（下一拍寫）、v9 選 b 列（下一拍寫）；多等幾拍確定寫完
                 RS_DRAIN: begin
                     drain_cnt <= drain_cnt + 1'b1;
-                    if (drain_cnt == 3'd6) rs_state <= RS_IDLE;
+                    if (drain_cnt == 4'd11) rs_state <= RS_IDLE;
                 end
                 default: rs_state <= RS_IDLE;
             endcase
@@ -973,4 +1041,43 @@ module NPU (
         end
     end
 
+endmodule
+
+
+// ===================== 一組 2 個 DSP48E1：一個 DSP 算兩個 int8 乘法 =====================
+// a = xa * 2^16 + xb（兩列同一個 k 打包，25 bit），b = w（同一個 k，int8）
+//   a * b = (xa*w) * 2^16 + xb*w
+// 第 1 個 DSP 加上常數 BETA，第 2 個 DSP 用 PCIN 串接加上第 1 個：
+//   p = (xa0*w0 + xa1*w1) * 2^16 + (xb0*w0 + xb1*w1 + BETA)
+// 兩個乘積的和在 [-32512, 32768]，加上 BETA = 32640 之後在 [128, 65408]，
+// 所以 p[15:0] = b 列的和 + BETA（不會借位），p[32:16] = a 列的和（17 bit 有號），完全精確。
+// 暫存器都對到 DSP48E1 裡面（AREG=1、BREG=2；第 1 個 MREG=0、第 2 個 MREG=1；PREG=1），不用 LUT：
+//   in → (A, B1) → B2 → P0 / M1 → P1：輸入後 3 拍出結果
+// 沒有 reset（有 reset 的暫存器 Vivado 不會收進 DSP）。
+(* use_dsp = "yes" *)
+module npu_dsp_pair (
+    input                    clk,
+    input      signed [24:0] a0,
+    input             [7:0]  b0,
+    input      signed [24:0] a1,
+    input             [7:0]  b1,
+    output     signed [47:0] p
+);
+    localparam signed [47:0] BETA = 48'sd32640;
+    reg signed [24:0] a0r, a1r;
+    reg signed [17:0] b0r1, b0r2, b1r1, b1r2;
+    reg signed [47:0] p0, p1;
+    reg signed [42:0] m1;
+    always @(posedge clk) begin
+        a0r  <= a0;
+        a1r  <= a1;
+        b0r1 <= {{10{b0[7]}}, b0};
+        b0r2 <= b0r1;
+        b1r1 <= {{10{b1[7]}}, b1};
+        b1r2 <= b1r1;
+        p0   <= a0r * b0r2 + BETA;   // DSP 0：MREG=0，C = BETA
+        m1   <= a1r * b1r2;          // DSP 1：MREG=1
+        p1   <= m1 + p0;             // DSP 1：PCIN
+    end
+    assign p = p1;
 endmodule
