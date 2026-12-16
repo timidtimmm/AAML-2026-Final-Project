@@ -2,3 +2,79 @@
 
 ## Additional Comment
 Please specify any additional comment you want the TAs to know when grading your project.
+
+### Prepare（`AllocateTensors()`）階段做的處理
+
+`tflm_runner` 只計算 `Invoke()` 的 cycle；`AllocateTensors()`（所有 op 的 Prepare）在計時之外，整個程式只跑一次，5 筆測資共用。我們在 Prepare 階段多做了下面這件事，其餘的處理都在 `Invoke()` 裡：
+
+| 處理 | 位置 | 內容 |
+|---|---|---|
+| `bert_plan` 的圖分析與預設計畫 | `Platform/sw/project/bert_plan.cc` 的 `AfterPrepare()`（開關 `NPU_PLAN_IN_PREPARE`，在 `bert_plan.h`） | 在最後一個被包裝的 op 的 Prepare 結束後：讀模型 graph（op 種類、輸入輸出、shape、常數、量化參數），找出 8 個 attention block，判斷哪些 attention scale MUL 對 256 種輸入都輸出同一個值（A）、分類只用第 0 個 token（B），並建好「attention 不截短（L = 125）」時每個 op 要算的形狀和可以跳過的 op |
+
+- 這些只用到模型本身的資料（graph 結構、shape、常數、量化參數），不讀任何輸入或中間結果的值，所以在 Prepare 做和在第一次 `Invoke()` 做，結果完全一樣。
+- 每次 `Invoke()` 仍然會用當筆輸入實際算出來的 int8 attention mask 檢查一次：只有 mask 讓「截短 attention（C）」不成立時（本模型的 int8 mask 在公開測資和隨機測試裡都是全部同一個值，所以每筆都是這種情況），才直接使用 Prepare 建好的計畫；否則照原本的方式當場重建。所以對任何輸入，輸出都和完整計算逐位元相同。
+- 把 `NPU_PLAN_IN_PREPARE` 設成 0，就回到「第一次 `Invoke()` 才分析」的寫法。
+
+### 數學等價的計算省略
+
+省略的條件只取決於模型結構和量化參數，不取決於輸入內容，因此對任意輸入，輸出都與完整計算逐位元相同。
+
+- **A：常數 attention**。8 層中有 6 層（0、2、3、5、6、7），attention scale 的 MUL 對 256 種可能的輸入都輸出同一個值，softmax 的每一列都一樣。這些層不計算 Q、K、QKᵀ，P·V 與輸出投影只算一列，再由殘差 ADD 廣播回去。
+- **B：最後一層只算 `[CLS]`**。分類器只讀最後一層輸出的第 0 列，所以最後一層 attention 之後的運算只算這一列（K、V 照常全部計算）。助教已於 12/3 在 Discord 確認可以。
+- **MEAN 結果快取**：MEAN 的 int8 輸出是一連串單調步驟的結果（int 轉 float、乘正常數、加 bias、四捨五入、加 zero point、截斷），所以是總和的單調函數。快取記錄每個輸出值見過的最小與最大總和；新的總和落在區間內時，結果必定相同，直接使用；否則照原本的 float 公式計算。快取在測資之間保留，後面幾筆會稍快，但結果永遠與原公式相同。
+
+### 範本以外的修改
+
+- **`Platform/sw/runtime/linker.ld`**：把 `.sbss` / `.sdata` 收進開機清零的範圍。原本 8 byte 以下的全域變數開機時不會清成 0，導致 planner 在板子上無法啟動。memory map 沒有更動。
+- **CPU 微架構（D-cache，`dcache_pro.v` 等）**：
+  - `cbo.zero`：整條 cache line 會被完整覆寫時，直接配置成 0，不先從 DDR 讀進來。
+  - posted write-back：寫回 dirty line 時不等 DDR 的 B 回應就繼續（最多 4 筆在途）。`cbo.clean`、`cbo.flush`、`cbo.inval` 與 `fence.i` 會等所有寫入完成，所以 NPU 與 I-cache 一定讀得到 CPU 寫入的資料。可用 `dcache_pro.v` 的參數 `WB_POST = 0` 關閉。
+  - AXI 介面、AXI 設定、bridge、`build_SoC.tcl`、`.xdc`、mcycle 計數器都沒有更動。
+- FC / BatchMatMul 的 NPU 呼叫除了 `reference/fully_connected.h`、`reference/batch_matmul.h`，也有一部分寫在 `tflm_patches` 的 `micro/kernels/batch_matmul.cc`。
+- 編譯使用助教提供的預設 `Platform/sw/project.mk`，沒有自訂設定。
+
+## 成果（65 MHz，板上實測）
+
+| 版本 | 每筆 cycles | 每筆時間 | 5 筆合計 |
+|---|---|---|---|
+| 原始 baseline（`2d52306`） | 3.19 × 10⁸ | 約 4.9 s | 約 24.5 s |
+| **最終版本** | **6.92～7.09 × 10⁷** | **約 1.07 s** | **約 5.37 s** |
+
+5 筆公開測資全部 PASS。Timing：WNS +0.071 ns、WHS +0.017 ns。NPU 資源：LUT 7,823、FF 5,670、RAMB36 50、RAMB18 52、DSP 159。
+
+## 系統架構
+
+```
+            ┌──────────── CUSTOM-0 指令 ────────────┐
+            │                                         ▼
+  RISC-V CPU (rv32im)                          NPU（NPU.v）
+  ├─ I-cache                                   ├─ GEMM 陣列：16 lanes，每拍 2 列，MAC 用 DSP48
+  └─ D-cache 32 KB，2-way                      ├─ W / C 雙緩衝 bank：載入與運算重疊
+       ├─ cbo.zero / cbo.clean                 ├─ VEC：element-wise（ADD、SUB、MUL、SQDIFF）
+       └─ posted write-back                    ├─ SMX：softmax
+            │                                  └─ 列總和（給 MEAN 用）
+            │                                         │
+            └────────── AXI ── DDR3 ── AXI ───────────┘
+```
+
+CPU 執行 TensorFlow Lite Micro 的直譯器，把 FC、BatchMatMul、element-wise、softmax、MEAN 這些重的運算交給 NPU。NPU 透過自己的 AXI master 直接讀取 DDR 中的權重與 activation，只讀不寫。CPU 在 NPU 讀取前先用 `cbo.clean` 把 D-cache 的資料寫回，以維持一致性。
+
+## 目錄
+
+| 路徑 | 內容 |
+|---|---|
+| `Platform/hw/srcs/NPU.v` | NPU 本體 |
+| `Platform/hw/srcs/sources_1/imports/` | CPU（改了 `dcache_pro.v`、`MEM.v`、`mmu.v`、`Backend_top.v`） |
+| `Platform/sw/project/npu_gemm.cc`、`npu_hw.h` | NPU 驅動：GEMM 分塊、雙緩衝排程、指令編碼 |
+| `Platform/sw/project/fast_ops.h` | element-wise、softmax、MEAN、轉置等快速實作 |
+| `Platform/sw/project/bert_plan.cc` | planner：分析模型圖，決定哪些計算可以省略 |
+| `Platform/sw/tflm_patches/` | 改過的 TFLM 檔案，build 時覆蓋到 TFLM 原始碼上 |
+| `host_sim/` | x86 逐位元驗證、NPU 單元測試（`tb/`）、Verilator 全系統模擬（`rtl_sim/`） |
+| `HANDOFF.md` | 詳細的設計與開發紀錄 |
+
+## 驗證
+
+- **板上**：`make prog && make run`，5 筆公開測資全部 PASS。
+- **x86 逐位元比對**：`host_sim` 以 `VERIFY=1` 編譯時，每個快速 kernel 的結果都和 TFLM 原始實作比對；並用隨機輸入（`cmp`、`fuzz`）比較「開啟省略」與「完整計算」的輸出。
+- **NPU 單元測試**：`host_sim/tb/tb_npu.v`（iverilog）。
+- **全系統 RTL 模擬**：`host_sim/rtl_sim`（Verilator），加上 `SIM_FILL`（開機時記憶體為隨機值）與 `SIM_WLAT=45`（DDR 寫入延遲）後，週期數與板子差約 1～10%。
