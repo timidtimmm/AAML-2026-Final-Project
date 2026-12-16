@@ -16,6 +16,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <new>
+
 #include "npu_hw.h"
 #include "tensorflow/lite/kernels/internal/common.h"
 #include "tensorflow/lite/kernels/internal/types.h"
@@ -470,12 +472,54 @@ struct ScaledTables {
   }
 };
 
+// The two tables depend only on the quantization parameters: keep the last
+// ones per parameter set (direct mapped, the full key is compared, so a hit
+// gives exactly the tables the constructor would build).
+#ifndef NPU_SCALED_CACHE
+#define NPU_SCALED_CACHE 1
+#endif
+struct ScaledKey {
+  int32_t o1, m1, s1, o2, m2, s2, ls;
+  bool operator==(const ScaledKey& k) const {
+    return o1 == k.o1 && m1 == k.m1 && s1 == k.s1 && o2 == k.o2 && m2 == k.m2 && s2 == k.s2 &&
+           ls == k.ls;
+  }
+};
+struct ScaledCacheEntry {
+  bool valid;
+  ScaledKey key;
+  ScaledTables t;
+};
+inline const ScaledTables& ScaledTablesFor(const tflite::ArithmeticParams& p) {
+  const ScaledKey k = {p.input1_offset, p.input1_multiplier, p.input1_shift, p.input2_offset,
+                       p.input2_multiplier, p.input2_shift, p.left_shift};
+#if NPU_SCALED_CACHE
+  static ScaledCacheEntry* cache;
+  alignas(8) static uint8_t mem[64 * sizeof(ScaledCacheEntry)];   // .bss
+  if (!cache) cache = reinterpret_cast<ScaledCacheEntry*>(mem);
+  uint32_t h = (uint32_t)k.m1 * 2654435761u ^ (uint32_t)k.m2 * 40503u ^ (uint32_t)k.o1 * 97u ^
+               (uint32_t)k.o2 * 31u ^ (uint32_t)(k.s1 + 7 * k.s2 + 13 * k.ls);
+  ScaledCacheEntry& e = cache[(h ^ (h >> 16)) & 63];
+  if (!e.valid || !(e.key == k)) {
+    new (&e.t) ScaledTables(p);
+    e.key = k;
+    e.valid = true;
+  }
+  return e.t;
+#else
+  static ScaledTables* t;
+  alignas(8) static uint8_t mem[sizeof(ScaledTables)];
+  t = new (mem) ScaledTables(p);
+  return *t;
+#endif
+}
+
 inline bool Scaled(ScaledKind kind, const tflite::ArithmeticParams& p,
                    const tflite::RuntimeShape& s1, const int8_t* a,
                    const tflite::RuntimeShape& s2, const int8_t* b,
                    const tflite::RuntimeShape& so, int8_t* out) {
   LazyFlush();
-  const ScaledTables t(p);
+  const ScaledTables& t = ScaledTablesFor(p);
   const Requant rq(p.output_multiplier, p.output_shift);
   const int32_t off = p.output_offset;
   const int32_t lo = p.quantized_activation_min, hi = p.quantized_activation_max;
