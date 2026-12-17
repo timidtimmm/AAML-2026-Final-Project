@@ -1484,11 +1484,12 @@ bool DstFree(int i, int tr, int t1, int t2, int t3) {
   if (!a) return false;
   for (int u = 0; u < g_nt; ++u) {
     if (u == t1 || u == t2 || u == t3 || T[u].is_const) continue;
-    const uintptr_t ua = (uintptr_t)g_evals[u].data.data;
-    if (!ua || !(ua < b && a < ua + Bytes(u))) continue;
+    // lifetime first (cheap), then the address overlap
     const int last = g_last[u] > T[u].producer ? g_last[u] : T[u].producer;
     if (last >= 0 && last < i) continue;
     if (T[u].producer > tr) continue;
+    const uintptr_t ua = (uintptr_t)g_evals[u].data.data;
+    if (!ua || !(ua < b && a < ua + Bytes(u))) continue;
     return false;
   }
   return true;
