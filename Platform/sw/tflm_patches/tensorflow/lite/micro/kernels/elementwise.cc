@@ -14,6 +14,7 @@ limitations under the License.
 ==============================================================================*/
 
 #include <cmath>
+#include <cstdlib>
 
 #include "tensorflow/lite/c/common.h"
 #include "tensorflow/lite/kernels/internal/common.h"
@@ -44,7 +45,14 @@ struct OpDataAbsRsqrt {
   bool needs_rescale;
   TfLiteQuantizationType input_quantization_type;
   TfLiteType input_type;
+  // AAML final project: int8 RSQRT results for every input byte, built in
+  // Prepare (the result depends only on the byte and this op's constants).
+  bool lut_ok;
+  int8_t lut[256];
 };
+
+template <typename T>
+inline T RsqrtEvalQuantized(TfLiteContext* context, TfLiteNode* node, T i);
 
 bool IsNumericSupportedType(const TfLiteType type) {
   return type == kTfLiteFloat32;
@@ -161,6 +169,16 @@ TfLiteStatus PrepareAbsRsqrt(TfLiteContext* context, TfLiteNode* node) {
     } else if (op_nameid == kRsrqtNameId) {
       SetRsqrtOutputMultiplier(input_scale, output_scale, &op_data->multiplier,
                                &op_data->shift);
+      op_data->lut_ok = false;
+      if (input->type == kTfLiteInt8) {
+        // inputs below the zero point are rejected in Eval before any lookup
+        for (int v = -128; v < 128; ++v)
+          op_data->lut[v + 128] =
+              v >= op_data->input_offset
+                  ? RsqrtEvalQuantized<int8_t>(context, node, static_cast<int8_t>(v))
+                  : 0;
+        op_data->lut_ok = true;
+      }
     }
   }
   micro_context->DeallocateTempTfLiteTensor(input);
@@ -361,6 +379,17 @@ TfLiteStatus RsqrtEval(TfLiteContext* context, TfLiteNode* node) {
       const size_t num_elements = ElementCount(*input->dims);
       const int8_t* in_data = tflite::micro::GetTensorData<int8_t>(input);
       int8_t* out_data = tflite::micro::GetTensorData<int8_t>(output);
+      if (op_data->lut_ok) {   // table built in Prepare
+        for (size_t i = 0; i < num_elements; ++i) {
+          const int8_t x = in_data[i];
+          TF_LITE_ENSURE_OK(context, elementwise::validate_input_func(context, node, x));
+          out_data[i] = op_data->lut[x + 128];
+#if FASTOPS_VERIFY
+          if (out_data[i] != elementwise::RsqrtEvalQuantized<int8_t>(context, node, x)) abort();
+#endif
+        }
+        return kTfLiteOk;
+      }
       int16_t memo[256];
       for (int v = 0; v < 256; ++v) memo[v] = -1000;
       for (size_t i = 0; i < num_elements; ++i) {
