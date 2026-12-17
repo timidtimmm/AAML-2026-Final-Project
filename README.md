@@ -46,10 +46,15 @@ Please specify any additional comment you want the TAs to know when grading your
   - Q / K / V 的 FC 讀回 NPU 結果時，直接以 head-major 排列寫進後面 TRANSPOSE 的輸出 buffer，RESHAPE 與 TRANSPOSE 不再執行（`NPU_FC_TRANSPOSE`）。只有在依 planner 配好的位址確認「那塊記憶體上沒有其他仍要被讀的張量」時才這樣做，否則照原本的路徑。
   - P·V 的每個 head 讀回時，直接以 token-major（TRANSPOSE 之後的）排列寫在 BatchMatMul 自己的輸出 buffer；TRANSPOSE 只記一筆延遲複製，由後面的 RESHAPE 與 FC 直接讀這塊 buffer（`NPU_BMM_TRANSPOSE`）。
   - 寫入的位元組與原本 TRANSPOSE 的結果完全相同，只是少搬一次資料。
+- **時脈 70 MHz**：只改 `Platform/sw/app/platform_config.h` 的 `PLATFORM_CLOCK_HZ`（助教同意以 5 MHz 為單位調整）。`build_SoC.tcl` 依這個值設定 clk_wiz，UART Lite 的頻率參數由 Block Design 自動傳下去；build 時 Vivado 會依新頻率改寫 `Platform/hw/srcs/sources_1/bd/MMIO/` 下的 `.bd`、`.xci`，這些不需要也沒有 commit。為了讓 70 MHz 的 timing 過，CPU 的 `lB_queue.v` 改成儲存格加倍、指標自然遞增、儲存陣列不接 reset（佇列的行為不變）。
+- **NPU AXI 讀取最多 2 筆在途**（`NPU.v` 的 loader）：不等前一個 burst 的資料收完就送出下一個 burst 的位址，資料依序回來。NPU 的 AXI 介面、位寬與 AXI 設定都沒有改，只是同時有兩個讀取在途（interconnect 不收時以 ARREADY 擋住）。
+- **NPU 的 VEC READ / READ_RSUM** 在命令到的那一拍就回答（FIFO 有資料時），不再多等一個狀態。
+- **GEMM 提早載入權重**（`npu_gemm.cc`，`NPU_W_PREFETCH`）：W 的兩個 bank 輪流使用，RUN(t) 之後就先發 LOAD_W(t+2)。
+- **第 1、4 層 P·V 的補齊**（`softmax.h`、`batch_matmul.cc`、`batch_matmul.h`、`bert_plan.cc`，`NPU_PV_PAD`）：P·V 的 K = 125 不是 8 的倍數，NPU 需要每列補到 128 byte。softmax 從 NPU 讀回 P 時直接寫成補齊的列（補 0），BatchMatMul 直接把 V 轉置成補齊的列（補 0），省掉一次搬移與一次轉置。補的 0 對內積沒有貢獻，結果逐位元相同；只有在 softmax 的輸出唯一的讀者就是這個 BatchMatMul 時才這樣做。
 - FC / BatchMatMul 的 NPU 呼叫除了 `reference/fully_connected.h`、`reference/batch_matmul.h`，也有一部分寫在 `tflm_patches` 的 `micro/kernels/batch_matmul.cc`。
 - 編譯使用助教提供的預設 `Platform/sw/project.mk`，沒有自訂設定。
 
-## 成果（65 MHz，板上實測）
+## 成果（板上實測；70 MHz 以前為 65 MHz）
 
 | 版本 | 每筆 cycles | 每筆時間 | 5 筆合計 |
 |---|---|---|---|
@@ -59,9 +64,13 @@ Please specify any additional comment you want the TAs to know when grading your
 | 12/17（去掉 TRANSPOSE） | 5.32～5.48 × 10⁷ | 約 0.83 s | 4.16 s |
 | 12/17（VEC 列總和） | 5.23～5.40 × 10⁷ | 約 0.82 s | 4.09 s |
 | 12/17（查表移到 Prepare） | 4.98～5.03 × 10⁷ | 約 0.77 s | 3.85 s |
-| **12/17（LayerNorm 在 NPU 上算）** | **3.92～3.98 × 10⁷** | **約 0.61 s** | **3.03 s** |
+| 12/17（LayerNorm 在 NPU 上算） | 3.92～3.98 × 10⁷ | 約 0.61 s | 3.03 s |
+| 12/17（70 MHz） | 3.94～4.01 × 10⁷ | 約 0.57 s | 2.84 s |
+| 12/17（提早載入權重） | 3.77～3.83 × 10⁷ | 約 0.54 s | 2.71 s |
+| 12/17（VEC READ 加快） | 3.68～3.74 × 10⁷ | 約 0.53 s | 2.64 s |
+| **12/17（P·V 補齊、AXI 讀取 2 筆在途）** | **3.41～3.47 × 10⁷** | **約 0.49 s** | **2.46 s** |
 
-5 筆公開測資全部 PASS。Timing：WNS +0.100 ns、WHS +0.014 ns。NPU 資源：LUT 9,194、FF 6,327、RAMB36 50、RAMB18 54、DSP 170。
+5 筆公開測資全部 PASS。Timing（70 MHz）：WNS +0.093 ns、WHS +0.009 ns。NPU 資源：LUT 9,344、FF 6,333、RAMB36 50、RAMB18 54、DSP 170。
 
 ## 系統架構
 

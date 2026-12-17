@@ -333,7 +333,7 @@ SIM_FILL=5 SIM_WLAT=45 SIM_LAT_MIN=25 SIM_LAT_MAX=40 SIM_UART_CYCLES=0 \
 
 - 問助教：D-cache 寫回不等回應算不算 CPU 微架構修改（AXI 介面和設定都沒改，只是同時會有多筆寫入在途）。
 - 從 GitHub 重新 clone，照助教流程跑一次 `make prog && make run`。`Platform/sw/project.mk` 不在 git 裡，要先照助教的預設內容建好。
-- README：範本的 `## Additional Comment` 要寫 Prepare 階段的處理、A / B 的保證、範本以外改過的檔案（`linker.ld`、D-cache）、MEAN 快取會跨測資保留。
+- README：範本的 `## Additional Comment` 要寫 Prepare 階段的處理、A / B 的保證、範本以外改過的檔案（`linker.ld`、D-cache）。（已完成；MEAN 門檻後來改在 Prepare 建好，不再跨測資保留任何資料，見 §15。）
 - 投影片（分工表、架構、優化、準確率、延遲、資源用量）。
 - 12/24 10:00 截止，以 main 最後一個 commit 為準；截止後 repo 一定要改成公開。
 
@@ -435,7 +435,7 @@ LayerNorm 的 11 個 op：a 殘差 ADD → x、a+1 MEAN、a+2 SQUARED_DIFFERENCE
 
 ### 16.1 其他候選的結論
 
-- **70 MHz**：不可行（見 §11.7、§11.9）。這次的 WNS 也只有 +0.100 ns，最差路徑仍在 CPU。
+- **70 MHz**：當時判斷不可行（見 §11.7、§11.9）；後來改了 CPU 的 `lB_queue.v` 之後 70 MHz 可以過，見 §17。
 - **增加 MAC**：見 §16.2 的 profile。
 - **NPU 寫回 DDR**：要先問助教，問題草稿已交給使用者，尚未使用。
 
@@ -452,3 +452,48 @@ LayerNorm 的 11 個 op：a 殘差 ADD → x、a+1 MEAN、a+2 SQUARED_DIFFERENCE
 | 其他（MUL、RSQRT、SUB、TRANSPOSE、RESHAPE、未包裝 op + 直譯器） | | 2.40 M |
 
 **增加 MAC 的結論：這次不做。** FC + BMM 佔 68%，但目前 16 lane 已用 128 個 DSP（全晶片 174 / 240）。加到 24 lane 要再 64 個 DSP（238 / 240），W_mem / C_mem 也要多約 25 個 BRAM tile（96 → 約 121 / 135），而 WNS 只剩 +0.100 ns；§11.7 提過 DSP 第一版就因佈局太擠讓 CPU 路徑超時。即使 timing 過，也只加快矩陣乘法本身（讀回 requant 結果的量不變），估計最多省約 4 M cycles／筆（約 10%），每試一次要 40 分鐘。要做的話建議先試「讀回加快」（§11.8），它不用多 DSP。
+
+---
+
+## 17. 12/17 晚上：70 MHz、W 預取、VEC READ 加快、P·V padding、AXI 讀取 2 筆在途
+
+每一步都在前一步上面，分支是一條直線（都還沒 push）：
+
+| 分支 / commit | 內容 | 板上 5 筆合計 |
+|---|---|---|
+| `main` `3a63a12` | LayerNorm 在 NPU 上算（65 MHz） | 3031 ms |
+| `clk70` `a7fad4f` | 70 MHz（`platform_config.h`），CPU `lB_queue.v` 為 timing 改寫 | 2835 ms |
+| `w-prefetch` `7311dd9` | GEMM 提早兩塊發 LOAD_W（`NPU_W_PREFETCH`） | 2712 ms |
+| `4b71597` | NPU：VEC READ、READ_RSUM 在命令到的那一拍就回答 | 2644 ms |
+| `sw-opt` `591ce55` | 非 A 層 P·V：softmax 直接寫補齊的 P、V 直接轉置進補齊的 buffer（`NPU_PV_PAD`） | — |
+| `rd-pipe` `031376f` | NPU loader：前一個 burst 還在收資料時就送下一個位址（最多 2 個在途） | **2455 ms** |
+
+`rd-pipe`：每筆 3.41～3.47 × 10⁷ cycles，5 筆 PASS，WNS +0.093 ns、WHS +0.009 ns。
+
+### 17.1 各項說明
+
+- **70 MHz**：只改 `PLATFORM_CLOCK_HZ`（助教在 Discord 同意以 5 MHz 為單位調整）。`build_SoC.tcl` 讀這個值設定 clk_wiz，UART Lite 的頻率參數跟著 BD 傳下去。build 時 Vivado 會改寫 `Platform/hw/srcs/sources_1/bd/MMIO/` 下的 `.bd`、`.xci`（頻率欄位），這些是產生物，不要 commit。75 MHz 剩下的最差路徑在 CPU（D-cache hit → BRAM DI、EX 分支 redirect → fetch PC、regfile → jalr target）。
+- **`lB_queue.v`**：儲存陣列加倍成 2×DEPTH、指標自然遞增、陣列不接 reset，寫入放在獨立的 always。count / full 的邏輯不變。RTL 模擬 cycle 數差 1～2。
+- **W 預取**：`npu_gemm.cc` 在 RUN(t) 之後先發 LOAD_W(t+2)，W 的兩個 bank 輪流用。
+- **P·V padding**：第 1、4 層的 P·V（M = 125、K = 125）原本要 `pack_rows` 把每列補到 128 byte，再 `TransposeRowsColumns` 轉置 V。現在 softmax 讀 NPU FIFO 時直接把 P 寫成每列 128 byte（後面補 0），BatchMatMul 用 4×4 byte 區塊把 V 轉置成每列 128 byte（補 0），NPU 直接讀。補的 0 對內積沒有貢獻，結果逐位元相同；host 驗證版仍寫出原本的 P 並和 reference 比對。只有在 softmax 的輸出唯一的讀者是這個 BatchMatMul（當 LHS、沒有 adj、int8）時才這樣做。
+- **AXI 讀取 2 筆在途**：NPU 的 AXI 介面、位寬、ID、AXI 設定都沒有改，只是不等前一個 burst 收完就送下一個 AR（AXI 協定允許；interconnect 不收時會用 ARREADY 擋住）。資料依序回來。`NPU read` 從 9.01 M beat / 10.23 M cycle 變成 9.01 M / 9.09 M。RTL 模擬（`sim_main.cpp`）和 `tb_npu.v` 的 slave 都改成可以收多個 AR。
+
+### 17.2 試過沒用的
+
+- **X_mem 重複使用**（相鄰 FC 讀同一個輸入時跳過 LOAD_X）：每次推論只有 2 次機會（第 1、4 層的 Q/K），約 3 萬 cycles，不值得。
+- **補齊 buffer 先用 `cbo.zero` 清**：RTL 模擬沒有差別。
+- **Q/K/V 合併成一個 FC**：三者輸出的 zero point 不同（−3、0、−13），不能合併。
+
+### 17.3 profile（RTL 模擬，`rd-pipe`，第 1 筆 32.2 M cycles）
+
+| 函式 | cycles |
+|---|---|
+| `npu_gemm_impl` | 17.94 M（其中等 RUN 2.8 M、LOAD_X 0.9 M、LOAD_W 0.7 M） |
+| `fastops::Vec` | 3.80 M（其中 no-FIFO 模式等引擎做完 1.9 M） |
+| `fastops::LnTail` | 1.90 M |
+| `SoftmaxInt8Fast` | 1.30 M |
+| `BatchMatMulEval`（V 轉置） | 0.81 M |
+| `QuantizedMeanOrSum` | 0.76 M |
+
+GEMM 已經是 MAC 數量的上限（256 MAC/拍，整個模型約 3.1 G MAC ≈ 12.2 M cycles）。剩下的候選每項都只有約 3%：VEC 引擎一拍兩個元素（RTL 大改）、75 MHz（要改好幾條 CPU 路徑）。
+
