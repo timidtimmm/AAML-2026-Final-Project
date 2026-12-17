@@ -415,7 +415,9 @@ module NPU (
     wire [31:0] s_word;
     wire       v_wdone = vv9 && (vj9 == 2'd3);    // VEC: all 4 results of a word are ready
     wire       v_push = (v_wdone && !v_nof) || q_push || s_push;
-    wire       v_pop  = (state == S_VPOP) && (vf_cnt != 6'd0);
+    // VEC READ: answered at once when the FIFO has a word, else in S_VPOP
+    wire       v_rd_now = npu_cmd && (funct3_i[2:0] == F3_VEC) && (rs1_i[1:0] == 2'd1);
+    wire       v_pop  = ((state == S_VPOP) || v_rd_now) && (vf_cnt != 6'd0);
     // QSTART 最後一級：+ out_off、clamp、打包 4 個
     reg [31:0] q_word;
     integer qk;
@@ -1124,10 +1126,17 @@ module NPU (
                                     v_ecnt <= 17'd0;  v_kw <= 14'd0;  v_lr <= 8'd0;
                                     state  <= S_DONE;
                                 end
-                                2'd1: state <= S_VPOP;   // READ
+                                2'd1: begin              // READ
+                                    if (vf_cnt != 6'd0) begin
+                                        NPU_out  <= vfifo[vf_rd];
+                                        NPU_done <= 1'b1;
+                                    end else begin
+                                        state <= S_VPOP;
+                                    end
+                                end
                                 2'd3: begin              // READ_RSUM
-                                    NPU_out <= rsum_mem[rs2_i[7:0]];
-                                    state   <= S_DONE;
+                                    NPU_out  <= rsum_mem[rs2_i[7:0]];
+                                    NPU_done <= 1'b1;
                                 end
                                 default: begin           // STOP (no-FIFO: wait until the engine issued N elements)
                                     v_active <= v_active && v_nof;
