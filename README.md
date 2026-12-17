@@ -36,6 +36,11 @@ Please specify any additional comment you want the TAs to know when grading your
   - AXI 介面、AXI 設定、bridge、`build_SoC.tcl`、`.xdc`、mcycle 計數器都沒有更動。
 - **NPU（`NPU.v`）**：`LOAD_X` 的 `rs2[30] = 1` 為非同步載入；VEC 可以在 a 還在載入時開始，每個元素等到它需要的資料寫進 X_mem 才送出（`fast_ops.h` 的 `NPU_VEC_STREAM`）。NPU 的 AXI 介面沒有改。
 - **VEC 列總和取代 MEAN**：VEC 產生結果時，硬體同時把每列（輸出最後一維）的 int8 結果加總，存在 NPU 內（`READ_RSUM`）。LayerNorm 的兩個 MEAN 輸入正好是前一個 op（殘差 ADD、SQDIFF）的 VEC 輸出；只有在「MEAN 是緊接著的下一個 op、輸入就是那塊輸出、形狀相同、同一次推論」時才使用這些總和，否則照原本的方式計算（`fast_ops.h` 的 `NPU_VEC_ROWSUM`）。整數總和，結果逐位元相同。
+- **LayerNorm 在 NPU 上算**（`NPU.v` VEC 種類 4、`fast_ops.h` 的 `LnTail`、`bert_plan.cc` 的 `LnStart` / `LnStep`，開關 `NPU_LN_FUSE`）：TFLM 的 LayerNorm 是 11 個 op（殘差 ADD、MEAN、SQUARED_DIFFERENCE、MEAN、ADD(eps)、RSQRT、MUL、MUL、MUL、SUB、ADD）。
+  - 殘差 ADD 的結果 x 留在 NPU 的 B_mem，不寫回記憶體；SQUARED_DIFFERENCE 直接用 B_mem 裡的 x；兩個 MEAN 用 VEC 的列總和。
+  - 最後 5 個 op（MUL、MUL、MUL、SUB、ADD）由 NPU 逐元素一次算完，每個中間值都照原本那個 op 的量化參數 requant 成 int8，所以結果逐位元相同。
+  - 只有在「這 11 個 op 的接法、形狀、常數都符合，而且 x、平方差和 4 個中間張量沒有別的 op 讀」時才這樣做（每個 op 的讀者依模型 graph 檢查），否則照原本的方式逐 op 計算。每次推論 15 個 LayerNorm 使用。
+  - host 驗證版會把原本的 op 也真的跑一次，和 NPU 的結果逐位元比對（5 筆、fuzz、cmp 都相同）。
 - **A 層的 P·V**：P 全部相同時只需要 V 的行總和。V 的 FC 在讀回 NPU 結果時順便累加行總和（`npu_gemm.cc`，`NPU_GEMM_COLSUM`），P·V 直接使用；只有在 `bert_plan` 確認該 FC 的輸出經過 RESHAPE → TRANSPOSE 成為單列 BatchMatMul 的 RHS、而且是同一次推論時才使用，否則照常讀 V。結果與完整計算逐位元相同。
 - **省掉 attention 前後的 TRANSPOSE**（純軟體，`bert_plan.cc`、`npu_gemm.cc`）：
   - Q / K / V 的 FC 讀回 NPU 結果時，直接以 head-major 排列寫進後面 TRANSPOSE 的輸出 buffer，RESHAPE 與 TRANSPOSE 不再執行（`NPU_FC_TRANSPOSE`）。只有在依 planner 配好的位址確認「那塊記憶體上沒有其他仍要被讀的張量」時才這樣做，否則照原本的路徑。
@@ -52,9 +57,11 @@ Please specify any additional comment you want the TAs to know when grading your
 | 12/16（`ded87f2`） | 6.92～7.09 × 10⁷ | 約 1.07 s | 5.37 s |
 | 12/17（overnight） | 5.77～5.93 × 10⁷ | 約 0.90 s | 4.50 s |
 | 12/17（去掉 TRANSPOSE） | 5.32～5.48 × 10⁷ | 約 0.83 s | 4.16 s |
-| **12/17（VEC 列總和）** | **5.23～5.40 × 10⁷** | **約 0.82 s** | **4.09 s** |
+| 12/17（VEC 列總和） | 5.23～5.40 × 10⁷ | 約 0.82 s | 4.09 s |
+| 12/17（查表移到 Prepare） | 4.98～5.03 × 10⁷ | 約 0.77 s | 3.85 s |
+| **12/17（LayerNorm 在 NPU 上算）** | **3.92～3.98 × 10⁷** | **約 0.61 s** | **3.03 s** |
 
-5 筆公開測資全部 PASS。Timing：WNS +0.136 ns、WHS +0.009 ns。NPU 資源：LUT 7,808、FF 5,475、RAMB36 50、RAMB18 52、DSP 159。
+5 筆公開測資全部 PASS。Timing：WNS +0.100 ns、WHS +0.014 ns。NPU 資源：LUT 9,194、FF 6,327、RAMB36 50、RAMB18 54、DSP 170。
 
 ## 系統架構
 
@@ -66,7 +73,8 @@ Please specify any additional comment you want the TAs to know when grading your
   └─ D-cache 32 KB，2-way                      ├─ W / C 雙緩衝 bank：載入與運算重疊
        ├─ cbo.zero / cbo.clean                 ├─ VEC：element-wise（ADD、SUB、MUL、SQDIFF）
        └─ posted write-back                    ├─ SMX：softmax
-            │                                  └─ 列總和（給 MEAN 用）
+            │                                  ├─ 列總和（給 MEAN 用）
+            │                                  └─ LayerNorm 後段（5 個 op 一次算完）
             │                                         │
             └────────── AXI ── DDR3 ── AXI ───────────┘
 ```

@@ -1,6 +1,6 @@
 # BERT-Medium NPU 交接文件
 
-更新日期：2026-12-16　目前 main 是 `ded87f2`，每筆約 1.07 秒。§1～§10 主要是 12/14（`2d52306`）的紀錄（12/15 白天補過一些），12/15～12/16 的工作完整整理在 §11。
+更新日期：2026-12-17　最新版本在本地分支 `ln-fuse`（`c8073b6`，板上 5 筆合計 3031 ms，尚未 push）。§1～§10 主要是 12/14（`2d52306`）的紀錄，12/15～12/16 在 §11，12/17 在 §12～§16。
 
 ## 1. 目前成果
 
@@ -384,6 +384,7 @@ SIM_FILL=5 SIM_WLAT=45 SIM_LAT_MIN=25 SIM_LAT_MAX=40 SIM_UART_CYCLES=0 \
 | T2 | `reference/softmax.h` `SoftmaxInt8Fast` | — |
 | F1（12/17 白天） | `bert_plan.cc` `FcWritesTransposed`、`npu_gemm.cc` | `NPU_FC_TRANSPOSE` |
 | R1 列總和（12/17 白天） | `NPU.v`（VEC 第 10 級、`rsum_mem`、`SET 0x5005`、`VEC rs1=3`）、`fast_ops.h` `VecRowSums` / `SumLastAxis` | `NPU_VEC_ROWSUM` |
+| LayerNorm 融合（12/17） | `NPU.v`（VEC 種類 4、keep / no-FIFO 模式、`npu_rq`）、`fast_ops.h` `Vec` / `LnTail`、`bert_plan.cc` `LnStart` / `LnStep` | `NPU_LN_FUSE` |
 | F2（12/17 白天） | `bert_plan.cc` `BmmWritesTransposed`、`npu_gemm.cc`、`micro/kernels/reshape.cc`（延遲複製往下接） | `NPU_BMM_TRANSPOSE` |
 | per-op profiling | `bert_plan.cc` `Wrapped<K>`、`op_profiler.cc` | `OP_PROFILE`（預設關；要印出還需要在 `tflm_runner.cc` 呼叫 `op_profiler_print`，不要提交那個改動） |
 
@@ -411,3 +412,43 @@ SIM_FILL=5 SIM_WLAT=45 SIM_LAT_MIN=25 SIM_LAT_MAX=40 SIM_UART_CYCLES=0 \
 - 省得比預估少（約 0.9 M，不是 3.5 M）：MEAN 原本的時間有一大塊是把上一個 op 的輸出寫回 DDR（`fence.i`），下一個 SQDIFF 還是要讀那份資料，所以寫回只是移到後面。
 - `host_sim/tb/tb_npu.v` 的 VEC 測試會比對 READ_RSUM；host 模擬器（`host_npu.cc`）也模擬了列總和。
 
+## 15. 12/17：查表移到 Prepare（分支 `prep-tables`，`ea296b1`）
+
+不用改 RTL。板上 5 筆合計 **4091 ms → 3846 ms**（5/5 PASS）；RTL 模擬 50.88 M / 49.40 M → 47.39 M / 46.90 M。
+
+- ADD / SUB / SQUARED_DIFFERENCE 的兩張輸入換算表、SOFTMAX 的 exp 表、MEAN 的輸出門檻，都在該 node 的 Prepare 結束後建好（`bert_plan.cc` `PrepareTables`、`fast_ops.h` `PrepareScaled` / `PrepareSoftmax` / `MeanPrepare`）。原本是第一次 Invoke 建好後跨推論沿用，現在 Invoke 之間完全不保留資料。
+- MEAN 門檻先用公式估計再逐步修正，Prepare 在模擬裡約 53 M cycles（純二分搜尋要 146 M，會超過 simtest 的 cycle 預算）。host 驗證版會對每個可能的總和和 float 公式逐一比對。
+- `Invoke()` 期間重建的表：5 筆、fuzz、cmp 都是 0 次（`tables built during Invoke`）。
+
+## 16. 12/17：LayerNorm 在 NPU 上算（分支 `ln-fuse`，`c8073b6`，改 NPU RTL）
+
+板上 5 筆合計 **3846 ms → 3031 ms**（5/5 PASS，WNS +0.100 ns、WHS +0.014 ns）；RTL 模擬 47.39 M → 37.26 M（第 1 筆）。NPU 資源：LUT 9,194、FF 6,327、RAMB36 50、RAMB18 54、DSP 170。
+
+LayerNorm 的 11 個 op：a 殘差 ADD → x、a+1 MEAN、a+2 SQUARED_DIFFERENCE、a+3 MEAN、a+4 ADD(eps)、a+5 RSQRT → rs、a+6 MUL(rs, gamma) → g、a+7 MUL(x, g)、a+8 MUL(mean, g)、a+9 SUB(beta, mm)、a+10 ADD(xm, bb)。
+
+- **a（keep 模式）**：VEC 不經 FIFO（no-FIFO，送滿 N 個元素自己停），結果 word 依序寫進 B_mem，同時算列總和。x 不寫回記憶體（板子版把 x 標成 phantom，任何其他讀取都會中止）。
+- **a+2（UseB 模式）**：b 直接用 B_mem 裡的 x，不重新載入、也不讀回結果，只要列總和。a+1、a+3 的 MEAN 用列總和。
+- **a+6～a+9**：板子上不執行。**a+10**：VEC 種類 4，a 串流是 gamma（每行），b 是 B_mem 的 x，每列的 {rs, mean} 用 `SET 9` 先送進 lnR；NPU 依序算 g、xm、mm、bb、out，每一步用該 op 自己的量化參數（MUL 用新的 `npu_rq` 模組，SUB 用 lnT / lnC 查表，最後的 ADD 用 VEC 原本的 requant）。管線 28 級，FIFO 水位改成 22。
+- **條件**（`LnStatic`、`LnStart`、`LnTailOk`）：11 個 op 的種類與接法、gamma / beta 為常數、x / mean / 平方差 / g / xm / mm / bb 沒有其他讀者（依 graph 每個 op 的輸入檢查）、MUL 的 shift ≤ 0、offset 在 −256～255、C 是 4 的倍數且 ≤ 512、列數 ≤ 256。每次推論 15 個 LayerNorm 符合（第一個 LayerNorm 前面不是 ADD；最後一層的 CLS-only 不符合）。
+- **驗證**：`tb_npu.v` 新增 keep + 列總和、B_mem 留著的平方差、種類 4（C = 512 / 64，R = 8 / 37 / 125，慢讀、clamp 統計），ALL PASS。host 驗證版（`host_npu.cc` 模擬了 keep 與種類 4）照樣執行 a+6～a+10 原本的 op 並和融合結果逐位元比對（`ln_checked`）：5/5、fuzz 10、cmp 40/40。注意：驗證版要先複製 x、rs、mean，因為 a+6～a+9 真的執行時 planner 可能已經把那幾塊記憶體給別的張量用；板子版這段期間沒有任何寫入，所以不受影響。
+- 實際省下約 10 M cycles／筆，比估計的 9 M 略多。
+
+### 16.1 其他候選的結論
+
+- **70 MHz**：不可行（見 §11.7、§11.9）。這次的 WNS 也只有 +0.100 ns，最差路徑仍在 CPU。
+- **增加 MAC**：見 §16.2 的 profile。
+- **NPU 寫回 DDR**：要先問助教，問題草稿已交給使用者，尚未使用。
+
+### 16.2 profile（RTL 模擬，`ln-fuse`，第 1 筆 37.0 M cycles）
+
+| op | 次數 | cycles |
+|---|---|---|
+| FC | 50 | 18.46 M |
+| BMM | 16 | 6.63 M |
+| ADD（含 15 個 LayerNorm 後段） | 67 | 6.02 M |
+| SQDIFF | 17 | 1.28 M |
+| SOFTMAX | 8 | 1.26 M |
+| MEAN | 34 | 0.95 M |
+| 其他（MUL、RSQRT、SUB、TRANSPOSE、RESHAPE、未包裝 op + 直譯器） | | 2.40 M |
+
+**增加 MAC 的結論：這次不做。** FC + BMM 佔 68%，但目前 16 lane 已用 128 個 DSP（全晶片 174 / 240）。加到 24 lane 要再 64 個 DSP（238 / 240），W_mem / C_mem 也要多約 25 個 BRAM tile（96 → 約 121 / 135），而 WNS 只剩 +0.100 ns；§11.7 提過 DSP 第一版就因佈局太擠讓 CPU 路徑超時。即使 timing 過，也只加快矩陣乘法本身（讀回 requant 結果的量不變），估計最多省約 4 M cycles／筆（約 10%），每試一次要 40 分鐘。要做的話建議先試「讀回加快」（§11.8），它不用多 DSP。
