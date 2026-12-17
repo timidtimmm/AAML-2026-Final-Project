@@ -69,6 +69,20 @@ inline void Softmax(const SoftmaxParams& params,
 // exp() only depends on diff = x - row_max in [-255, 0], so it is tabulated
 // once per call with the reference formula; the per-row reciprocal and the
 // per-element output scaling are unchanged.
+// GetReciprocal, using the faster bit-exact version for x > 0.
+inline int32_t SoftmaxReciprocal(int32_t x, int digits, int* num_bits_over_unit) {
+  if (x <= 0) return GetReciprocal(x, digits, num_bits_over_unit);
+  const int32_t r = fastops::Reciprocal(x, digits, num_bits_over_unit);
+#if FASTOPS_VERIFY
+  int nb;
+  if (GetReciprocal(x, digits, &nb) != r || nb != *num_bits_over_unit) {
+    fprintf(stderr, "fast reciprocal mismatch for %d\n", (int)x);
+    abort();
+  }
+#endif
+  return r;
+}
+
 inline bool SoftmaxInt8Fast(const SoftmaxParams& params,
                             const RuntimeShape& input_shape,
                             const int8_t* input_data,
@@ -120,7 +134,7 @@ inline bool SoftmaxInt8Fast(const SoftmaxParams& params,
         const int32_t sum = (int32_t)op(NPU_SMX, NPU_SMX_READSUM, (uintptr_t)i);
         int num_bits_over_unit;
         const int32_t scale =
-            GetReciprocal(sum, kAccumulationIntegerBits, &num_bits_over_unit);
+            SoftmaxReciprocal(sum, kAccumulationIntegerBits, &num_bits_over_unit);
         const int exponent = num_bits_over_unit + 31 - 8;
         if (scale < 0 || exponent < 0 || exponent > 31) { ok = false; break; }
         op(NPU_SMX, NPU_SMX_SETROW | ((uint32_t)exponent << 16) | (uint32_t)i,
@@ -208,7 +222,7 @@ inline bool SoftmaxInt8Fast(const SoftmaxParams& params,
     }
 
     int num_bits_over_unit;
-    const FixedPoint0 shifted_scale = FixedPoint0::FromRaw(GetReciprocal(
+    const FixedPoint0 shifted_scale = FixedPoint0::FromRaw(SoftmaxReciprocal(
         sum_of_exps.raw(), kAccumulationIntegerBits, &num_bits_over_unit));
     const int exponent = num_bits_over_unit + 31 - 8;
     // gemmlowp SaturatingRoundingDoublingHighMul(scale, e) and

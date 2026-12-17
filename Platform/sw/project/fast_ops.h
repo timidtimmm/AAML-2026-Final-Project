@@ -36,6 +36,46 @@ int CurrentNode();
 
 namespace fastops {
 
+// Bit-exact tflite::GetReciprocal (gemmlowp one_over_one_plus_x_for_x_in_0_1)
+// for x > 0, written for a 32-bit CPU: the signs of the Newton-Raphson
+// intermediates are known, so most products need no sign-dependent rounding.
+// Checked against gemmlowp for every input of one_over_one_plus_x (2^31 values).
+inline int32_t RecipSrdhmPos(int32_t a, int32_t b) {   // product >= 0
+  return (int32_t)(((int64_t)a * b + (1 << 30)) >> 31);
+}
+inline int32_t RecipSrdhm(int32_t a, int32_t b) {   // any sign, not both INT32_MIN
+  const int64_t ab = (int64_t)a * b;
+  if (ab >= 0) return (int32_t)((ab + (1 << 30)) >> 31);
+  return (int32_t)(-((-(ab + (1 - (1 << 30)))) >> 31));   // truncating division
+}
+inline int32_t RecipSatShl(int32_t x, int e) {   // SaturatingRoundingMultiplyByPOT<e>, e > 0
+  const int32_t th = (int32_t)((1u << (31 - e)) - 1);
+  if (x > th) return INT32_MAX;
+  if (x < -th) return INT32_MIN;
+  return (int32_t)((uint32_t)x << e);
+}
+inline int RecipClz(uint32_t x) {
+  int n = 0;
+  if (!(x & 0xffff0000u)) { n += 16; x <<= 16; }
+  if (!(x & 0xff000000u)) { n += 8; x <<= 8; }
+  if (!(x & 0xf0000000u)) { n += 4; x <<= 4; }
+  if (!(x & 0xc0000000u)) { n += 2; x <<= 2; }
+  if (!(x & 0x80000000u)) { n += 1; }
+  return n;
+}
+inline int32_t Reciprocal(int32_t x, int x_integer_digits, int* num_bits_over_unit) {
+  const int h = RecipClz((uint32_t)x);
+  *num_bits_over_unit = x_integer_digits - h;
+  const int32_t a = (int32_t)(((uint32_t)x << h) - (1u << 31));   // in [0, 2^31)
+  const int32_t hd = (int32_t)(((int64_t)a + 0x80000000ll) >> 1);  // RoundingHalfSum(a, 1.0)
+  int32_t r = 1515870810 + RecipSrdhm(hd, -1010580540);            // 48/17 - 32/17 * hd
+  for (int i = 0; i < 3; ++i) {
+    const int32_t om = (1 << 29) - RecipSrdhmPos(hd, r);
+    r = r + RecipSatShl(RecipSrdhm(r, om), 2);
+  }
+  return RecipSatShl(r, 1);
+}
+
 // ---------------------------------------------------------------------------
 // Deferred RESHAPE copy. An int8 RESHAPE (micro/kernels/reshape.cc) only
 // records src -> dst; the next op reads src directly (LazyTake), which saves a
