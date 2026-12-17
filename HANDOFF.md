@@ -504,3 +504,28 @@ GEMM 已經是 MAC 數量的上限（256 MAC/拍，整個模型約 3.1 G MAC ≈
 - 只對 app/project 做 LTO（`APP_DEFINES += -flto`）：RTL 模擬 32.19 M → 32.14 M，幾乎沒差。全部做：31.66 M。
 - 板上：5 筆 2455 ms → **2385 ms**，5/5 PASS，bitstream 不變。
 - 換編譯旗標之後要清 `Platform/build/sw/obj`，不然會沿用舊的 object。
+
+## 19. 12/18：softmax 倒數加快、Prepare 多建幾張表
+
+不用改 RTL，bitstream 和 §17 相同。RTL 模擬 31.66 M → **30.30 M**；板上 5 筆 2384 ms → **2287 ms**（5/5 PASS，每筆 3.19～3.24 × 10⁷ cycles）。
+
+| commit | 內容 | RTL 模擬 |
+|---|---|---|
+| `807bcd6` | softmax 每列的倒數（gemmlowp `GetReciprocal`）改成 `fastops::Reciprocal`：同樣的牛頓法，用 32-bit 整數寫開。對所有 x > 0（2³¹ 個）和 gemmlowp 比過，0 個不同；x ≤ 0 時照原本的函式算。VERIFY 版每次都比對 | 31.41 M |
+| `804bc0d` | `ScaledTables` 在 Prepare 建表時順便記下兩張表的最小 / 最大值，`Scaled()` 不用每次掃 256 格 | 30.87 M |
+| `df9378c` | int8 TANH、RSQRT：輸出只由輸入那一個 byte 決定，Prepare 用 TFLM 原本的 kernel 對 256 種輸入各算一次存成表，`Invoke()` 查表。VERIFY 版每個元素都和原本的 kernel 比對 | 30.30 M |
+
+注意：`RuntimeShape({256})` 會被當成「256 維」的建構子；一維 shape 要寫 `RuntimeShape(1, &dim)`。
+
+### 19.1 profile（RTL 模擬，`df9378c`，第 1 筆 30.3 M cycles）
+
+| 函式 | cycles | 說明 |
+|---|---|---|
+| `npu_gemm_impl` | 17.95 M | 等 RUN 2.85 M、同步 LOAD_X 0.88 M、等 LOAD_W 0.72 M，其餘是每塊 tile 的 READ_C / SET 和讀回 |
+| `fastops::Vec` | 3.80 M | 其中 1.92 M 是 no-FIFO 模式等引擎做完（每拍 1 個元素，軟體無法再快） |
+| `fastops::LnTail` | 1.90 M | FIFO 讀回，卡在引擎每拍 1 個元素 |
+| `SoftmaxEval` | 1.71 M | 大部分是 SMX 讀回 |
+| `EvalMean` | 0.80 M | 大部分在 `MeanTable::Lookup` 的二分搜尋 |
+| `BatchMatMulEval` | 0.80 M | 第 1、4 層 P·V 的 V 轉置（`PadTransposeV`） |
+| `Scaled` | 0.62 M | |
+| `GemvRowInt8` | 0.52 M | |
