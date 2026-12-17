@@ -49,6 +49,12 @@ struct ReadSlave {
   explicit ReadSlave(int w, int lat) : W(w), latency(lat) {}
 };
 
+struct PendAr {
+  uint32_t addr;
+  int len;
+  uint64_t due;   // first beat may be returned from this cycle on
+};
+
 struct PendW {
   uint32_t addr, strb;
   uint64_t due;
@@ -122,6 +128,10 @@ int main(int argc, char** argv) {
   Vsim_top* t = new Vsim_top;
 
   ReadSlave ir(8, 6), dr(8, 6), nr(1, 6);
+  // NPU reads: up to SIM_NPU_OST bursts may be accepted before their data
+  // returns; their latencies overlap, data comes back in order.
+  std::deque<PendAr> nq;
+  const size_t npu_ost = getenv("SIM_NPU_OST") ? atoi(getenv("SIM_NPU_OST")) : 4;
   WriteSlave dw{8}, nw{1};
   bool lw_b = false, lr_v = false;
   uint32_t lr_data = 0;
@@ -164,7 +174,7 @@ int main(int argc, char** argv) {
     t->d_wready = dw.busy && !gap();
     t->d_bvalid = !dq.empty() && dq.front().due <= cyc;
     // NPU read
-    t->n_arready = !nr.busy && !gap();
+    t->n_arready = (nq.size() + (nr.busy ? 1 : 0)) < npu_ost && !gap();
     t->n_rvalid = nr.busy && nr.wait == 0 && !ng;
     if (t->n_rvalid) memcpy(&t->n_rdata, mem(nr.addr), 4);
     t->n_rlast = nr.left == 1;
@@ -221,7 +231,20 @@ int main(int argc, char** argv) {
     };
     rd_update(ir, i_ar, i_r, i_araddr, i_arlen);
     rd_update(dr, d_ar, d_r, d_araddr, d_arlen);
-    rd_update(nr, n_ar, n_r, n_araddr, n_arlen);
+    if (nr.busy && nr.wait > 0) nr.wait--;
+    if (n_r) {
+      nr.addr += 4;
+      if (--nr.left == 0) nr.busy = false;
+    }
+    if (n_ar) nq.push_back({n_araddr, n_arlen + 1, cyc + 1 + (uint64_t)pick_lat()});
+    if (!nr.busy && !nq.empty()) {
+      const PendAr& pa = nq.front();
+      nr.busy = true;
+      nr.addr = pa.addr;
+      nr.left = pa.len;
+      nr.wait = pa.due > cyc + 1 ? (int)(pa.due - cyc - 1) : 0;
+      nq.pop_front();
+    }
 
     // D-cache writes: several may be outstanding; the data reaches memory
     // only when the write response is given (SIM_WLAT cycles after the last

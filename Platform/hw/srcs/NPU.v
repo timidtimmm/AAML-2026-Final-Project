@@ -201,13 +201,16 @@ module NPU (
     localparam LD_IDLE = 3'd0;
     localparam LD_PREP = 3'd1;   // 算這次 burst 讀幾個
     localparam LD_AR   = 3'd2;
-    localparam LD_R    = 3'd3;
     localparam LD_NEXT = 3'd4;   // 還要再讀一段嗎？
     reg [2:0]  ld_state;
-    wire       ld_busy = (ld_state != LD_IDLE);
+    // Read data may still be arriving after the last burst address is sent.
+    reg [16:0] r_left;        // words still to receive
+    reg        r_busy;        // r_left != 0
+    reg [1:0]  ld_ost;        // bursts requested but not finished
+    wire       ld_busy = (ld_state != LD_IDLE) || r_busy;
     reg        ld_wb;         // LOAD_W 寫進哪一個 W bank
     reg [9:0]  ld_Kw;         // LOAD_W：每條 lane 幾個 word
-    assign M_AXI_RREADY = (ld_state == LD_R);
+    assign M_AXI_RREADY = r_busy;
 
     // X 寫入位置
     reg [15:0] x_widx;
@@ -808,6 +811,7 @@ module NPU (
             vres <= 32'd0;
             x_widx <= 16'd0;  w_lane <= 4'd0;  w_row <= 9'd0;  Kw_r <= 10'd1;
             ld_state <= LD_IDLE;  ld_wb <= 1'b0;  ld_Kw <= 10'd1;
+            r_left <= 17'd0;  r_busy <= 1'b0;  ld_ost <= 2'd0;
             rs_state <= RS_IDLE;  run_pend <= 1'b0;  run_wb <= 1'b0;  run_cb <= 1'b0;
             rc_b <= 1'b0;  cmd_pend <= 1'b0;
             M_r <= 9'd0;  ones_r <= 1'b0;  onesw_r <= 1'b0;  run_m <= 9'd0;  run_q <= 9'd0;  run_xa <= 16'd0;
@@ -920,32 +924,35 @@ module NPU (
                     M_AXI_ARVALID <= 1'b1;
                     ld_state      <= LD_AR;
                 end
+                // Send the next burst address without waiting for this burst's data.
                 LD_AR: if (M_AXI_ARVALID && M_AXI_ARREADY) begin
                     M_AXI_ARVALID <= 1'b0;
-                    ld_state      <= LD_R;
-                end
-                LD_R: if (M_AXI_RVALID && M_AXI_RREADY) begin
-                    if (to_X) begin
-                        x_widx <= x_widx + 1'b1;
-                    end else if (w_row == ld_Kw - 1'b1) begin   // 這條 lane 滿了，換下一條
-                        w_row  <= 9'd0;
-                        w_lane <= w_lane + 1'b1;
-                    end else begin
-                        w_row  <= w_row + 1'b1;
-                    end
-                    if (M_AXI_RLAST) ld_state <= LD_NEXT;
-                end
-                LD_NEXT: begin
                     if (rd_left > burst_beats) begin
                         rd_left      <= rd_left - burst_beats;
                         M_AXI_ARADDR <= M_AXI_ARADDR + {burst_beats, 2'b00};
-                        ld_state     <= LD_PREP;
+                        ld_state     <= LD_NEXT;
                     end else begin
                         ld_state <= LD_IDLE;
                     end
                 end
+                // At most two bursts in flight.
+                LD_NEXT: if (ld_ost != 2'd2) ld_state <= LD_PREP;
                 default: ;
             endcase
+            if (M_AXI_RVALID && M_AXI_RREADY) begin
+                if (to_X) begin
+                    x_widx <= x_widx + 1'b1;
+                end else if (w_row == ld_Kw - 1'b1) begin   // 這條 lane 滿了，換下一條
+                    w_row  <= 9'd0;
+                    w_lane <= w_lane + 1'b1;
+                end else begin
+                    w_row  <= w_row + 1'b1;
+                end
+                r_left <= r_left - 1'b1;
+                if (r_left == 17'd1) r_busy <= 1'b0;
+            end
+            ld_ost <= ld_ost + (M_AXI_ARVALID && M_AXI_ARREADY)
+                             - (M_AXI_RVALID && M_AXI_RREADY && M_AXI_RLAST);
 
             // ===== RUN：要用的 W bank 載完就開始；每拍送一對 word 的位址（X[run_xa]、W[run_q]）=====
             case (rs_state)
@@ -1040,6 +1047,8 @@ module NPU (
                         F3_LOAD_X: begin   // 同步：等 loader 讀完才回 done
                             M_AXI_ARADDR <= rs1_i;
                             rd_left      <= rs2_i[16:0];
+                            r_left       <= rs2_i[16:0];
+                            r_busy       <= (rs2_i[16:0] != 17'd0);
                             to_X         <= 1'b1;
                             to_B         <= rs2_i[31];
                             x_widx       <= 16'd0;
@@ -1052,6 +1061,8 @@ module NPU (
                             ld_Kw        <= rs2_i[9:0];
                             ld_wb        <= rs2_i[24];
                             rd_left      <= rs2_i[9:0] * rs2_i[20:16];   // Kw × lane 數
+                            r_left       <= rs2_i[9:0] * rs2_i[20:16];
+                            r_busy       <= (rs2_i[9:0] != 10'd0 && rs2_i[20:16] != 5'd0);
                             to_X         <= 1'b0;
                             w_lane       <= 4'd0;
                             w_row        <= 9'd0;

@@ -37,20 +37,23 @@ module tb_npu;
     localparam MEMB = 262144;
     reg [7:0] mem [0:MEMB-1];
 
-    // AXI read slave：收位址 → 隨機延遲 → 一拍一拍吐資料（RVALID 也會隨機斷）
+    // AXI read slave: accepts up to 3 burst addresses, returns their data in
+    // order after a random delay; RVALID also drops at random.
     reg [31:0] cur_addr;  reg [8:0] beats_left;  reg busy;
+    reg [31:0] arq_addr [0:3];  reg [8:0] arq_len [0:3];
+    integer    arq_n = 0, max_ar = 0, ai;
     integer errors = 0;
     always @(posedge clk) begin
         if (!rst_n) begin
-            arready <= 0; rvalid <= 0; rlast <= 0; busy <= 0;
+            arready <= 0; rvalid <= 0; rlast <= 0; busy <= 0; arq_n = 0;
         end else begin
-            arready <= !busy && ($random & 1);
-            if (arvalid && arready && !busy) begin
+            if (arvalid && arready) begin
                 if ((araddr[11:0] + (arlen + 1) * 4) > 4096) begin
                     $display("ERROR: burst crosses 4KB: addr=%h len=%d", araddr, arlen); errors = errors + 1;
                 end
                 if (araddr[1:0] != 0) begin $display("ERROR: unaligned AR %h", araddr); errors = errors + 1; end
-                cur_addr <= araddr;  beats_left <= arlen + 1;  busy <= 1;  arready <= 0;
+                arq_addr[arq_n] = araddr;  arq_len[arq_n] = arlen + 1;  arq_n = arq_n + 1;
+                if (arq_n + busy > max_ar) max_ar = arq_n + busy;
             end
             if (busy) begin
                 if (rvalid && rready) begin
@@ -67,7 +70,14 @@ module tb_npu;
                     rdata  <= {mem[cur_addr+3], mem[cur_addr+2], mem[cur_addr+1], mem[cur_addr]};
                     rlast  <= (beats_left == 1);
                 end
+            end else if (arq_n > 0 && ($random % 3) == 0) begin
+                cur_addr <= arq_addr[0];  beats_left <= arq_len[0];  busy <= 1;
+                for (ai = 0; ai < 3; ai = ai + 1) begin
+                    arq_addr[ai] = arq_addr[ai+1];  arq_len[ai] = arq_len[ai+1];
+                end
+                arq_n = arq_n - 1;
             end
+            arready <= (arq_n < 3) && ($random & 1);
         end
     end
 
@@ -784,6 +794,7 @@ module tb_npu;
             $display("SMX values checked: %0d", schk);
         end
         $display("WB beats written: %0d, max outstanding writes: %0d", n_wbeats, max_outst);
+        $display("max outstanding read bursts: %0d", max_ar);
         if (errors == 0) $display("ALL PASS"); else $display("FAILED: %0d errors", errors);
         $finish;
     end
