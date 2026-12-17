@@ -429,8 +429,8 @@ LayerNorm 的 11 個 op：a 殘差 ADD → x、a+1 MEAN、a+2 SQUARED_DIFFERENCE
 - **a（keep 模式）**：VEC 不經 FIFO（no-FIFO，送滿 N 個元素自己停），結果 word 依序寫進 B_mem，同時算列總和。x 不寫回記憶體（板子版把 x 標成 phantom，任何其他讀取都會中止）。
 - **a+2（UseB 模式）**：b 直接用 B_mem 裡的 x，不重新載入、也不讀回結果，只要列總和。a+1、a+3 的 MEAN 用列總和。
 - **a+6～a+9**：板子上不執行。**a+10**：VEC 種類 4，a 串流是 gamma（每行），b 是 B_mem 的 x，每列的 {rs, mean} 用 `SET 9` 先送進 lnR；NPU 依序算 g、xm、mm、bb、out，每一步用該 op 自己的量化參數（MUL 用新的 `npu_rq` 模組，SUB 用 lnT / lnC 查表，最後的 ADD 用 VEC 原本的 requant）。管線 28 級，FIFO 水位改成 22。
-- **條件**（`LnStatic`、`LnStart`、`LnTailOk`）：11 個 op 的種類與接法、gamma / beta 為常數、x / mean / 平方差 / g / xm / mm / bb 沒有其他讀者（依 graph 每個 op 的輸入檢查）、MUL 的 shift ≤ 0、offset 在 −256～255、C 是 4 的倍數且 ≤ 512、列數 ≤ 256。每次推論 15 個 LayerNorm 符合（第一個 LayerNorm 前面不是 ADD；最後一層的 CLS-only 不符合）。
-- **驗證**：`tb_npu.v` 新增 keep + 列總和、B_mem 留著的平方差、種類 4（C = 512 / 64，R = 8 / 37 / 125，慢讀、clamp 統計），ALL PASS。host 驗證版（`host_npu.cc` 模擬了 keep 與種類 4）照樣執行 a+6～a+10 原本的 op 並和融合結果逐位元比對（`ln_checked`）：5/5、fuzz 10、cmp 40/40。注意：驗證版要先複製 x、rs、mean，因為 a+6～a+9 真的執行時 planner 可能已經把那幾塊記憶體給別的張量用；板子版這段期間沒有任何寫入，所以不受影響。
+- **條件**（`LnStatic`、`LnStart`、`LnTailOk`）：11 個 op 的種類與接法、gamma / beta 為常數、x / mean / 平方差 / g / xm / mm / bb 沒有其他讀者（依 graph 每個 op 的輸入檢查）、MUL 的 shift ≤ 0、offset 在 −256～255、C 是 4 的倍數且 ≤ 512、列數 ≤ 256。17 個 LayerNorm 中每次推論 15 個符合；不符合的是最後一層的 2 個（op 339、352 結尾，該層只算 CLS 那一列，形狀被縮減，元素數也低於 `LnTailOk` 的下限 4096）。
+- **驗證**：`tb_npu.v` 新增 keep + 列總和、B_mem 留著的平方差、種類 4（C = 512 / 64，R = 8 / 37 / 125，慢讀、clamp 統計），ALL PASS。host 驗證版（`host_npu.cc` 模擬了 keep 與種類 4）照樣執行 a+6～a+10 原本的 op 並和融合結果逐位元比對（`ln_checked`）：5/5、fuzz 10、cmp 40/40；關掉 VERIFY 的 `host_nv`（板子走的路徑：x 不寫回、a+6～a+9 不執行）5/5、cmp 40/40。注意：驗證版要先複製 x、rs、mean，因為 a+6～a+9 真的執行時 planner 可能已經把那幾塊記憶體給別的張量用；板子版這段期間沒有任何寫入，所以不受影響。
 - 實際省下約 10 M cycles／筆，比估計的 9 M 略多。
 
 ### 16.1 其他候選的結論
