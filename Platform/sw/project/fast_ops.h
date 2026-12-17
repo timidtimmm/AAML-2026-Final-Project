@@ -615,6 +615,7 @@ enum ScaledKind { kAdd, kSub, kSquaredDiff };
 struct ScaledTables {
   int32_t t1[256];
   int32_t t2[256];
+  int32_t mn1, mx1, mn2, mx2;   // smallest / largest entry of t1, t2
   explicit ScaledTables(const tflite::ArithmeticParams& p) {
     for (int v = -128; v < 128; ++v) {
       t1[v + 128] = tflite::MultiplyByQuantizedMultiplierSmallerThanOneExp(
@@ -623,6 +624,14 @@ struct ScaledTables {
       t2[v + 128] = tflite::MultiplyByQuantizedMultiplierSmallerThanOneExp(
           (p.input2_offset + v) * (1 << p.left_shift), p.input2_multiplier,
           p.input2_shift);
+    }
+    mn1 = mx1 = t1[0];
+    mn2 = mx2 = t2[0];
+    for (int i = 1; i < 256; ++i) {
+      if (t1[i] < mn1) mn1 = t1[i];
+      if (t1[i] > mx1) mx1 = t1[i];
+      if (t2[i] < mn2) mn2 = t2[i];
+      if (t2[i] > mx2) mx2 = t2[i];
     }
   }
 };
@@ -801,13 +810,7 @@ inline bool Scaled(ScaledKind kind, const tflite::ArithmeticParams& p,
   const int32_t* t2 = t.t2 + 128;
 
   // range of the value that gets requantized
-  int64_t mn1 = t1[-128], mx1 = mn1, mn2 = t2[-128], mx2 = mn2;
-  for (int v = -128; v < 128; ++v) {
-    if (t1[v] < mn1) mn1 = t1[v];
-    if (t1[v] > mx1) mx1 = t1[v];
-    if (t2[v] < mn2) mn2 = t2[v];
-    if (t2[v] > mx2) mx2 = t2[v];
-  }
+  const int64_t mn1 = t.mn1, mx1 = t.mx1, mn2 = t.mn2, mx2 = t.mx2;
   int64_t s_lo, s_hi;
   if (kind == kAdd) { s_lo = mn1 + mn2; s_hi = mx1 + mx2; }
   else if (kind == kSub) { s_lo = mn1 - mx2; s_hi = mx1 - mn2; }
