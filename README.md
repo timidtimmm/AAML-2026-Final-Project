@@ -10,9 +10,9 @@ Please specify any additional comment you want the TAs to know when grading your
 | 處理 | 位置 | 內容 |
 |---|---|---|
 | `bert_plan` 的圖分析與預設計畫 | `Platform/sw/project/bert_plan.cc` 的 `AfterPrepare()`（開關 `NPU_PLAN_IN_PREPARE`，在 `bert_plan.h`） | 在最後一個被包裝的 op 的 Prepare 結束後：讀模型 graph（op 種類、輸入輸出、shape、常數、量化參數），找出 8 個 attention block，判斷哪些 attention scale MUL 對 256 種輸入都輸出同一個值（A）、分類只用第 0 個 token（B），並建好「attention 不截短（L = 125）」時每個 op 要算的形狀和可以跳過的 op |
-
-| element-wise 查表 | `bert_plan.cc` 的 `PrepareTables()`（每個 op 自己的 Prepare 結束後呼叫）、`fast_ops.h` 的 `PrepareScaled` / `PrepareSoftmax` | 每個 ADD / SUB / SQUARED_DIFFERENCE node 的兩張 256 格輸入換算表、每個 SOFTMAX node 的 exp 表，用該 node 在 Prepare 算好的量化參數和 TFLM 原本的公式建好。`Invoke()` 以 node 編號取用並比對完整的參數；對不上才當場重建（host 驗證版遇到就中止，5 筆、fuzz、cmp 都是 0 次） |
+| element-wise 查表 | `bert_plan.cc` 的 `PrepareTables()`（每個 op 自己的 Prepare 結束後呼叫）、`fast_ops.h` 的 `PrepareScaled` / `PrepareSoftmax` | 每個 ADD / SUB / SQUARED_DIFFERENCE node 的兩張 256 格輸入換算表、每個 SOFTMAX node 的 exp 表，用該 node 在 Prepare 算好的量化參數和 TFLM 原本的公式建好，同時記下兩張表各自的最小值和最大值（`Invoke()` 用來算出要 requantize 的值的範圍，建單調查表）。`Invoke()` 以 node 編號取用並比對完整的參數；對不上才當場重建（host 驗證版遇到就中止，5 筆、fuzz、cmp 都是 0 次） |
 | MEAN 的輸出門檻 | `fast_ops.h` 的 `MeanPrepare` / `MeanTable` | int8 MEAN 的輸出是列總和的單調函數。對每組（scale、bias、輸出 zero point、元素數）找出每個輸出值的最小總和，`Invoke()` 用二分搜尋取得結果，不用 float 運算。host 驗證版會對所有可能的總和（−128·n～127·n）逐一和 float 公式比對 |
+| TANH / RSQRT 查表 | `tflm_patches/.../kernels/tanh.cc` 的 `TanhPrepare`、`tflm_patches/.../kernels/elementwise.cc` 的 `PrepareAbsRsqrt` | int8 TANH 和 RSQRT 的輸出只由輸入的那一個 byte 決定。Prepare 用 TFLM 原本的 int8 kernel 對 256 種輸入各算一次，存成表；`Invoke()` 直接查表。host 驗證版每個元素都和原本的 kernel 比對 |
 
 - 這些只用到模型本身的資料（graph 結構、shape、常數、量化參數），不讀任何輸入或中間結果的值，所以在 Prepare 做和在第一次 `Invoke()` 做，結果完全一樣。
 - 每次 `Invoke()` 仍然會用當筆輸入實際算出來的 int8 attention mask 檢查一次：只有 mask 讓「截短 attention（C）」不成立時（本模型的 int8 mask 在公開測資和隨機測試裡都是全部同一個值，所以每筆都是這種情況），才直接使用 Prepare 建好的計畫；否則照原本的方式當場重建。所以對任何輸入，輸出都和完整計算逐位元相同。
