@@ -396,6 +396,41 @@ inline VecRowSums& VecRows() {
   return r;
 }
 
+// ---------------------------------------------------------------------------
+// LayerNorm chain (bert_plan): the residual ADD before a LayerNorm runs in
+// "keep" mode: the NPU writes its int8 results into B_mem (in place of its b
+// input) instead of returning them, so x never goes to memory. The
+// SQUARED_DIFFERENCE then reads x from B_mem ("use B": only the per-row mean
+// is loaded) and returns nothing either; the two MEANs use the row sums
+// (VecRowSums). Finally LnTail runs the last five ops of the LayerNorm in one
+// VEC pass (kind 4) with x still in B_mem. Host check builds (FASTOPS_VERIFY)
+// still write every tensor (from the NPU model) so the reference kernels can
+// compare.
+// ---------------------------------------------------------------------------
+enum { kVecNormal = 0, kVecKeep = 1, kVecUseB = 2 };
+struct VecState {
+  int mode;                 // set by bert_plan around one op
+  bool ran;                 // the last Vec call used `mode`
+  const int8_t* kept;       // tensor whose values are in B_mem (keep)
+  int kept_n, kept_op, kept_inf;
+  bool kept_valid;
+  const void* phantom[2];   // tensors never written (keep / use-B outputs, board builds)
+  long keeps, useb, tails;  // statistics
+};
+inline VecState& VecSt() {
+  static VecState v;   // .bss
+  return v;
+}
+inline bool IsPhantom(const void* p) {
+  const VecState& v = VecSt();
+  return p && (p == v.phantom[0] || p == v.phantom[1]);
+}
+}  // namespace fastops
+#if FASTOPS_VERIFY
+const int8_t* npu_model_vec_last();   // host_npu.cc
+#endif
+namespace fastops {
+
 // kind: 0 add, 1 sub, 2 mul, 3 squared difference. t1/t2: 256 entries, [v + 128]
 inline bool Vec(int kind, const int32_t* t1, const int32_t* t2, int32_t mult,
                 int shift, int32_t off, int32_t lo, int32_t hi,
@@ -414,14 +449,33 @@ inline bool Vec(int kind, const int32_t* t1, const int32_t* t2, int32_t mult,
   int Ha, Pa, Hb, Pb;
   if (!VecPattern(d1, eo, &Ha, &Pa) || !VecPattern(d2, eo, &Hb, &Pb)) return false;
   if (Pa > 131072 || Pb > 65536 || Ha > 131071 || Hb > 131071) return false;
+  VecState& vs = VecSt();
+  const int mode = vs.mode;
+  vs.ran = false;
+  if (mode == kVecUseB) {
+    // b must be the tensor kept in B_mem (operands swapped for symmetric kinds)
+    if (a == vs.kept && b != vs.kept && kind != 1) {
+      const int8_t* tp = a; a = b; b = tp;
+      const int32_t* tt = t1; t1 = t2; t2 = tt;
+      int ti = Ha; Ha = Hb; Hb = ti;
+      ti = Pa; Pa = Pb; Pb = ti;
+    }
+    if (!vs.kept_valid || b != vs.kept || Hb != 1 || Pb != n || n != vs.kept_n) abort();
+  } else if (mode == kVecKeep) {
+    if (Hb != 1 || Pb != n || (n & 3) != 0 || n > 65536) return false;
+  }
+  if (!FASTOPS_VERIFY && (IsPhantom(a) || (mode != kVecUseB && IsPhantom(b)))) abort();
 
   using namespace npu_hw;
   const int8_t* pa = a;
   const int8_t* pb = b;
   if ((uintptr_t)a & 3) { memcpy(VecBuf().a, a, Pa); pa = VecBuf().a; }
-  if ((uintptr_t)b & 3) { memcpy(VecBuf().b, b, Pb); pb = VecBuf().b; }
   clean_range(pa, Pa);
-  clean_range(pb, Pb);
+  if (mode != kVecUseB) {
+    if ((uintptr_t)b & 3) { memcpy(VecBuf().b, b, Pb); pb = VecBuf().b; }
+    clean_range(pb, Pb);
+    vs.kept_valid = false;   // B_mem is loaded below
+  }
 
   op(NPU_SET, 0x2000, (uint32_t)mult);
   op(NPU_SET, 0x2001, (uint32_t)shift);
@@ -443,6 +497,11 @@ inline bool Vec(int kind, const int32_t* t1, const int32_t* t2, int32_t mult,
   const bool want_rows = NPU_VEC_ROWSUM && rlen >= 8 && rlen <= 65536 && n % rlen == 0 &&
                          n / rlen <= 256 && bertplan::CurrentOp() >= 0;
   op(NPU_SET, 0x5005, want_rows ? (uint32_t)rlen : 0u);
+  op(NPU_SET, 0x5006, mode == kVecKeep ? 3u : (mode == kVecUseB ? 1u : 0u));
+  op(NPU_SET, 0x5007, (uint32_t)n);
+  if (mode == kVecUseB) {
+    op(NPU_LOAD_X, after_mem_idle(pa, (uintptr_t)pa), (uintptr_t)((Pa + 3) / 4));
+  } else {
 #if NPU_VEC_STREAM
   // b first (synchronous), then a in the background: VEC starts at once and
   // each element waits only for its own word of a (NPU.v, LOAD_X rs2[30])
@@ -452,8 +511,29 @@ inline bool Vec(int kind, const int32_t* t1, const int32_t* t2, int32_t mult,
   op(NPU_LOAD_X, after_mem_idle(pa, (uintptr_t)pa), (uintptr_t)((Pa + 3) / 4));
   op(NPU_LOAD_X, (uintptr_t)pb, (uintptr_t)((Pb + 3) / 4) | 0x80000000u);
 #endif
+  }
   op(NPU_VEC, 0, 0);
 
+  if (mode != kVecNormal) {
+    // no-FIFO: the engine runs the n elements by itself; STOP waits for it
+    op(NPU_VEC, 2, 0);
+#if FASTOPS_VERIFY
+    memcpy(out, npu_model_vec_last(), n);   // host check: the tensor gets the values anyway
+#else
+    vs.phantom[mode == kVecKeep ? 0 : 1] = out;
+#endif
+    if (mode == kVecKeep) {
+      vs.kept = out;
+      vs.kept_n = n;
+      vs.kept_op = bertplan::CurrentOp();
+      vs.kept_inf = bertplan::InferenceCount();
+      vs.kept_valid = true;
+      ++vs.keeps;
+    } else {
+      ++vs.useb;
+    }
+    vs.ran = true;
+  } else {
   int e = 0;
   if (((uintptr_t)out & 3) == 0) {
     fifo_to_words(reinterpret_cast<uint32_t*>(out), n / 4);
@@ -472,6 +552,7 @@ inline bool Vec(int kind, const int32_t* t1, const int32_t* t2, int32_t mult,
     for (int j = 0; e + j < n; ++j) out[e + j] = (int8_t)(w >> (8 * j));
   }
   op(NPU_VEC, 2, 0);   // STOP: engine idle again before any other NPU instruction
+  }
   if (want_rows) {
     rsum.out = out;
     rsum.n = n;
@@ -579,6 +660,14 @@ inline void PrepareScaled(int node, const tflite::ArithmeticParams& p) {
   }
   PreTab()[node] = &pool[i];
   ++TableStats().prep_nodes;
+}
+inline const ScaledTables& ScaledTablesFor(const tflite::ArithmeticParams& p);
+// Tables of another node (LayerNorm tail: the SUB inside the fused ops).
+inline const ScaledTables& ScaledTablesAt(int node, const tflite::ArithmeticParams& p) {
+  const ScaledCacheEntry* e =
+      (node >= 0 && node < kMaxNodes) ? static_cast<const ScaledCacheEntry*>(PreTab()[node]) : nullptr;
+  if (e && e->valid && e->key == KeyOf(p)) return e->t;
+  return ScaledTablesFor(p);
 }
 inline const ScaledTables& ScaledTablesFor(const tflite::ArithmeticParams& p) {
   const ScaledKey k = KeyOf(p);
@@ -766,6 +855,91 @@ inline bool Mul(const tflite::ArithmeticParams& p,
 }
 
 // ---------------------------------------------------------------------------
+// LayerNorm tail on the NPU (VEC kind 4), x in B_mem (kept by the residual ADD):
+//   g = MUL(rs, gamma), xm = MUL(x, g), mm = MUL(mean, g), bb = SUB(beta, mm),
+//   out = ADD(xm, bb)
+// each with its own TFLM parameters; rs / mean: one int8 per row, gamma /
+// beta: one int8 per column. Bit-exact with running the five ops.
+// ---------------------------------------------------------------------------
+struct LnTailArgs {
+  const tflite::ArithmeticParams *g, *xm, *mm, *sb, *add;
+  int sb_node;              // the SUB's node (its prepared tables)
+  const int8_t *gamma, *beta, *rs, *mean;
+  int rows, C;
+  int8_t* out;
+};
+// What the hardware supports (checked before the chain starts).
+inline bool LnTailOk(const LnTailArgs& a) {
+  const tflite::ArithmeticParams* m[3] = {a.g, a.xm, a.mm};
+  for (int k = 0; k < 3; ++k) {
+    if (m[k]->output_shift > 0 || m[k]->output_multiplier <= 0) return false;
+    if (m[k]->input1_offset < -256 || m[k]->input1_offset > 255) return false;
+    if (m[k]->input2_offset < -256 || m[k]->input2_offset > 255) return false;
+  }
+  if (a.sb->output_shift > 0) return false;   // SUB: MultiplyByQuantizedMultiplierSmallerThanOneExp
+  const int n = a.rows * a.C;
+  return a.C >= 4 && a.C <= 512 && (a.C & 3) == 0 && a.rows >= 1 && a.rows <= 256 && n >= 4096 &&
+         n <= 65536 && ((uintptr_t)a.out & 3) == 0;
+}
+inline void LnTail(const LnTailArgs& a) {
+  using namespace npu_hw;
+  VecState& vs = VecSt();
+  const int n = a.rows * a.C;
+  if (!vs.kept_valid || vs.kept_n != n || !LnTailOk(a)) abort();
+  const ScaledTables& ts = ScaledTablesAt(a.sb_node, *a.sb);
+  const ScaledTables& to = ScaledTablesFor(*a.add);
+  const int8_t* pg = a.gamma;
+  if ((uintptr_t)pg & 3) { memcpy(VecBuf().a, pg, a.C); pg = VecBuf().a; }
+  clean_range(pg, a.C);
+  // output requant (the ADD) and its two input tables
+  op(NPU_SET, 0x2000, (uint32_t)a.add->output_multiplier);
+  op(NPU_SET, 0x2001, (uint32_t)a.add->output_shift);
+  op(NPU_SET, 0x2002, (uint32_t)a.add->output_offset);
+  op(NPU_SET, 0x2003, (uint32_t)a.add->quantized_activation_min);
+  op(NPU_SET, 0x2004, (uint32_t)a.add->quantized_activation_max);
+  for (int v = 0; v < 256; ++v) {
+    op(NPU_SET, 0x3000u | (uint32_t)v, (uint32_t)to.t1[v]);
+    op(NPU_SET, 0x4000u | (uint32_t)v, (uint32_t)to.t2[v]);
+    op(NPU_SET, 0x7000u | (uint32_t)v, (uint32_t)ts.t2[v]);   // SUB: mm's table
+  }
+  // the three MULs: mult, shift, off, min, max, offset of input 1, of input 2
+  const tflite::ArithmeticParams* m[3] = {a.g, a.xm, a.mm};
+  for (uint32_t k = 0; k < 3; ++k) {
+    op(NPU_SET, 0x6000u | (8 * k + 0), (uint32_t)m[k]->output_multiplier);
+    op(NPU_SET, 0x6000u | (8 * k + 1), (uint32_t)m[k]->output_shift);
+    op(NPU_SET, 0x6000u | (8 * k + 2), (uint32_t)m[k]->output_offset);
+    op(NPU_SET, 0x6000u | (8 * k + 3), (uint32_t)m[k]->quantized_activation_min);
+    op(NPU_SET, 0x6000u | (8 * k + 4), (uint32_t)m[k]->quantized_activation_max);
+    op(NPU_SET, 0x6000u | (8 * k + 5), (uint32_t)m[k]->input1_offset);
+    op(NPU_SET, 0x6000u | (8 * k + 6), (uint32_t)m[k]->input2_offset);
+  }
+  op(NPU_SET, 0x6018, (uint32_t)a.sb->output_multiplier);
+  op(NPU_SET, 0x6019, (uint32_t)a.sb->output_shift);
+  op(NPU_SET, 0x601a, (uint32_t)a.sb->output_offset);
+  op(NPU_SET, 0x601b, (uint32_t)a.sb->quantized_activation_min);
+  op(NPU_SET, 0x601c, (uint32_t)a.sb->quantized_activation_max);
+  for (int c = 0; c < a.C; ++c)   // SUB: beta's scaled value per column
+    op(NPU_SET, 0x8000u | (uint32_t)c, (uint32_t)ts.t1[a.beta[c] + 128]);
+  for (int r = 0; r < a.rows; ++r)
+    op(NPU_SET, 0x9000u | (uint32_t)r, ((uint32_t)(uint8_t)a.rs[r] << 8) | (uint8_t)a.mean[r]);
+  op(NPU_SET, 0x5000, 4);
+  op(NPU_SET, 0x5001, 1);
+  op(NPU_SET, 0x5002, (uint32_t)a.C);
+  op(NPU_SET, 0x5003, 1);
+  op(NPU_SET, 0x5004, (uint32_t)n);
+  op(NPU_SET, 0x5005, 0);
+  op(NPU_SET, 0x5006, 0);
+  op(NPU_LOAD_X, after_mem_idle(pg, (uintptr_t)pg), (uintptr_t)(a.C / 4));
+  op(NPU_VEC, 0, 0);
+  fifo_to_words(reinterpret_cast<uint32_t*>(a.out), n / 4);
+  op(NPU_VEC, 2, 0);
+  VecRows().valid = false;
+  vs.kept_valid = false;
+  vs.phantom[0] = vs.phantom[1] = nullptr;
+  ++vs.tails;
+}
+
+// ---------------------------------------------------------------------------
 // TRANSPOSE (1-byte elements): walk the output in order; the innermost output
 // dimension is a memcpy when it is also contiguous in the input.
 // ---------------------------------------------------------------------------
@@ -874,6 +1048,7 @@ inline bool SumLastAxis(const In* in, const int* in_dims, int num_dims,
       out[r] = (Out)(out[r] + (Out)(int32_t)npu_hw::op(NPU_VEC, 3, (uintptr_t)r));
     return true;
   }
+  if (!FASTOPS_VERIFY && IsPhantom(in)) abort();   // never written (LayerNorm chain)
   // int8 rows on the NPU: RUN with W = all ones gives C[.][m] = sum_k X[m][k]
   // (exact integer sums, any order). Rows of whole word pairs, up to 255 per RUN.
   if (NPU_HW_MEAN && sizeof(In) == 1 && (In)-1 < 0 && sizeof(Out) == 4 && (inner & 7) == 0 &&

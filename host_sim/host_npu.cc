@@ -23,6 +23,12 @@ uint32_t v_Ha = 1, v_Pa = 1, v_Hb = 1, v_Pb = 1, v_ha, v_pa, v_hb, v_pb;
 bool q_mode;                       // VEC READ pops QSTART results
 uint32_t v_rlen, v_rcnt, v_row;    // VEC row sums (READ_RSUM)
 int32_t v_racc, rsum_mem[256];
+bool v_nof, v_keep;                // no-FIFO (engine runs N elements by itself), keep (words -> B_mem)
+uint32_t v_n, v_lr;                // N; LayerNorm row (a wraps)
+// LayerNorm tail (kind 4)
+int32_t ln_p[32], lnT[256], lnC[512];
+uint16_t lnR[256];
+int8_t vec_last[65536];            // results of the last no-FIFO run (host checks)
 // SMX (softmax)
 uint32_t sm_expT[256], sm_accT[256];
 int sm_L, sm_rows;
@@ -131,14 +137,20 @@ uint32_t software_cfu_raw(uint32_t funct3, uint32_t funct7, CfuWord rs1, CfuWord
       else if ((sel >> 12 & 15) == 4) vt2[sel & 255] = (int32_t)rs2;
       else if ((sel >> 12 & 15) == 5) {
         switch (sel & 7) {
-          case 0: v_kind = rs2 & 3; break;
+          case 0: v_kind = rs2 & 7; break;
           case 1: v_Ha = rs2 & 0x1ffff; break;
           case 2: v_Pa = rs2 & 0x1ffff; break;
           case 3: v_Hb = rs2 & 0x1ffff; break;
           case 4: v_Pb = rs2 & 0x1ffff; break;
-          default: v_rlen = rs2 & 0x1ffff; break;
+          case 5: v_rlen = rs2 & 0x1ffff; break;
+          case 6: v_nof = rs2 & 1; v_keep = (rs2 >> 1) & 1; break;
+          default: v_n = rs2 & 0x1ffff; break;
         }
       }
+      else if ((sel >> 12 & 15) == 6) ln_p[sel & 31] = (int32_t)rs2;
+      else if ((sel >> 12 & 15) == 7) lnT[sel & 255] = (int32_t)rs2;
+      else if ((sel >> 12 & 15) == 8) lnC[sel & 511] = (int32_t)rs2;
+      else if ((sel >> 12 & 15) == 9) lnR[sel & 255] = (uint16_t)rs2;
       else if ((sel >> 12 & 15) == 2) {
         switch (sel & 7) {
           case 0: q_mult = (int32_t)rs2; break;
@@ -154,7 +166,19 @@ uint32_t software_cfu_raw(uint32_t funct3, uint32_t funct7, CfuWord rs1, CfuWord
     case 7: {  // VEC
       if ((rs1 & 3) == 0) {   // START
         v_ha = v_pa = v_hb = v_pb = 0; q_mode = sm_mode = false;
-        v_rcnt = v_row = 0; v_racc = 0;
+        v_rcnt = v_row = 0; v_racc = 0; v_lr = 0;
+        if (v_nof) {   // the engine runs all N elements on its own
+          if (v_n == 0 || v_n > 65536 || (v_keep && (v_n & 3))) die("VEC no-FIFO N");
+          for (uint32_t w = 0; w < v_n / 4; ++w) {
+            const uint32_t x = next_word();
+            for (int j = 0; j < 4; ++j) vec_last[4 * w + j] = (int8_t)(x >> (8 * j));
+            if (v_keep) B_mem[w] = x;
+          }
+          if (v_n & 3) {
+            const uint32_t x = next_word();
+            for (uint32_t j = 0; j < (v_n & 3); ++j) vec_last[(v_n & ~3u) + j] = (int8_t)(x >> (8 * j));
+          }
+        } else if (v_keep) die("VEC keep needs no-FIFO");
         return 0;
       }
       if ((rs1 & 3) == 3) return (uint32_t)rsum_mem[rs2 & 255];   // READ_RSUM
@@ -194,9 +218,27 @@ uint32_t next_word() {
         if (v_pa >= 131072 || v_pb >= 65536) die("VEC index");
         const int8_t a = (int8_t)(X_mem[v_pa >> 2] >> (8 * (v_pa & 3)));
         const int8_t b = (int8_t)(B_mem[v_pb >> 2] >> (8 * (v_pb & 3)));
-        const int32_t ta = vt1[a + 128], tb = vt2[b + 128];
+        int32_t ta, tb;
+        if (v_kind == 4) {   // LayerNorm tail: a = gamma[c], b = x, row r
+          auto rq = [](int32_t v, const int32_t* p) {   // mult, shift, off, min, max
+            int32_t o = tflite::MultiplyByQuantizedMultiplier(v, p[0], p[1]) + p[2];
+            return (int8_t)(o < p[3] ? p[3] : (o > p[4] ? p[4] : o));
+          };
+          if (v_lr > 255 || v_pa > 511) die("LN index");
+          if (ln_p[1] > 0 || ln_p[9] > 0 || ln_p[17] > 0) die("LN MUL left shift");
+          const int8_t rs = (int8_t)(lnR[v_lr] >> 8), mn = (int8_t)lnR[v_lr];
+          const int8_t g = rq((rs + ln_p[5]) * (a + ln_p[6]), ln_p);
+          const int8_t xm = rq((b + ln_p[13]) * (g + ln_p[14]), ln_p + 8);
+          const int8_t mm = rq((mn + ln_p[21]) * (g + ln_p[22]), ln_p + 16);
+          const int8_t bb = rq(lnC[v_pa] - lnT[mm + 128], ln_p + 24);
+          ta = vt1[xm + 128];
+          tb = vt2[bb + 128];
+        } else {
+          ta = vt1[a + 128];
+          tb = vt2[b + 128];
+        }
         int32_t s;
-        switch (v_kind) {
+        switch (v_kind == 4 ? 0 : v_kind) {
           case 0: s = ta + tb; break;
           case 1: s = ta - tb; break;
           case 2: s = ta * tb; break;
@@ -213,7 +255,7 @@ uint32_t next_word() {
             v_rcnt = 0; v_racc = 0;
           }
         }
-        if (++v_ha == v_Ha) { v_ha = 0; if (++v_pa == v_Pa) v_pa = 0; }
+        if (++v_ha == v_Ha) { v_ha = 0; if (++v_pa == v_Pa) { v_pa = 0; ++v_lr; } }
         if (++v_hb == v_Hb) { v_hb = 0; if (++v_pb == v_Pb) v_pb = 0; }
       }
       return w;
@@ -225,3 +267,7 @@ void npu_model_report() {
   fprintf(stderr, "LOAD_X=%llu LOAD_W=%llu RUN=%llu READ_C=%llu READ_Q=%llu SET=%llu VEC=%llu, RUN cycles=%llu\n",
           n_ops[1], n_ops[2], n_ops[3], n_ops[4], n_ops[5], n_ops[6], n_ops[7], run_cycles);
 }
+
+// Host checks: what the last no-FIFO VEC run produced, and B_mem.
+const int8_t* npu_model_vec_last() { return vec_last; }
+const uint32_t* npu_model_bmem() { return B_mem; }

@@ -163,6 +163,29 @@ module tb_npu;
             ref_q = o[7:0];
         end
     endfunction
+    function automatic signed [7:0] ref_g(input signed [31:0] v, input signed [31:0] mlt, input signed [31:0] sh,
+                                          input signed [31:0] of, input signed [31:0] mn, input signed [31:0] mx);
+        reg signed [31:0] a, h, res, o;
+        reg signed [63:0] ab, nudge;
+        integer left, right;
+        reg [31:0] mask, rem, thr;
+        begin
+            left  = sh > 0 ? sh : 0;
+            right = sh > 0 ? 0 : -sh;
+            a = v * (32'sd1 <<< left);
+            ab = a * mlt;
+            nudge = (ab >= 0) ? 64'sd1073741824 : (64'sd1 - 64'sd1073741824);
+            h = (ab + nudge) / 64'sd2147483648;
+            mask = (32'd1 << right) - 1;
+            rem = h & mask;
+            thr = (mask >> 1) + (h < 0 ? 1 : 0);
+            res = (h >>> right) + ((rem > thr) ? 1 : 0);
+            o = res + of;
+            if (o < mn) o = mn;
+            if (o > mx) o = mx;
+            ref_g = o[7:0];
+        end
+    endfunction
     integer s, sum, sumw, pmode;
     // 測試資料：0 隨機；1 全部 -128；2 只用極端值；3 X = 127、W = -128（壓 DSP 打包的範圍）
     function automatic [7:0] pat(input integer mode, input integer isw);
@@ -513,6 +536,151 @@ module tb_npu;
                          vt, kind, n, Ha, Pa, Hb, Pb, cyc, errors);
             end
             $display("VEC elements checked: %0d, row sums checked: %0d", vchk, rchk);
+        end
+        // ================= VEC keep / no-FIFO, LayerNorm tail (kind 4) =================
+        begin : ln_tests
+            integer lt, n, C, R, e, c, rr, aa, bb, kchk, lchk, rchk2, ta, tb2, sv;
+            integer clg, clx, clm, clb, clo;
+            integer rexp [0:255];
+            reg signed [31:0] tab1 [0:255];
+            reg signed [31:0] tab2 [0:255];
+            reg signed [31:0] lT [0:255];
+            reg signed [31:0] lC [0:511];
+            reg signed [7:0]  lrs [0:255];
+            reg signed [7:0]  lmn [0:255];
+            reg signed [7:0]  keepv [0:4095];
+            reg signed [7:0]  av, bv, expv, gv, xmv, mmv, bbv;
+            reg signed [31:0] P [0:31];
+            kchk = 0;  lchk = 0;  rchk2 = 0;  clg = 0;  clx = 0;  clm = 0;  clb = 0;  clo = 0;
+            for (lt = 0; lt < 6; lt = lt + 1) begin
+                // ---- keep: ADD results go to B_mem (no-FIFO, engine stops after n), row sums too ----
+                n = 2048;  aa = 4096 * 2;  bb = 4096 * 6;
+                for (e = 0; e < n; e = e + 1) begin mem[aa + e] = $random; mem[bb + e] = $random; end
+                q_mult = 32'sh40000000 + ($random & 32'h3fffffff);  q_shift = -(10 + (($random & 32'h7fffffff) % 20));
+                q_off = ($random % 128);  q_min = -128;  q_max = 127;
+                npu_op(6, 32'h2000, q_mult, r);  npu_op(6, 32'h2001, q_shift, r);  npu_op(6, 32'h2002, q_off, r);
+                npu_op(6, 32'h2003, q_min, r);   npu_op(6, 32'h2004, q_max, r);
+                for (e = 0; e < 256; e = e + 1) begin
+                    tab1[e] = $random % (1 << 26);  tab2[e] = $random % (1 << 26);
+                    npu_op(6, 32'h3000 | e, tab1[e], r);  npu_op(6, 32'h4000 | e, tab2[e], r);
+                end
+                npu_op(6, 32'h5000, 0, r);
+                npu_op(6, 32'h5001, 1, r);  npu_op(6, 32'h5002, n, r);  npu_op(6, 32'h5003, 1, r);  npu_op(6, 32'h5004, n, r);
+                npu_op(6, 32'h5005, 512, r);
+                npu_op(6, 32'h5006, 3, r);  npu_op(6, 32'h5007, n, r);      // no-FIFO + keep，N = n
+                npu_op(1, bb, (n / 4) | 32'h80000000, r);
+                npu_op(1, aa, (n / 4) | 32'h40000000, r);                     // a, async load
+                npu_op(7, 0, 0, r);  npu_op(7, 2, 0, r);                     // START, STOP (waits for the end)
+                for (e = 0; e < 256; e = e + 1) rexp[e] = 0;
+                for (e = 0; e < n; e = e + 1) begin
+                    av = mem[aa + e];  bv = mem[bb + e];
+                    keepv[e] = ref_q(tab1[av + 128] + tab2[bv + 128]);
+                    rexp[e / 512] = rexp[e / 512] + keepv[e];
+                end
+                for (e = 0; e < n / 512; e = e + 1) begin
+                    npu_op(7, 3, e, r);  rchk2 = rchk2 + 1;
+                    if ($signed(r) !== rexp[e]) begin
+                        if (errors < 10) $display("ERROR keep RSUM row=%0d got %0d exp %0d", e, $signed(r), rexp[e]);
+                        errors = errors + 1;
+                    end
+                end
+                // ---- B_mem kept: squared diff (no-FIFO) row sums only, a = one value per row, b = B_mem (not reloaded) ----
+                q_mult = 32'sh40000000 + ($random & 32'h3fffffff);  q_shift = -(12 + (($random & 32'h7fffffff) % 6));
+                q_off = -128;  npu_op(6, 32'h2000, q_mult, r);  npu_op(6, 32'h2001, q_shift, r);  npu_op(6, 32'h2002, q_off, r);
+                for (e = 0; e < 256; e = e + 1) begin
+                    tab1[e] = $random % (1 << 12);  tab2[e] = $random % (1 << 12);
+                    npu_op(6, 32'h3000 | e, tab1[e], r);  npu_op(6, 32'h4000 | e, tab2[e], r);
+                end
+                for (e = 0; e < 4; e = e + 1) mem[aa + e] = $random;
+                npu_op(6, 32'h5000, 3, r);
+                npu_op(6, 32'h5001, 512, r);  npu_op(6, 32'h5002, 4, r);
+                npu_op(6, 32'h5006, 1, r);                                   // no-FIFO
+                npu_op(1, aa, 1, r);
+                npu_op(7, 0, 0, r);  npu_op(7, 2, 0, r);
+                for (e = 0; e < 256; e = e + 1) rexp[e] = 0;
+                for (e = 0; e < n; e = e + 1) begin
+                    av = mem[aa + e / 512];
+                    sv = tab1[av + 128] - tab2[keepv[e] + 128];
+                    rexp[e / 512] = rexp[e / 512] + ref_q(sv * sv);
+                    kchk = kchk + 1;
+                end
+                for (e = 0; e < n / 512; e = e + 1) begin
+                    npu_op(7, 3, e, r);  rchk2 = rchk2 + 1;
+                    if ($signed(r) !== rexp[e]) begin
+                        if (errors < 10) $display("ERROR resident-B RSUM row=%0d got %0d exp %0d", e, $signed(r), rexp[e]);
+                        errors = errors + 1;
+                    end
+                end
+                // ---- LayerNorm tail: a = gamma (per column), b = x (B_mem), lnR = per-row {rs, mean} ----
+                C = (lt % 2) ? 64 : 512;  R = (lt % 2) ? 37 : 8;  n = C * R;
+                if (lt == 5) begin C = 512; R = 125; n = C * R; end
+                for (e = 0; e < C; e = e + 1) mem[aa + e] = $random;           // gamma
+                for (e = 0; e < n; e = e + 1) mem[bb + e] = $random;           // x
+                for (e = 0; e < 32; e = e + 1) P[e] = 0;
+                for (e = 0; e < 3; e = e + 1) begin                            // g、xm、mm：MUL
+                    P[8*e]   = 32'sh40000000 + ($random & 32'h3fffffff);
+                    P[8*e+1] = -((($random & 32'h7fffffff) % 5) + 5 + 2 * (e != 0));
+                    P[8*e+2] = $random % 100;
+                    P[8*e+3] = (lt == 2) ? -100 : -128;
+                    P[8*e+4] = (lt == 2) ? 90 : 127;
+                    P[8*e+5] = (($random & 32'h7fffffff) % 256) - 127;
+                    P[8*e+6] = (($random & 32'h7fffffff) % 256) - 127;
+                end
+                P[24] = 32'sh40000000 + ($random & 32'h3fffffff);              // bb: output requant of the SUB
+                P[25] = -(8 + (($random & 32'h7fffffff) % 8));
+                P[26] = $random % 100;  P[27] = -128;  P[28] = 127;
+                if (lt == 4) P[25] = 2;                                        // also test a left shift
+                for (e = 0; e < 29; e = e + 1) if (e % 8 != 7) npu_op(6, 32'h6000 | e, P[e], r);
+                for (e = 0; e < 256; e = e + 1) begin
+                    lT[e] = (lt == 4) ? ($random % (1 << 12)) : ($random % (1 << 20));  npu_op(6, 32'h7000 | e, lT[e], r);
+                    tab1[e] = $random % (1 << 26);  tab2[e] = $random % (1 << 26);
+                    npu_op(6, 32'h3000 | e, tab1[e], r);  npu_op(6, 32'h4000 | e, tab2[e], r);
+                end
+                for (c = 0; c < C; c = c + 1) begin
+                    lC[c] = (lt == 4) ? ($random % (1 << 12)) : ($random % (1 << 20));  npu_op(6, 32'h8000 | c, lC[c], r);
+                end
+                for (rr = 0; rr < R; rr = rr + 1) begin
+                    lrs[rr] = $random;  lmn[rr] = $random;
+                    npu_op(6, 32'h9000 | rr, {16'd0, lrs[rr], lmn[rr]}, r);
+                end
+                q_mult = 32'sh40000000 + ($random & 32'h3fffffff);  q_shift = -(10 + (($random & 32'h7fffffff) % 20));
+                q_off = $random % 128;  q_min = -128;  q_max = 127;
+                npu_op(6, 32'h2000, q_mult, r);  npu_op(6, 32'h2001, q_shift, r);  npu_op(6, 32'h2002, q_off, r);
+                npu_op(6, 32'h5000, 4, r);
+                npu_op(6, 32'h5001, 1, r);  npu_op(6, 32'h5002, C, r);  npu_op(6, 32'h5003, 1, r);  npu_op(6, 32'h5004, n, r);
+                npu_op(6, 32'h5005, 0, r);  npu_op(6, 32'h5006, 0, r);
+                npu_op(1, bb, (n / 4) | 32'h80000000, r);
+                npu_op(1, aa, (C / 4) | 32'h40000000, r);
+                npu_op(7, 0, 0, r);
+                for (e = 0; e < n; e = e + 1) begin
+                    if (e % 4 == 0) begin
+                        if (lt % 2) repeat ($random & 63) @(negedge clk);    // slow reads (the FIFO fills up)
+                        npu_op(7, 1, 0, r);
+                    end
+                    c = e % C;  rr = e / C;
+                    av = mem[aa + c];  bv = mem[bb + e];
+                    gv  = ref_g(($signed(lrs[rr]) + P[5]) * (av + P[6]), P[0], P[1], P[2], P[3], P[4]);
+                    xmv = ref_g((bv + P[13]) * (gv + P[14]), P[8], P[9], P[10], P[11], P[12]);
+                    mmv = ref_g(($signed(lmn[rr]) + P[21]) * (gv + P[22]), P[16], P[17], P[18], P[19], P[20]);
+                    bbv = ref_g(lC[c] - lT[mmv + 128], P[24], P[25], P[26], P[27], P[28]);
+                    expv = ref_q(tab1[xmv + 128] + tab2[bbv + 128]);
+                    lchk = lchk + 1;
+                    if (gv == P[3] || gv == P[4]) clg = clg + 1;
+                    if (xmv == P[11] || xmv == P[12]) clx = clx + 1;
+                    if (mmv == P[19] || mmv == P[20]) clm = clm + 1;
+                    if (bbv == P[27] || bbv == P[28]) clb = clb + 1;
+                    if (expv == -128 || expv == 127) clo = clo + 1;
+                    if ($signed(r[(e%4)*8 +: 8]) !== expv) begin
+                        if (errors < 10) $display("ERROR LN t=%0d e=%0d got %0d exp %0d (g %0d xm %0d mm %0d bb %0d)", lt, e,
+                                                  $signed(r[(e%4)*8 +: 8]), expv, gv, xmv, mmv, bbv);
+                        errors = errors + 1;
+                    end
+                end
+                npu_op(7, 2, 0, r);
+                $display("ln test %0d: C=%0d R=%0d errors=%0d", lt, C, R, errors);
+            end
+            $display("keep checked: %0d, LN elements checked: %0d, row sums checked: %0d", kchk, lchk, rchk2);
+            $display("LN values at a clamp bound: g %0d, xm %0d, mm %0d, bb %0d, out %0d (of %0d)", clg, clx, clm, clb, clo, lchk);
         end
         // ================= SMX：int8 softmax =================
         begin : smx_tests

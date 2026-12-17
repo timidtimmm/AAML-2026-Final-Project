@@ -115,6 +115,7 @@ int main(int argc, char** argv) {
   printf("G2 colsums: captured %ld used %ld (op %d)\n", gemm_colsums().captured, gemm_colsums().used, gemm_colsums().op);
   printf("FC->TRANSPOSE fused %d checked %d\n", bertplan::GetStats().fc_tr, bertplan::GetStats().fc_tr_checked);
   printf("BMM->TRANSPOSE fused %d checked %d\n", bertplan::GetStats().bmm_tr, bertplan::GetStats().bmm_tr_checked);
+  printf("LayerNorm fused %d checked %d (vec keep %ld useB %ld tails %ld)\n", bertplan::GetStats().ln_fused, bertplan::GetStats().ln_checked, fastops::VecSt().keeps, fastops::VecSt().useb, fastops::VecSt().tails);
   printf("VEC row sums: captured %ld used %ld\n", fastops::VecRows().captured, fastops::VecRows().used);
   printf("tables built during Invoke: %ld\n", fastops::TableStats().invoke_builds);
     printf("bucketed requant tables built: %ld, avg buckets %ld\n", fastops::MonoStats()[0], fastops::MonoStats()[1] / (fastops::MonoStats()[0] ? fastops::MonoStats()[0] : 1));
@@ -188,6 +189,7 @@ int main(int argc, char** argv) {
   printf("G2 colsums: captured %ld used %ld (op %d)\n", gemm_colsums().captured, gemm_colsums().used, gemm_colsums().op);
   printf("FC->TRANSPOSE fused %d checked %d\n", bertplan::GetStats().fc_tr, bertplan::GetStats().fc_tr_checked);
   printf("BMM->TRANSPOSE fused %d checked %d\n", bertplan::GetStats().bmm_tr, bertplan::GetStats().bmm_tr_checked);
+  printf("LayerNorm fused %d checked %d (vec keep %ld useB %ld tails %ld)\n", bertplan::GetStats().ln_fused, bertplan::GetStats().ln_checked, fastops::VecSt().keeps, fastops::VecSt().useb, fastops::VecSt().tails);
   printf("VEC row sums: captured %ld used %ld\n", fastops::VecRows().captured, fastops::VecRows().used);
   printf("bucketed requant tables built: %ld, avg buckets %ld\n", fastops::MonoStats()[0], fastops::MonoStats()[1] / (fastops::MonoStats()[0] ? fastops::MonoStats()[0] : 1));
 #endif

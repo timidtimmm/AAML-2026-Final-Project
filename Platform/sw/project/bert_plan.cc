@@ -945,6 +945,155 @@ int Enter(TfLiteContext* ctx, TfLiteNode* node) {
   return (g_active && i >= g_fin_at) ? i : -1;
 }
 
+
+// ---- LayerNorm chain on the NPU (NPU_LN_FUSE, fast_ops.h VecState / LnTail) ----
+// op a: residual ADD -> x; a+1 MEAN(x) -> mean; a+2 SQUARED_DIFFERENCE(x, mean);
+// a+3 MEAN; a+4 ADD(eps); a+5 RSQRT -> rs; a+6 MUL(rs, gamma) -> g;
+// a+7 MUL(x, g) -> xm; a+8 MUL(mean, g) -> mm; a+9 SUB(beta, mm) -> bb;
+// a+10 ADD(xm, bb). x, the SQUARED_DIFFERENCE output, g, xm, mm and bb are
+// read by nothing else, so on the board they are never written: x stays in
+// the NPU (B_mem), the MEANs use the VEC row sums, a+6..a+9 are skipped and
+// a+10 computes the LayerNorm output from x, rs, mean, gamma and beta.
+int8_t g_ln_ok[kMaxOps];   // static check at op a: 0 not done, 1 yes, 2 no
+int g_ln_a = -1, g_ln_inf = -1;
+#if FASTOPS_VERIFY
+alignas(4) int8_t g_ln_x[65536];   // host check: copies of x, rs and mean (see LnStep)
+int8_t g_ln_rs[256], g_ln_mean[256];
+#endif
+
+bool Reads(int k, int t) {
+  for (int j = 0; j < O[k].nin; ++j)
+    if (O[k].in[j] == t) return true;
+  return false;
+}
+// every op reading t is one of r[0..n-1]
+bool OnlyReaders(int t, const int* r, int n) {
+  if (g_last[t] < 0 || g_last[t] >= g_nops) return false;
+  for (int k = T[t].producer + 1; k <= g_last[t]; ++k) {
+    if (!Reads(k, t)) continue;
+    bool ok = false;
+    for (int j = 0; j < n; ++j) ok |= (k == r[j]);
+    if (!ok) return false;
+  }
+  return true;
+}
+tflite::ArithmeticParams MulParams(int k) {
+  const tflite::OpDataMul* d = static_cast<const tflite::OpDataMul*>(g_nodes[k].node.user_data);
+  tflite::ArithmeticParams p;
+  p.input1_offset = -d->input1_zero_point;
+  p.input2_offset = -d->input2_zero_point;
+  p.output_offset = d->output_zero_point;
+  p.output_multiplier = d->output_multiplier;
+  p.output_shift = d->output_shift;
+  p.quantized_activation_min = d->output_activation_min;
+  p.quantized_activation_max = d->output_activation_max;
+  return p;
+}
+template <typename D>
+tflite::ArithmeticParams AddSubParams(int k) {
+  const D* d = static_cast<const D*>(g_nodes[k].node.user_data);
+  tflite::ArithmeticParams p;
+  p.left_shift = d->left_shift;
+  p.input1_offset = d->input1_offset;
+  p.input1_multiplier = d->input1_multiplier;
+  p.input1_shift = d->input1_shift;
+  p.input2_offset = d->input2_offset;
+  p.input2_multiplier = d->input2_multiplier;
+  p.input2_shift = d->input2_shift;
+  p.output_offset = d->output_offset;
+  p.output_multiplier = d->output_multiplier;
+  p.output_shift = d->output_shift;
+  p.quantized_activation_min = d->output_activation_min;
+  p.quantized_activation_max = d->output_activation_max;
+  return p;
+}
+int64_t Numel(int i, int slot) {   // elements op i sees at input / output slot (its view)
+  const int t = slot < kSlots ? O[i].in[slot] : O[i].out;
+  int64_t n = 1;
+  if (has_view[i]) {
+    for (int a = 0; a < V[i][slot].size; ++a) n *= V[i][slot].data[a];
+  } else {
+    for (int a = 0; a < T[t].rank; ++a) n *= T[t].D[a];
+  }
+  return n;
+}
+struct LnBuf {
+  tflite::ArithmeticParams g, xm, mm, sb, add;
+  fastops::LnTailArgs args;
+};
+LnBuf g_lnb;
+// Everything LnTail needs for the chain at a (shapes as this inference sees them).
+bool LnArgs(int a, LnBuf* b) {
+  b->g = MulParams(a + 6);
+  b->xm = MulParams(a + 7);
+  b->mm = MulParams(a + 8);
+  b->sb = AddSubParams<tflite::OpDataSub>(a + 9);
+  b->add = AddSubParams<tflite::OpDataAdd>(a + 10);
+  fastops::LnTailArgs& r = b->args;
+  r.g = &b->g;  r.xm = &b->xm;  r.mm = &b->mm;  r.sb = &b->sb;  r.add = &b->add;
+  r.sb_node = a + 9;
+  const int x = O[a].out;
+  r.C = T[x].D[T[x].rank - 1];
+  const int64_t n = Numel(a, kSlots);
+  if (r.C <= 0 || n % r.C != 0) return false;
+  r.rows = (int)(n / r.C);
+  r.gamma = static_cast<const int8_t*>(g_evals[O[a + 6].in[1]].data.data);
+  r.beta = static_cast<const int8_t*>(g_evals[O[a + 9].in[0]].data.data);
+  r.rs = static_cast<const int8_t*>(g_evals[O[a + 5].out].data.data);
+  r.mean = static_cast<const int8_t*>(g_evals[O[a + 1].out].data.data);
+  r.out = static_cast<int8_t*>(g_evals[O[a + 10].out].data.data);
+  return true;
+}
+bool LnStatic(int a) {
+  if (a + 10 >= g_nops) return false;
+  const int code[11] = {BuiltinOperator_ADD, BuiltinOperator_MEAN, BuiltinOperator_SQUARED_DIFFERENCE,
+                        BuiltinOperator_MEAN, BuiltinOperator_ADD, BuiltinOperator_RSQRT,
+                        BuiltinOperator_MUL, BuiltinOperator_MUL, BuiltinOperator_MUL,
+                        BuiltinOperator_SUB, BuiltinOperator_ADD};
+  for (int k = 0; k <= 10; ++k)
+    if (O[a + k].code != code[k] || !O[a + k].wrapped || !T[O[a + k].out].int8) return false;
+  const int x = O[a].out, mean = O[a + 1].out, sq = O[a + 2].out, rs = O[a + 5].out;
+  const int g = O[a + 6].out, xm = O[a + 7].out, mm = O[a + 8].out, bb = O[a + 9].out;
+  if (O[a + 1].in[0] != x || O[a + 3].in[0] != sq || O[a + 5].in[0] != O[a + 4].out) return false;
+  if (O[a + 2].nin != 2 || !Reads(a + 2, x) || !Reads(a + 2, mean)) return false;
+  if (O[a + 4].nin != 2 || (O[a + 4].in[0] != O[a + 3].out && O[a + 4].in[1] != O[a + 3].out)) return false;
+  if (O[a + 6].in[0] != rs || !T[O[a + 6].in[1]].is_const) return false;
+  if (O[a + 7].in[0] != x || O[a + 7].in[1] != g) return false;
+  if (O[a + 8].in[0] != mean || O[a + 8].in[1] != g) return false;
+  if (!T[O[a + 9].in[0]].is_const || O[a + 9].in[1] != mm) return false;
+  if (O[a + 10].in[0] != xm || O[a + 10].in[1] != bb) return false;
+  const int rx[3] = {a + 1, a + 2, a + 7}, rm[2] = {a + 2, a + 8}, rq[1] = {a + 3};
+  const int rg[2] = {a + 7, a + 8}, ro[1] = {a + 10}, rb[1] = {a + 9};
+  if (!OnlyReaders(x, rx, 3) || !OnlyReaders(mean, rm, 2) || !OnlyReaders(sq, rq, 1) ||
+      !OnlyReaders(g, rg, 2) || !OnlyReaders(xm, ro, 1) || !OnlyReaders(mm, rb, 1) ||
+      !OnlyReaders(bb, ro, 1))
+    return false;
+  const int C = T[x].D[T[x].rank - 1];
+  const int tg = O[a + 6].in[1], tb = O[a + 9].in[0];
+  if (T[tg].rank != 1 || T[tg].D[0] != C || T[tb].rank != 1 || T[tb].D[0] != C) return false;
+  if (!T[tg].int8 || !T[tb].int8 || !T[rs].int8 || !T[mean].int8) return false;
+  for (int k = 6; k <= 10; ++k)
+    if (!g_nodes[a + k].node.user_data) return false;
+  return true;
+}
+// Can the chain run on the NPU in this inference?
+bool LnStart(int a) {
+  if (!NPU_LN_FUSE || a < g_fin_at) return false;
+  if (g_ln_ok[a] == 0) g_ln_ok[a] = LnStatic(a) ? 1 : 2;
+  if (g_ln_ok[a] != 1) return false;
+  for (int k = 0; k <= 10; ++k)
+    if (dead[a + k] || cmul[a + k] || skipv[a + k]) return false;
+  if (!LnArgs(a, &g_lnb)) return false;
+  const fastops::LnTailArgs& r = g_lnb.args;
+  const int64_t n = (int64_t)r.rows * r.C;
+  // every op of the chain sees the same rows (the MEANs: rows sums of n / C)
+  if (Numel(a + 2, kSlots) != n || Numel(a + 10, kSlots) != n || Numel(a + 1, kSlots) != r.rows ||
+      Numel(a + 3, kSlots) != r.rows || Numel(a + 5, kSlots) != r.rows || Numel(a + 3, 0) != n)
+    return false;
+  if (r.C < 8 || r.rows > 256) return false;   // the row sums (VecRowSums) must apply
+  return fastops::LnTailOk(r);
+}
+
 // ---- kernel wrappers ----
 constexpr int kNumWrapped = 11;
 const BuiltinOperator kWrappedOps[kNumWrapped] = {
@@ -957,6 +1106,79 @@ TfLiteStatus (*g_orig_prep[kNumWrapped])(TfLiteContext*, TfLiteNode*);
 
 template <int K>
 TfLiteStatus RunOp(int i, TfLiteContext* ctx, TfLiteNode* node);
+
+template <int K>
+TfLiteStatus RunOp(int i, TfLiteContext* ctx, TfLiteNode* node);
+// The LayerNorm chain's ops (see LnStart). Returns true if it ran op i.
+template <int K>
+bool LnStep(int i, TfLiteContext* ctx, TfLiteNode* node, TfLiteStatus* st) {
+  fastops::VecState& vs = fastops::VecSt();
+  if (g_ln_a >= 0 && g_ln_inf == g_stats.inferences && i > g_ln_a && i <= g_ln_a + 10) {
+    const int k = i - g_ln_a;
+    if (k == 2) {   // SQUARED_DIFFERENCE: x from B_mem, row sums only
+      vs.mode = fastops::kVecUseB;
+      *st = RunOp<K>(i, ctx, node);
+      vs.mode = fastops::kVecNormal;
+      if (!vs.ran) abort();
+      return true;
+    }
+    if (k >= 6 && k <= 9) {   // done by the tail at k == 10
+#if FASTOPS_VERIFY
+      if (k == 6) {   // rs and mean may be overwritten by a+6..a+9 here (not on the board)
+        memcpy(g_ln_rs, g_evals[O[i - 1].out].data.data, g_lnb.args.rows);
+        memcpy(g_ln_mean, g_evals[O[i - 5].out].data.data, g_lnb.args.rows);
+      }
+      *st = RunOp<K>(i, ctx, node);   // host check: run them; the result is compared at k == 10
+#else
+      *st = kTfLiteOk;
+#endif
+      return true;
+    }
+    if (k == 10) {
+      g_ln_a = -1;
+      if (!LnArgs(i - 10, &g_lnb)) abort();
+#if FASTOPS_VERIFY
+      // ops a+6..a+9 ran for real and used B_mem: put x back (the board skips them).
+      // x's tensor may be reused by then, so load the copy taken at op a.
+      npu_hw::op(NPU_LOAD_X, (uintptr_t)g_ln_x, (uintptr_t)(vs.kept_n / 4) | 0x80000000u);
+      vs.kept_valid = true;
+      alignas(4) static int8_t fused[65536];
+      int8_t* const dst = g_lnb.args.out;
+      g_lnb.args.out = fused;
+      g_lnb.args.rs = g_ln_rs;
+      g_lnb.args.mean = g_ln_mean;
+      fastops::LnTail(g_lnb.args);
+      *st = RunOp<K>(i, ctx, node);
+      const size_t n = (size_t)g_lnb.args.rows * g_lnb.args.C;
+      if (memcmp(fused, dst, n) != 0) {
+        fprintf(stderr, "LayerNorm chain mismatch at op %d\n", i);
+        abort();
+      }
+      ++g_stats.ln_checked;
+#else
+      fastops::LnTail(g_lnb.args);
+      *st = kTfLiteOk;
+#endif
+      ++g_stats.ln_fused;
+      return true;
+    }
+    return false;   // the MEANs, ADD(eps), RSQRT run as usual
+  }
+  if (O[i].code == BuiltinOperator_ADD && LnStart(i)) {
+    vs.mode = fastops::kVecKeep;
+    *st = RunOp<K>(i, ctx, node);
+    vs.mode = fastops::kVecNormal;
+    if (vs.ran) {
+      g_ln_a = i;
+      g_ln_inf = g_stats.inferences;
+#if FASTOPS_VERIFY
+      memcpy(g_ln_x, vs.kept, vs.kept_n);
+#endif
+    }
+    return true;
+  }
+  return false;
+}
 
 template <int K>
 TfLiteStatus WrappedImpl(TfLiteContext* ctx, TfLiteNode* node) {
@@ -1012,6 +1234,10 @@ TfLiteStatus WrappedImpl(TfLiteContext* ctx, TfLiteNode* node) {
     l.n = g_f2_n;
     l.pending = true;
     return s;
+  }
+  if (i >= 0 && NPU_LN_FUSE) {
+    TfLiteStatus st;
+    if (LnStep<K>(i, ctx, node, &st)) return st;
   }
   return RunOp<K>(i, ctx, node);
 }

@@ -38,8 +38,14 @@
 //                       rs1[15:12] = 2 → 參數 rs1[2:0]：0 mult、1 shift、2 out_off、3 act_min、4 act_max、5 row_en
 //                       rs1[15:12] = 3 → vt1[rs1[7:0]] = rs2（VEC 的 a 表）
 //                       rs1[15:12] = 4 → vt2[rs1[7:0]] = rs2（VEC 的 b 表）
-//                       rs1[15:12] = 5 → VEC 參數 rs1[2:0]：0 種類（0 加、1 減、2 乘、3 差的平方）、1 Ha、2 Pa、3 Hb、4 Pb、
-//                                        5 列長 R（0 = 不算列總和）
+//                       rs1[15:12] = 5 → VEC parameter rs1[2:0]: 0 kind (0 add, 1 sub, 2 mul, 3 squared diff, 4 LayerNorm tail), 1 Ha, 2 Pa,
+//                                        3 Hb, 4 Pb, 5 row length R (0 = no row sums),
+//                                        6 mode rs2[0] = no-FIFO (results skip the FIFO; the engine stops after N elements),
+//                                               rs2[1] = keep (result words go to B_mem[0..] in order; needs no-FIFO), 7 N
+//                       rs1[15:12] = 6 → LayerNorm parameter rs1[4:0] (see ⑥)
+//                       rs1[15:12] = 7 → lnT[rs1[7:0]] = rs2 (table of the SUB's second input in ⑥)
+//                       rs1[15:12] = 8 → lnC[rs1[8:0]] = rs2 (per-column constant in ⑥)
+//                       rs1[15:12] = 9 → lnR[rs1[7:0]] = rs2[15:0] (per-row {rsqrt, mean} in ⑥)
 //   funct3 = 7  VEC   ：rs1[1:0] = 0 → START：從第 0 個元素開始，引擎每拍算一個元素，結果放進 16 個 word 的 FIFO
 //                       rs1[1:0] = 1 → READ ：從 FIFO 拿下 4 個結果（4 個 int8，第一個在 [7:0]）
 //                       rs1[1:0] = 2 → STOP ：停下引擎、等管線清空（之後才能用其他指令）
@@ -320,24 +326,30 @@ module NPU (
     wire w_we = M_AXI_RVALID && M_AXI_RREADY && !to_X;
 
     // ===================== ④ VEC：逐元素運算 =====================
-    reg [1:0]  v_kind;                  // 0 加、1 減、2 乘、3 差的平方
+    reg [2:0]  v_kind;                  // 0 add, 1 sub, 2 mul, 3 squared diff, 4 LayerNorm tail
     reg [16:0] v_Ha, v_Pa, v_Hb, v_Pb;  // 第 e 個元素：a 用 (e/Ha)%Pa、b 用 (e/Hb)%Pb
     reg [16:0] v_ha, v_hb, v_pb;        // 位址產生器：hold 計數、目前索引
     reg [17:0] v_pa;                    // 18 位元：X_mem 的位址要用完整的 [17:2]（不能有固定 0 的位元，
                                         //   否則串接的 BRAM 的 ADDR15 會接到常數，Vivado DRC REQP-1962）
     reg        v_active;                // 引擎在跑（START 之後、STOP 之前）
     reg [1:0]  v_cnt;                   // 下一個送出的元素在 word 裡的第幾個 byte
-    reg [31:0] vfifo [0:15];            // 算好的結果（每格 4 個 int8）
-    reg [3:0]  vf_wr, vf_rd;
-    reg [4:0]  vf_cnt;
-    // 還能送新元素嗎：FIFO 用了不到 12 格（管線裡最多再 3 個 word 在路上）
+    reg [31:0] vfifo [0:31];            // finished results (4 int8 per entry)
+    reg [4:0]  vf_wr, vf_rd;
+    reg [5:0]  vf_cnt;
+    reg        v_nof;                   // no-FIFO: results skip the FIFO, stop after v_n elements
+    reg        v_keep;                  // result words are written to B_mem in order
+    reg [16:0] v_n, v_ecnt;             // no-FIFO element count, elements issued
+    reg [13:0] v_kw;                    // keep: next B_mem word to write
+    reg [7:0]  v_lr;                    // LayerNorm: row of the issued element (+1 each time a wraps)
+    wire       v_ln   = (v_kind == 3'd4);
+    // May a new element issue: FIFO below 28 entries (at most 4 more words in the pipeline;
+    // the LayerNorm tail pipeline has 28 stages -> at most 8 words, so below 22 entries)
     // a 還在載（非同步 LOAD_X）：這拍要讀的 word（run_xa）至少早兩拍已經寫進 X_mem 才送
     wire       a_ldg  = ld_busy && to_X && !to_B;
-    wire       v_go   = v_active && (vf_cnt < 5'd12) &&
+    wire       v_go   = v_active && (v_nof || (vf_cnt < (v_ln ? 6'd22 : 6'd28))) &&
                         (!a_ldg || ({1'b0, run_xa} + 17'd2 <= {1'b0, x_widx}));
-    // QSTART：從送出到推進 FIFO 要 6 拍 → 最多 6 個 word 在路上，FIFO 少於 10 格才送（9 + 6 ≤ 16）
-    // （VEC：最多 10 個元素在管線 + 3 個在組 word → 4 個 word，11 + 4 ≤ 16）
-    wire       q_go   = q_active && (vf_cnt < 5'd10);
+    // QSTART: 6 cycles from issue to FIFO -> at most 6 words in flight, issue only below 26 entries (25 + 6 <= 32)
+    wire       q_go   = q_active && (vf_cnt < 6'd26);
 
     // 列總和：每 R 個結果（int8）加成一列，存進 rsum_mem（給 MEAN 用，省掉再讀一次輸出）
     reg [16:0] v_rlen;                  // R（0 = 不算）
@@ -358,6 +370,8 @@ module NPU (
 
     // 管線標籤：1 送出 → 2 資料到 → 3 查表 → 4 組合 → 5 s → 6 左移 → 7 乘 → 8 管線 → 9 RDBP → 10 clamp
     reg        vv1, vv2, vv3, vv4, vv5, vv6, vv7, vv8, vv9;
+    reg [19:0] lnv;                     // LayerNorm pipeline valid bits: lnv[k] = stage k + 2
+    reg [39:0] lnj;                     // same, byte index of the element in its word (2 bits per stage)
     reg [1:0]  vj1, vj2, vj3, vj4, vj5, vj6, vj7, vj8, vj9;
     reg [1:0]  vsa1, vsa2, vsb1, vsb2;  // word 裡的第幾個 byte
     reg signed [31:0] vta, vtb, vd, vpm, vs, va2, vr;
@@ -389,7 +403,6 @@ module NPU (
         xl2 <= xl1;
         xh2 <= xh1;
         xr2 <= xs1 ? xh1 : xl1;
-        if (b_we) B_mem[x_widx[13:0]] <= M_AXI_RDATA;
         br1 <= B_mem[v_pb[15:2]];
         br2 <= br1;
     end
@@ -400,8 +413,9 @@ module NPU (
     wire       q_push = qv5;
     wire       s_push;            // SMX pass B（下面定義）
     wire [31:0] s_word;
-    wire       v_push = (vv9 && (vj9 == 2'd3)) || q_push || s_push;
-    wire       v_pop  = (state == S_VPOP) && (vf_cnt != 5'd0);
+    wire       v_wdone = vv9 && (vj9 == 2'd3);    // VEC: all 4 results of a word are ready
+    wire       v_push = (v_wdone && !v_nof) || q_push || s_push;
+    wire       v_pop  = (state == S_VPOP) && (vf_cnt != 6'd0);
     // QSTART 最後一級：+ out_off、clamp、打包 4 個
     reg [31:0] q_word;
     integer qk;
@@ -416,6 +430,16 @@ module NPU (
         end
     end
     always @(posedge clk) if (v_push) vfifo[vf_wr] <= q_push ? q_word : s_push ? s_word : {v_o[7:0], vres[23:0]};
+    // B_mem write: loader (LOAD_X rs2[31]) or VEC results in keep mode; address / data / enable are registered first
+    reg        bw_en;
+    reg [13:0] bw_addr;
+    reg [31:0] bw_data;
+    always @(posedge clk) begin
+        bw_en   <= b_we || (v_wdone && v_keep);
+        bw_addr <= b_we ? x_widx[13:0] : v_kw;
+        bw_data <= b_we ? M_AXI_RDATA : {v_o[7:0], vres[23:0]};
+        if (bw_en) B_mem[bw_addr] <= bw_data;
+    end
 
     wire signed [7:0] v_a = xr2[{vsa2, 3'b000} +: 8];
     wire signed [7:0] v_b = br2[{vsb2, 3'b000} +: 8];
@@ -429,14 +453,14 @@ module NPU (
 
     // 資料管線（和 RUN 一樣：標籤跟著資料走）
     always @(posedge clk) begin
-        // 3：查表
-        vta <= vt1[v_a + 8'd128];
-        vtb <= vt2[v_b + 8'd128];
-        // 4：組合
-        vd  <= (v_kind == 2'd0) ? vta + vtb : vta - vtb;
+        // 3: table lookup (LayerNorm: xm, bb of ⑥, after stage 21 of ⑥)
+        vta <= vt1[(v_ln ? ln_xm21 : v_a) + 8'd128];
+        vtb <= vt2[(v_ln ? ln_b21 : v_b) + 8'd128];
+        // 4: combine (the LayerNorm ends with an ADD)
+        vd  <= (v_kind == 3'd0 || v_kind == 3'd4) ? vta + vtb : vta - vtb;
         vpm <= vta * vtb;
         // 5：s
-        vs  <= (v_kind == 2'd2) ? vpm : (v_kind == 2'd3) ? vd * vd : vd;
+        vs  <= (v_kind == 3'd2) ? vpm : (v_kind == 3'd3) ? vd * vd : vd;
         // 6～9：MBQM（和 READ_Q 相同的公式）
         va2 <= vs <<< q_left;
         vp  <= va2 * q_mult;
@@ -450,6 +474,108 @@ module NPU (
                   (((h & q_mask) > ((q_mask >> 1) + {31'd0, h[31]})) ? 32'sd1 : 32'sd0);
         end
     end
+
+
+    // ===================== ⑥ LayerNorm tail (VEC kind 4) =====================
+    // The last 5 ops of the TFLM LayerNorm, per element; each value is requantized to int8 as its op does (bit exact):
+    //   g   = MUL(rs[r], gamma[c])        rs: one per row (lnR); gamma: stream a (X_mem, Ha = 1, Pa = columns)
+    //   xm  = MUL(x, g)                   x: stream b (B_mem)
+    //   mm  = MUL(mean[r], g)             mean: one per row (lnR)
+    //   bb  = SUB(beta[c], mm) = clamp(MBQM(lnC[c] - lnT[mm]) + off)   lnC[c]: beta[c] scaled by the CPU
+    //   out = ADD(xm, bb)                 uses vt1 / vt2 and the normal VEC output requant (stage 3 on)
+    // MUL: clamp(MBQM((u + ou) * (v + ov)) + off), right shift only (the CPU checks shift <= 0). r = row (v_lr), c = index into a.
+    // Pipeline: 1 issue -> 2 data, lnR -> 3 g product -> 8 g -> 9 xm, mm products -> 14 xm, mm -> 15 lnT, lnC lookup -> 16 subtract -> 21 bb
+    reg        [15:0] lnR [0:255];
+    reg signed [31:0] lnC [0:511];
+    reg signed [31:0] lnT [0:255];
+    // Parameters (SET 6, rs1[4:0]): g 0-6, xm 8-14, mm 16-22 (mult, shift, off, min, max, ou, ov), bb 24-28 (mult, shift, off, min, max)
+    reg signed [31:0] lg_m, lx_m, lm_m, lb_m;
+    reg        [4:0]  lg_r, lx_r, lm_r, lb_l, lb_r;
+    reg signed [31:0] lg_off, lg_min, lg_max, lx_off, lx_min, lx_max, lm_off, lm_min, lm_max, lb_off, lb_min, lb_max;
+    reg signed [8:0]  lg_oa, lg_ob, lx_oa, lx_ob, lm_oa, lm_ob;
+    wire ln_set = npu_cmd && (funct3_i[2:0] == F3_SET);
+    always @(posedge clk) begin
+        if (ln_set && rs1_i[15:12] == 4'd7) lnT[rs1_i[7:0]] <= rs2_i;
+        if (ln_set && rs1_i[15:12] == 4'd8) lnC[rs1_i[8:0]] <= rs2_i;
+        if (ln_set && rs1_i[15:12] == 4'd9) lnR[rs1_i[7:0]] <= rs2_i[15:0];
+        if (ln_set && rs1_i[15:12] == 4'd6)
+            case (rs1_i[4:0])
+                5'd0:  lg_m <= rs2_i;
+                5'd1:  lg_r <= 5'd0 - rs2_i[4:0];
+                5'd2:  lg_off <= rs2_i;
+                5'd3:  lg_min <= rs2_i;
+                5'd4:  lg_max <= rs2_i;
+                5'd5:  lg_oa <= rs2_i[8:0];
+                5'd6:  lg_ob <= rs2_i[8:0];
+                5'd8:  lx_m <= rs2_i;
+                5'd9:  lx_r <= 5'd0 - rs2_i[4:0];
+                5'd10: lx_off <= rs2_i;
+                5'd11: lx_min <= rs2_i;
+                5'd12: lx_max <= rs2_i;
+                5'd13: lx_oa <= rs2_i[8:0];
+                5'd14: lx_ob <= rs2_i[8:0];
+                5'd16: lm_m <= rs2_i;
+                5'd17: lm_r <= 5'd0 - rs2_i[4:0];
+                5'd18: lm_off <= rs2_i;
+                5'd19: lm_min <= rs2_i;
+                5'd20: lm_max <= rs2_i;
+                5'd21: lm_oa <= rs2_i[8:0];
+                5'd22: lm_ob <= rs2_i[8:0];
+                5'd24: lb_m <= rs2_i;
+                5'd25: begin   // shift: positive = left, negative = right
+                    lb_l <= rs2_i[31] ? 5'd0 : rs2_i[4:0];
+                    lb_r <= rs2_i[31] ? (5'd0 - rs2_i[4:0]) : 5'd0;
+                end
+                5'd26: lb_off <= rs2_i;
+                5'd27: lb_min <= rs2_i;
+                5'd28: lb_max <= rs2_i;
+                default: ;
+            endcase
+    end
+
+    reg        [8:0]  ln_c1, ln_c2, ln_c3, ln_c4, ln_c5, ln_c6, ln_c7, ln_c8, ln_c9, ln_c10, ln_c11, ln_c12, ln_c13, ln_c14;
+    reg        [7:0]  ln_r1;
+    reg        [15:0] ln_q2;
+    reg signed [17:0] ln_gp3;
+    reg signed [7:0]  ln_x3, ln_x4, ln_x5, ln_x6, ln_x7, ln_x8;
+    reg signed [7:0]  ln_mn3, ln_mn4, ln_mn5, ln_mn6, ln_mn7, ln_mn8;
+    reg signed [19:0] ln_xp9, ln_mp9;
+    reg signed [7:0]  ln_xm15, ln_xm16, ln_xm17, ln_xm18, ln_xm19, ln_xm20, ln_xm21;
+    reg signed [31:0] ln_t15, ln_cb15, ln_d16;
+    wire signed [7:0] ln_g8, ln_xm14, ln_mm14, ln_b21;
+    always @(posedge clk) begin
+        if (v_go) begin ln_c1 <= v_pa[8:0]; ln_r1 <= v_lr; end
+        // 2
+        ln_q2 <= lnR[ln_r1];
+        ln_c2 <= ln_c1;
+        // 3: g product (rs + ou) * (gamma + ov)
+        ln_gp3 <= ($signed(ln_q2[15:8]) + lg_oa) * (v_a + lg_ob);
+        ln_x3  <= v_b;
+        ln_mn3 <= ln_q2[7:0];
+        ln_c3  <= ln_c2;
+        ln_x4 <= ln_x3;  ln_x5 <= ln_x4;  ln_x6 <= ln_x5;  ln_x7 <= ln_x6;  ln_x8 <= ln_x7;
+        ln_mn4 <= ln_mn3;  ln_mn5 <= ln_mn4;  ln_mn6 <= ln_mn5;  ln_mn7 <= ln_mn6;  ln_mn8 <= ln_mn7;
+        ln_c4 <= ln_c3;  ln_c5 <= ln_c4;  ln_c6 <= ln_c5;  ln_c7 <= ln_c6;  ln_c8 <= ln_c7;  ln_c9 <= ln_c8;
+        ln_c10 <= ln_c9;  ln_c11 <= ln_c10;  ln_c12 <= ln_c11;  ln_c13 <= ln_c12;  ln_c14 <= ln_c13;
+        // 9: xm, mm products
+        ln_xp9 <= (ln_x8 + lx_oa) * (ln_g8 + lx_ob);
+        ln_mp9 <= (ln_mn8 + lm_oa) * (ln_g8 + lm_ob);
+        // 15: lookup; 16: requant input of bb
+        ln_t15  <= lnT[ln_mm14 + 8'd128];
+        ln_cb15 <= lnC[ln_c14];
+        ln_xm15 <= ln_xm14;
+        ln_d16  <= ln_cb15 - ln_t15;
+        ln_xm16 <= ln_xm15;  ln_xm17 <= ln_xm16;  ln_xm18 <= ln_xm17;
+        ln_xm19 <= ln_xm18;  ln_xm20 <= ln_xm19;  ln_xm21 <= ln_xm20;
+    end
+    npu_rq #(.W(18), .LSH(0)) u_lng (.clk(clk), .s(ln_gp3), .mult(lg_m), .left(5'd0), .right(lg_r),
+        .off(lg_off), .mn(lg_min), .mx(lg_max), .o(ln_g8));
+    npu_rq #(.W(20), .LSH(0)) u_lnx (.clk(clk), .s(ln_xp9), .mult(lx_m), .left(5'd0), .right(lx_r),
+        .off(lx_off), .mn(lx_min), .mx(lx_max), .o(ln_xm14));
+    npu_rq #(.W(20), .LSH(0)) u_lnm (.clk(clk), .s(ln_mp9), .mult(lm_m), .left(5'd0), .right(lm_r),
+        .off(lm_off), .mn(lm_min), .mx(lm_max), .o(ln_mm14));
+    npu_rq #(.W(32), .LSH(1)) u_lnb (.clk(clk), .s(ln_d16), .mult(lb_m), .left(lb_l), .right(lb_r),
+        .off(lb_off), .mn(lb_min), .mx(lb_max), .o(ln_b21));
 
     // ===================== ⑤ SMX：int8 softmax =====================
     // pass A（每列）：送 L 個元素找 max → 再送同樣 L 個元素，sum += accT[max - x] → 寫 max_mem、sum_mem
@@ -501,7 +627,7 @@ module NPU (
     reg [35:0] pm1_sp, pm2_sp;
 
     wire sm_cmd = npu_cmd && (funct3_i[2:0] == F3_SMX);
-    wire sb_go  = sb_active && (vf_cnt < 5'd12);   // 管線裡最多 7 個元素 + 3 個在組 word → 最多再 3 個 word
+    wire sb_go  = sb_active && (vf_cnt < 6'd28);   // at most 7 elements in the pipeline + 3 being packed -> at most 3 more words
 
     wire signed [7:0] sm_b  = xr2[{sas2, 3'b000} +: 8];          // pass A 的元素
     wire signed [7:0] sb_b  = xr2[{sbj2, 3'b000} +: 8];          // pass B 的元素（輸出位置 = 輸入位置）
@@ -667,12 +793,13 @@ module NPU (
             M_AXI_AWADDR <= 32'd0;  M_AXI_AWVALID <= 1'b0;
             M_AXI_WDATA  <= 32'd0;  M_AXI_WVALID  <= 1'b0;  M_AXI_WLAST <= 1'b0;
             to_X <= 1'b0;  to_B <= 1'b0;  rd_left <= 17'd0;  burst_beats <= 9'd0;
-            v_kind <= 2'd0;  v_Ha <= 17'd1;  v_Pa <= 17'd1;  v_Hb <= 17'd1;  v_Pb <= 17'd1;
+            v_kind <= 3'd0;  v_Ha <= 17'd1;  v_Pa <= 17'd1;  v_Hb <= 17'd1;  v_Pb <= 17'd1;
             v_ha <= 17'd0;  v_pa <= 18'd0;  v_hb <= 17'd0;  v_pb <= 17'd0;
-            v_active <= 1'b0;  v_cnt <= 2'd0;  vf_wr <= 4'd0;  vf_rd <= 4'd0;  vf_cnt <= 5'd0;
+            v_active <= 1'b0;  v_cnt <= 2'd0;  vf_wr <= 5'd0;  vf_rd <= 5'd0;  vf_cnt <= 6'd0;
+            v_nof <= 1'b0;  v_keep <= 1'b0;  v_n <= 17'd0;  v_ecnt <= 17'd0;  v_kw <= 14'd0;  v_lr <= 8'd0;
             v_rlen <= 17'd0;  v_rcnt <= 17'd0;  v_row <= 9'd0;  v_racc <= 32'sd0;  vv10 <= 1'b0;
             vv1 <= 1'b0; vv2 <= 1'b0; vv3 <= 1'b0; vv4 <= 1'b0; vv5 <= 1'b0;
-            vv6 <= 1'b0; vv7 <= 1'b0; vv8 <= 1'b0; vv9 <= 1'b0;
+            vv6 <= 1'b0; vv7 <= 1'b0; vv8 <= 1'b0; vv9 <= 1'b0;  lnv <= 20'd0;  lnj <= 40'd0;
             vj1 <= 2'd0; vj2 <= 2'd0; vj3 <= 2'd0; vj4 <= 2'd0; vj5 <= 2'd0;
             vj6 <= 2'd0; vj7 <= 2'd0; vj8 <= 2'd0; vj9 <= 2'd0;
             vsa1 <= 2'd0; vsa2 <= 2'd0; vsb1 <= 2'd0; vsb2 <= 2'd0;
@@ -713,7 +840,8 @@ module NPU (
             // VEC 管線標籤
             vv1  <= v_go;  vj1 <= v_cnt;  vsa1 <= v_pa[1:0];  vsb1 <= v_pb[1:0];
             vv2  <= vv1;  vj2 <= vj1;  vsa2 <= vsa1;  vsb2 <= vsb1;
-            vv3  <= vv2;  vj3 <= vj2;
+            lnv  <= {lnv[18:0], vv1 && v_ln};  lnj <= {lnj[37:0], vj1};
+            vv3  <= v_ln ? lnv[19] : vv2;  vj3 <= v_ln ? lnj[39:38] : vj2;
             vv4  <= vv3;  vj4 <= vj3;
             vv5  <= vv4;  vj5 <= vj4;
             vv6  <= vv5;  vj6 <= vj5;
@@ -731,6 +859,9 @@ module NPU (
                     v_pb <= (v_pb + 1'b1 == v_Pb) ? 17'd0 : v_pb + 1'b1;
                 end else v_hb <= v_hb + 1'b1;
                 v_cnt <= v_cnt + 1'b1;
+                v_ecnt <= v_ecnt + 1'b1;
+                if (v_nof && v_ecnt + 1'b1 == v_n) v_active <= 1'b0;   // last element issued
+                if (va_wrap && v_pa + 1'b1 == {1'b0, v_Pa}) v_lr <= v_lr + 1'b1;   // a wrapped = next row (LayerNorm)
             end
             if (vv9) vres[vj9*8 +: 8] <= v_o[7:0];
             // 列總和（第 10 級）
@@ -898,7 +1029,8 @@ module NPU (
 
             if (v_push) vf_wr <= vf_wr + 1'b1;
             if (v_pop)  vf_rd <= vf_rd + 1'b1;
-            vf_cnt <= vf_cnt + (v_push ? 5'd1 : 5'd0) - (v_pop ? 5'd1 : 5'd0);
+            vf_cnt <= vf_cnt + (v_push ? 6'd1 : 6'd0) - (v_pop ? 6'd1 : 6'd0);
+            if (v_wdone && v_keep) v_kw <= v_kw + 1'b1;
 
             case (state)
                 S_IDLE: if (npu_cmd) begin
@@ -947,7 +1079,7 @@ module NPU (
                             q_m      <= 9'd0;
                             q_g      <= 3'd0;
                             rc_m     <= 9'd0;
-                            vf_wr    <= 4'd0;  vf_rd <= 4'd0;  vf_cnt <= 5'd0;
+                            vf_wr    <= 5'd0;  vf_rd <= 5'd0;  vf_cnt <= 6'd0;
                             q_active <= (rs1_i[8:0] != 9'd0) && (rs2_i[2:0] != 3'd0);
                             state    <= S_DONE;
                         end
@@ -968,12 +1100,14 @@ module NPU (
                             end
                             if (rs1_i[15:12] == 4'd5) begin
                                 case (rs1_i[2:0])
-                                    3'd0: v_kind <= rs2_i[1:0];
+                                    3'd0: v_kind <= rs2_i[2:0];
                                     3'd1: v_Ha   <= rs2_i[16:0];
                                     3'd2: v_Pa   <= rs2_i[16:0];
                                     3'd3: v_Hb   <= rs2_i[16:0];
                                     3'd4: v_Pb   <= rs2_i[16:0];
-                                    default: v_rlen <= rs2_i[16:0];
+                                    3'd5: v_rlen <= rs2_i[16:0];
+                                    3'd6: begin v_nof <= rs2_i[0]; v_keep <= rs2_i[1]; end
+                                    default: v_n <= rs2_i[16:0];
                                 endcase
                             end
                             state <= S_DONE;   // row、vt1、vt2 的寫入在 row_we / vt_we
@@ -984,9 +1118,10 @@ module NPU (
                                     v_ha <= 17'd0;  v_pa <= 18'd0;  v_hb <= 17'd0;  v_pb <= 17'd0;
                                     run_xa <= 16'd0;   // 第 0 個元素的 word
                                     v_cnt  <= 2'd0;
-                                    vf_wr  <= 4'd0;  vf_rd <= 4'd0;  vf_cnt <= 5'd0;
-                                    v_active <= 1'b1;
+                                    vf_wr  <= 5'd0;  vf_rd <= 5'd0;  vf_cnt <= 6'd0;
+                                    v_active <= !(v_nof && v_n == 17'd0);
                                     v_rcnt <= 17'd0;  v_row <= 9'd0;  v_racc <= 32'sd0;
+                                    v_ecnt <= 17'd0;  v_kw <= 14'd0;  v_lr <= 8'd0;
                                     state  <= S_DONE;
                                 end
                                 2'd1: state <= S_VPOP;   // READ
@@ -994,8 +1129,8 @@ module NPU (
                                     NPU_out <= rsum_mem[rs2_i[7:0]];
                                     state   <= S_DONE;
                                 end
-                                default: begin           // STOP
-                                    v_active <= 1'b0;
+                                default: begin           // STOP (no-FIFO: wait until the engine issued N elements)
+                                    v_active <= v_active && v_nof;
                                     q_active <= 1'b0;
                                     sa_active <= 1'b0;
                                     sb_active <= 1'b0;
@@ -1022,7 +1157,7 @@ module NPU (
                                 4'd4: begin   // START_B
                                     sm_ba     <= 17'd0;  sm_c <= 9'd0;  sm_r <= 11'd0;
                                     run_xa    <= 16'd0;
-                                    vf_wr     <= 4'd0;  vf_rd <= 4'd0;  vf_cnt <= 5'd0;
+                                    vf_wr     <= 5'd0;  vf_rd <= 5'd0;  vf_cnt <= 6'd0;
                                     sb_active <= (sm_L != 9'd0) && (sm_rows != 11'd0);
                                     state     <= S_DONE;
                                 end
@@ -1047,7 +1182,7 @@ module NPU (
 
                 // ===== VEC READ：FIFO 有東西就拿一格 =====
                 S_VPOP: begin
-                    if (vf_cnt != 5'd0) begin
+                    if (vf_cnt != 6'd0) begin
                         NPU_out  <= vfifo[vf_rd];
                         NPU_done <= 1'b1;
                         state    <= S_IDLE;
@@ -1056,7 +1191,7 @@ module NPU (
 
                 // ===== VEC STOP：等管線裡的元素都走完 =====
                 S_VDRAIN: begin
-                    if (!(vv1 | vv2 | vv3 | vv4 | vv5 | vv6 | vv7 | vv8 | vv9 | vv10 |
+                    if (!v_active && !(vv1 | vv2 | vv3 | vv4 | vv5 | vv6 | vv7 | vv8 | vv9 | vv10 | (|lnv) |
                           qv1 | qv2 | qv3 | qv4 | qv5 |
                           sav1 | sav2 | sav3 | sav4 | sav5 |
                           sbv1 | sbv2 | sbv3 | sbv4 | sbv5 | sbv6 | sbv7)) state <= S_DONE;
@@ -1120,4 +1255,44 @@ module npu_dsp_pair (
         p1   <= m1 + p0;             // DSP 1：PCIN
     end
     assign p = p1;
+endmodule
+
+
+// ===================== requant：clamp(MBQM(s, mult, shift) + off, mn, mx) =====================
+// Same arithmetic as VEC / READ_Q (gemmlowp double rounding, bit exact with TFLM). LSH = 0: no left shift (s stays W bits, smaller multiply).
+// Result 5 cycles after input: 1 left shift -> 2 multiply -> 3 multiply pipe -> 4 RoundingDivideByPOT -> 5 + off, clamp
+module npu_rq #(parameter W = 20, parameter LSH = 0) (
+    input                    clk,
+    input  signed [W-1:0]    s,
+    input  signed [31:0]     mult,
+    input         [4:0]      left,
+    input         [4:0]      right,
+    input  signed [31:0]     off,
+    input  signed [31:0]     mn,
+    input  signed [31:0]     mx,
+    output reg signed [7:0]  o
+);
+    localparam AW = LSH ? 32 : W;
+    reg signed [AW-1:0]    a;
+    reg signed [AW+31:0]   p, p2;
+    reg signed [31:0]      r;
+    wire [31:0] mask = (32'd1 << right) - 32'd1;
+    always @(posedge clk) begin
+        if (LSH) a <= s <<< left;
+        else     a <= s;
+        p  <= a * mult;
+        p2 <= p;
+        begin : rdbp
+            reg signed [63:0] t;
+            reg signed [31:0] h;
+            t = p2 + 64'sd1073741824;
+            h = t[62:31];
+            r <= (h >>> right) + (((h & mask) > ((mask >> 1) + {31'd0, h[31]})) ? 32'sd1 : 32'sd0);
+        end
+        begin : clampo
+            reg signed [31:0] v;
+            v = r + off;
+            o <= (v < mn) ? mn[7:0] : ((v > mx) ? mx[7:0] : v[7:0]);
+        end
+    end
 endmodule

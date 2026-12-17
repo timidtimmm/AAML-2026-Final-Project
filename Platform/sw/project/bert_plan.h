@@ -53,6 +53,7 @@ struct Stats {
   int prepared;  // 1: the plan was set up in Prepare (NPU_PLAN_IN_PREPARE)
   int fc_tr, fc_tr_checked;   // FC -> TRANSPOSE fusions (host check builds: compared)
   int bmm_tr, bmm_tr_checked;   // BATCH_MATMUL -> TRANSPOSE fusions
+  int ln_fused, ln_checked;     // LayerNorm chains on the NPU (host check builds: compared)
 };
 const Stats& GetStats();
 
@@ -92,6 +93,11 @@ const int8_t* FusedKeep();   // host check builds: copy of what the FC wrote
 // TRANSPOSE's result [1, M, H, D]: base + m * row_stride + n. The TRANSPOSE
 // then only records a deferred copy (fastops::LazyCopy) of that buffer.
 // Call BmmTransposedHead() after each head written this way.
+// The residual ADD + LayerNorm on the NPU without writing x (fast_ops.h
+// VecState, LnTail): 0 = run the ops one by one.
+#ifndef NPU_LN_FUSE
+#define NPU_LN_FUSE 1
+#endif
 #ifndef NPU_BMM_TRANSPOSE
 #define NPU_BMM_TRANSPOSE 1
 #endif
