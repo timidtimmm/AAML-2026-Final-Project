@@ -116,6 +116,7 @@ int main(int argc, char** argv) {
   const char* prof_func = getenv("SIM_PROF_FUNC");
   std::map<uint32_t, uint64_t> prof_pc;
   bool prof_on = false;
+  uint64_t npu_beats = 0, npu_busy = 0;
   size_t prof_scan = 0;
   Verilated::commandArgs(argc, argv);
   Vsim_top* t = new Vsim_top;
@@ -302,6 +303,10 @@ int main(int argc, char** argv) {
         prof_on = true;
         prof_scan = tx.size();
       }
+      if (prof_on) {   // NPU AXI read activity during the profiled inference
+        if (n_r) ++npu_beats;
+        if (nr.busy) ++npu_busy;
+      }
       if (prof_on && (cyc & 15) == 0 && last_pc) {
         auto it = std::upper_bound(syms.begin(), syms.end(), std::make_pair(last_pc, std::string("\xff")));
         const std::string& fn = it == syms.begin() ? std::string("?") : std::prev(it)->second;
@@ -314,6 +319,7 @@ int main(int argc, char** argv) {
         for (auto& kv : prof) { v.push_back({kv.second, kv.first}); total += kv.second; }
         std::sort(v.rbegin(), v.rend());
         fprintf(stderr, "\n[sim] ==== profile: %.1fM cycles ====\n", total / 1e6);
+        fprintf(stderr, "[sim] NPU read: %.2fM beats, burst outstanding %.2fM cycles\n", npu_beats / 1e6, npu_busy / 1e6);
         for (size_t k = 0; k < v.size() && k < 45; ++k)
           fprintf(stderr, "%7.2fM %5.1f%%  %s\n", v[k].first / 1e6, 100.0 * v[k].first / total,
                   v[k].second.c_str());

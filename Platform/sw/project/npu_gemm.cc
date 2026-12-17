@@ -23,6 +23,13 @@ extern "C" const int g_model_len __attribute__((weak));
 #define NPU_HW_ROWSUM 1
 #endif
 
+// 1: LOAD_W of tile t+2 is issued right after RUN(t+1), so it overlaps the
+// computation of tile t+1 and the readback of tile t; 0: LOAD_W(t+1) is
+// issued just before RUN(t+1).
+#ifndef NPU_W_PREFETCH
+#define NPU_W_PREFETCH 1
+#endif
+
 namespace {
 
 constexpr int kLanes = 16;
@@ -214,20 +221,38 @@ static bool npu_gemm_impl(const int8_t* W, int N, const int8_t* X, int M, int K,
     const bool pairable = NPU_CBO_ZERO && (oD % 32) == 0 && (ors % 32) == 0 &&
                           mc <= kMaxRows && (((uintptr_t)obase) & 15) == 0;
     bool pending_half = false;
-    auto issue = [&](int t) {
+    auto load_w = [&](int t) {
       const int n0 = t * kLanes;
       const int nl = (N - n0 < kLanes) ? N - n0 : kLanes;
       const uint32_t b = (uint32_t)(t & 1);
       npu(NPU_LOAD_W, (uintptr_t)(Wp + (size_t)n0 * Kp),
           ((uintptr_t)nl << 16) | Kw | (b << 24));
+    };
+    auto run = [&](int t) {
+      const uint32_t b = (uint32_t)(t & 1);
       npu(NPU_RUN, (uintptr_t)mc | (ones << 16) | (b << 18) | (b << 19), Kw);
     };
-    issue(0);
+#if NPU_W_PREFETCH
+    // W of tile t+2 is loaded while tile t+1 runs and tile t is read back:
+    // its bank is free as soon as RUN(t) is done, which is when RUN(t+1) is
+    // accepted.
+    load_w(0);
+    run(0);
+    if (tiles > 1) load_w(1);
+#else
+    load_w(0);
+    run(0);
+#endif
     for (int t = 0; t < tiles; ++t) {
       const int n0 = t * kLanes;
       const int nl = (N - n0 < kLanes) ? N - n0 : kLanes;
       const uint32_t bank = (uint32_t)(t & 1) << 9;
-      if (t + 1 < tiles) issue(t + 1);   // waits for RUN(t) to finish, then RUN(t+1) starts
+#if NPU_W_PREFETCH
+      if (t + 1 < tiles) run(t + 1);      // waits for RUN(t) to finish
+      if (t + 2 < tiles) load_w(t + 2);   // into the bank RUN(t) used
+#else
+      if (t + 1 < tiles) { load_w(t + 1); run(t + 1); }   // waits for RUN(t) to finish
+#endif
 
       // per output channel: bias + x_off * sum_k W[n][k] + K * w_off * x_off
       for (int l = 0; l < nl; ++l) {
