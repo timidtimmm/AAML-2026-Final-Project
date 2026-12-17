@@ -1147,13 +1147,41 @@ struct MeanTable {
   int nq;              // reachable outputs
   int32_t lo[256];     // smallest sum giving out[k], increasing
   int8_t out[256];
-  int Lookup(int32_t s) const {   // largest k with lo[k] <= s
+  // Buckets of 2^bshift sums starting at base = lo[1] (the first step) and
+  // covering up to lo[nq - 1]: bk[b] is the largest k with lo[k] <= the
+  // first sum of bucket b. Lookup steps forward from there.
+  static constexpr int kBuckets = 1024;
+  int bshift;
+  int32_t base;
+  uint32_t span;       // sums base .. base + span are covered
+  uint8_t bk[kBuckets];
+  int Search(int32_t s) const {   // largest k with lo[k] <= s
     int a = 0, b = nq - 1;
     while (a < b) {
       const int m = (a + b + 1) >> 1;
       if (lo[m] <= s) a = m; else b = m - 1;
     }
     return out[a];
+  }
+  void BuildBuckets() {
+    base = nq > 1 ? lo[1] : lo[0];
+    span = (uint32_t)(lo[nq - 1] - base);
+    bshift = 0;
+    while ((span >> bshift) >= (uint32_t)kBuckets) ++bshift;
+    int k = 0;
+    for (int b = 0; b < kBuckets; ++b) {
+      const int64_t first = (int64_t)base + ((int64_t)b << bshift);
+      while (k + 1 < nq && lo[k + 1] <= first) ++k;
+      bk[b] = (uint8_t)k;
+    }
+  }
+  int Lookup(int32_t s) const {
+    if (s < base) return out[0];
+    const uint32_t d = (uint32_t)(s - base);
+    if (d > span) return out[nq - 1];
+    int k = bk[d >> bshift];
+    while (k + 1 < nq && lo[k + 1] <= s) ++k;
+    return out[k];
   }
 };
 inline int& MeanTablesUsed() {
@@ -1206,10 +1234,11 @@ inline void MeanPrepare(float scale, float bias, int32_t zp, int32_t n) {
     e.out[e.nq++] = (int8_t)q;
     from = a;
   }
+  e.BuildBuckets();
 #if FASTOPS_VERIFY
   // host check: every possible sum gives the float formula's value
   for (int32_t v = smin; v <= smax; ++v)
-    if (e.Lookup(v) != MeanOut(v, scale, bias, zp, n)) {
+    if (e.Lookup(v) != MeanOut(v, scale, bias, zp, n) || e.Search(v) != e.Lookup(v)) {
       fprintf(stderr, "MEAN thresholds wrong at sum %d\n", (int)v);
       abort();
     }
