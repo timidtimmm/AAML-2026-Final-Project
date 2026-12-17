@@ -51,6 +51,8 @@ struct Stats {
   int wrapped;   // kernels wrapped by Install()
   int entered;   // wrapped Evals seen (all inferences)
   int prepared;  // 1: the plan was set up in Prepare (NPU_PLAN_IN_PREPARE)
+  int fc_tr, fc_tr_checked;   // FC -> TRANSPOSE fusions (host check builds: compared)
+  int bmm_tr, bmm_tr_checked;   // BATCH_MATMUL -> TRANSPOSE fusions
 };
 const Stats& GetStats();
 
@@ -64,6 +66,35 @@ bool OutputFeedsGemv();
 int OutputIsGemvRhsVia(const void* out);
 // Index of the op running now (-1 if unknown).
 int CurrentOp();
+
+// FC -> RESHAPE -> TRANSPOSE(0, 2, 1, 3) fusion. For the op running now (a
+// FULLY_CONNECTED writing `out`, M x N): if its output only reaches such a
+// TRANSPOSE ([1, M, H, D] -> [1, H, M, D]), and nothing still needed lives in
+// that TRANSPOSE's output buffer, returns that buffer: the FC writes element
+// (m, n) to dst[(n / D) * hstride + m * D + n % D] instead, then calls
+// FcTransposedDone(), and the RESHAPE / TRANSPOSE of this inference are
+// skipped. nullptr: write `out` as usual.
+#ifndef NPU_FC_TRANSPOSE
+#define NPU_FC_TRANSPOSE 1
+#endif
+int8_t* FcWritesTransposed(const void* out, int M, int N, int* D, int* hstride);
+void FcTransposedDone(const int8_t* dst, size_t n);
+#if FASTOPS_VERIFY
+const int8_t* FusedKeep();   // host check builds: copy of what the FC wrote
+#endif
+
+// BATCH_MATMUL -> TRANSPOSE(0, 2, 1, 3) fusion. For the op running now (a
+// BATCH_MATMUL whose output [1, H, M, D] only feeds such a TRANSPOSE) and the
+// per-head GEMM writing `out` (M x N, N == D): where head h's element (m, n)
+// goes instead, so that the BATCH_MATMUL's own buffer already holds the
+// TRANSPOSE's result [1, M, H, D]: base + m * row_stride + n. The TRANSPOSE
+// then only records a deferred copy (fastops::LazyCopy) of that buffer.
+// Call BmmTransposedHead() after each head written this way.
+#ifndef NPU_BMM_TRANSPOSE
+#define NPU_BMM_TRANSPOSE 1
+#endif
+int8_t* BmmWritesTransposed(const void* out, int M, int N, int* row_stride);
+void BmmTransposedHead();
 
 }  // namespace bertplan
 

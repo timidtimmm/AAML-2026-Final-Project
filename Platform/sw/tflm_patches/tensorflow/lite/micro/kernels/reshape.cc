@@ -106,13 +106,32 @@ TfLiteStatus Eval(TfLiteContext* context, TfLiteNode* node) {
     // the source directly (fastops::LazyTake in TRANSPOSE / FULLY_CONNECTED;
     // every other patched kernel calls LazyFlush, which does the copy).
     if (NPU_LAZY_RESHAPE && input->type == kTfLiteInt8 && input_bytes >= 4096) {
-      fastops::LazyFlush();
+      fastops::LazyCopy& l = fastops::Lazy();
+      // the input itself may still be a deferred copy (a TRANSPOSE whose
+      // producer already wrote the transposed layout): pass its source on
+      const int8_t* src = reinterpret_cast<const int8_t*>(input->data.raw);
+      if (l.pending && l.dst == src && input_bytes <= l.n) {
+#if FASTOPS_VERIFY
+        // host check: the TRANSPOSE was run for real; its source must hold
+        // the same bytes. (The copy below may overwrite that source: the two
+        // are not live at the same time, so the planner may overlap them.)
+        if (memcmp(l.src, src, input_bytes) != 0) {
+          fprintf(stderr, "LAZY RESHAPE chain: source differs\n");
+          abort();
+        }
+#else
+        src = l.src;
+#endif
+        l.pending = false;
+        fastops::LazyTrFlush();
+      } else {
+        fastops::LazyFlush();
+      }
 #if FASTOPS_VERIFY
       // host check builds still copy, so the reference kernels can compare
       memcpy(output->data.raw, input->data.raw, input_bytes);
 #endif
-      fastops::LazyCopy& l = fastops::Lazy();
-      l.src = reinterpret_cast<const int8_t*>(input->data.raw);
+      l.src = src;
       l.dst = reinterpret_cast<int8_t*>(output->data.raw);
       l.n = input_bytes;
       l.pending = true;

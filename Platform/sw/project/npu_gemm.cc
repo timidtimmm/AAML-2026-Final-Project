@@ -154,6 +154,30 @@ static bool npu_gemm_impl(const int8_t* W, int N, const int8_t* X, int M, int K,
       cs->n = N;
     }
   }
+  // Where element (m, n) goes: obase + (n / oD) * ohs + m * ors + n % oD.
+  // Normally out + m * N + n. Two fusions write a following TRANSPOSE's
+  // result instead (bert_plan.h):
+  //   FC -> RESHAPE -> TRANSPOSE: into the TRANSPOSE's output, head-major
+  //   BATCH_MATMUL head -> TRANSPOSE: into the BMM's own output, token-major
+  int8_t* obase = out;
+  int oD = N, ohs = 0, ors = N;
+  bool fused = false, fused_bmm = false;   // (obase may even equal out)
+  if (!cs) {
+    int D, hs, rs;
+    if (int8_t* d = bertplan::FcWritesTransposed(out, M, N, &D, &hs)) {
+      obase = d;
+      oD = ors = D;
+      ohs = hs;
+      fused = true;
+    } else if (int8_t* d2 = bertplan::BmmWritesTransposed(out, M, N, &rs)) {
+      obase = d2;
+      ors = rs;
+      fused_bmm = true;
+    }
+  }
+  auto at = [&](int m, int n) {
+    return obase + (size_t)(n / oD) * ohs + (size_t)m * ors + n % oD;
+  };
   const int32_t kxw = K * w_off * x_off;
   const uint32_t ones = (x_off != 0) ? 1u : 0u;   // need sum_k W[n][k]
 
@@ -187,8 +211,8 @@ static bool npu_gemm_impl(const int8_t* W, int N, const int8_t* X, int M, int K,
     // while the NPU loads and computes tile t+1, the CPU reads tile t.
     const int tiles = (N + kLanes - 1) / kLanes;
     // whole-line output writes (see below): rows a multiple of 32 bytes apart
-    const bool pairable = NPU_CBO_ZERO && (N % 32) == 0 && mc <= kMaxRows &&
-                          (((uintptr_t)out) & 15) == 0;
+    const bool pairable = NPU_CBO_ZERO && (oD % 32) == 0 && (ors % 32) == 0 &&
+                          mc <= kMaxRows && (((uintptr_t)obase) & 15) == 0;
     bool pending_half = false;
     auto issue = [&](int t) {
       const int n0 = t * kLanes;
@@ -223,8 +247,8 @@ static bool npu_gemm_impl(const int8_t* W, int N, const int8_t* X, int M, int K,
       // row in a small buffer and let the next tile write the whole line once
       // (cbo.zero, 8 stores).
       if (pairable) {
-        const uintptr_t a0 = (uintptr_t)(out + (size_t)m0 * N + n0);
-        const bool first = nl == kLanes && (a0 & 31) == 0 && n0 + 2 * kLanes <= N;
+        const uintptr_t a0 = (uintptr_t)at(m0, n0);
+        const bool first = nl == kLanes && (a0 & 31) == 0 && n0 % oD + 2 * kLanes <= oD;
         const bool second = nl == kLanes && (a0 & 31) == 16 && pending_half;
         if (first) {
           npu(NPU_READ_Q, (uintptr_t)mc | bank, 4u);   // QSTART
@@ -254,8 +278,8 @@ static bool npu_gemm_impl(const int8_t* W, int N, const int8_t* X, int M, int K,
         }
         if (second) {
           npu(NPU_READ_Q, (uintptr_t)mc | bank, 4u);   // QSTART
-          uint32_t* o = reinterpret_cast<uint32_t*>(out + (size_t)m0 * N + n0 - kLanes);
-          const int stride = N / 4;
+          uint32_t* o = reinterpret_cast<uint32_t*>(at(m0, n0) - kLanes);
+          const int stride = ors / 4;
           if (cs) {
             uint32_t e0 = 0, e1 = 0, e2 = 0, e3 = 0, o0 = 0, o1 = 0, o2 = 0, o3 = 0;
             for (int m = 0; m < mc; ++m, o += stride) {
@@ -319,7 +343,7 @@ static bool npu_gemm_impl(const int8_t* W, int N, const int8_t* X, int M, int K,
         continue;
       }
       for (int m = 0; m < mc; ++m) {
-        int8_t* o = out + (size_t)(m0 + m) * N + n0;
+        int8_t* o = at(m0 + m, n0);
         for (int g = 0; g < groups; ++g) {
           const uint32_t w = npu(NPU_VEC, 1, 0);
           int8_t* q = o + 4 * g;
@@ -333,6 +357,24 @@ static bool npu_gemm_impl(const int8_t* W, int N, const int8_t* X, int M, int K,
       }
       npu(NPU_VEC, 2, 0);   // STOP
     }
+  }
+  if (fused) {
+    bertplan::FcTransposedDone(obase, (size_t)M * N);
+#if FASTOPS_VERIFY
+    // host check: also write the normal output, which the reference FC compares
+    const int8_t* k = bertplan::FusedKeep();
+    for (int m = 0; m < M; ++m)
+      for (int n = 0; n < N; ++n)
+        out[(size_t)m * N + n] = k[(size_t)(n / oD) * ohs + (size_t)m * oD + n % oD];
+#endif
+  }
+  if (fused_bmm) {
+#if FASTOPS_VERIFY
+    // host check: obase is a shadow copy; also write the normal output
+    for (int m = 0; m < M; ++m)
+      for (int n = 0; n < N; ++n) out[(size_t)m * N + n] = at(m, n)[0];
+#endif
+    bertplan::BmmTransposedHead();
   }
   if (cs && cs->buf == out) {
     cs->op = bertplan::OutputIsGemvRhsVia(out);

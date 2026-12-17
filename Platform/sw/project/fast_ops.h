@@ -99,7 +99,7 @@ inline void LazyFlush() {
   LazyCopy& l = Lazy();
   if (!l.pending) return;
   l.pending = false;
-  memcpy(l.dst, l.src, l.n);
+  memmove(l.dst, l.src, l.n);   // a chained source (RESHAPE of a fused TRANSPOSE) may overlap dst
 }
 // Input `p` (n bytes) of an op that writes [o, o + on): where to read it from.
 inline const int8_t* LazyTake(const int8_t* p, size_t n, const void* o, size_t on) {

@@ -5,7 +5,9 @@
 #include "perf.h"
 #endif
 
+#include <stddef.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 #if defined(HOST_SIM)
 #include <stdio.h>
@@ -20,8 +22,11 @@
 #include "tensorflow/lite/micro/micro_allocator.h"
 #include "tensorflow/lite/micro/micro_context.h"
 #include "tensorflow/lite/micro/micro_graph.h"
+#include "tensorflow/lite/micro/memory_helpers.h"
 #include "tensorflow/lite/schema/schema_generated.h"
 #include "tensorflow/lite/schema/schema_utils.h"
+
+#include "fast_ops.h"
 
 extern "C" const uint8_t g_model[] __attribute__((weak));
 
@@ -91,6 +96,18 @@ Blk Bk[kMaxBlk];
 tflite::NodeAndRegistration* g_nodes;
 TfLiteEvalTensor* g_evals;
 int16_t g_cons1[kMaxT];   // a consumer op (or -1); -2 if more than one
+int16_t g_last[kMaxT];    // last op reading the tensor (-1: none; g_nops: graph output)
+int8_t g_fuse_ok[kMaxOps];   // FC -> TRANSPOSE fusion allowed at op i: 0 not checked, 1 yes, 2 no
+int g_fuse_inf = -1, g_fuse_r = -1, g_fuse_t = -1;   // RESHAPE / TRANSPOSE already done by the FC
+int g_f2_inf = -1, g_f2_t = -1, g_f2_heads = 0, g_f2_h = 0;   // BMM -> TRANSPOSE
+size_t g_f2_n;
+#if FASTOPS_VERIFY
+int8_t g_f2_shadow[1 << 16];   // host check: the fused layout goes here, the normal one to the tensor
+#endif
+#if FASTOPS_VERIFY
+int8_t g_fuse_keep[1 << 16];   // host check: what the FC wrote (its normal output may overlap it)
+size_t g_fuse_n;
+#endif
 
 // ---- per inference ----
 int16_t N[kMaxT][kR];
@@ -199,6 +216,7 @@ bool StaticInit(TfLiteContext* ctx) {
     TInfo& ti = T[t];
     ti.producer = -1;
     g_cons1[t] = -1;
+    g_last[t] = -1;
     ti.rank = ft->shape() ? (int8_t)ft->shape()->size() : 0;
     if (ti.rank > kR) { g_stats.init = -4; return false; }
     for (int a = 0; a < ti.rank; ++a) ti.D[a] = (int16_t)ft->shape()->Get(a);
@@ -225,10 +243,15 @@ bool StaticInit(TfLiteContext* ctx) {
       const int t = oi.in[j];
       if (t < 0) continue;
       g_cons1[t] = (g_cons1[t] == -1) ? (int16_t)i : (int16_t)-2;
+      g_last[t] = (int16_t)i;
     }
     // node order must match the flatbuffer order
     if (g_nodes[i].node.outputs->data[0] != oi.out) { g_stats.init = -8; return false; }
   }
+
+  if (sg->outputs())
+    for (unsigned k = 0; k < sg->outputs()->size(); ++k) g_last[sg->outputs()->Get(k)] = (int16_t)g_nops;
+  for (int i = 0; i < g_nops; ++i) g_fuse_ok[i] = 0;
 
   // attention blocks
   g_nblk = 0;
@@ -931,8 +954,68 @@ TfLiteStatus (*g_orig[kNumWrapped])(TfLiteContext*, TfLiteNode*);
 TfLiteStatus (*g_orig_prep[kNumWrapped])(TfLiteContext*, TfLiteNode*);
 
 template <int K>
+TfLiteStatus RunOp(int i, TfLiteContext* ctx, TfLiteNode* node);
+
+template <int K>
 TfLiteStatus WrappedImpl(TfLiteContext* ctx, TfLiteNode* node) {
   const int i = Enter(ctx, node);
+  if (i >= 0 && (i == g_fuse_r || i == g_fuse_t) && g_fuse_inf == g_stats.inferences) {
+    // The FULLY_CONNECTED before this RESHAPE / TRANSPOSE has already written
+    // the TRANSPOSE's output (FcWritesTransposed): nothing left to do.
+#if FASTOPS_VERIFY
+    // host check: the FC also wrote its normal output, so run both ops for
+    // real and compare the TRANSPOSE's result with what the FC wrote
+    if (i == g_fuse_r) return RunOp<K>(i, ctx, node);
+    g_fuse_inf = -1;
+    const int t3 = O[i].out;
+    int8_t* d = static_cast<int8_t*>(g_evals[t3].data.data);
+    const size_t n = g_fuse_n;   // what the FC wrote (the TRANSPOSE's view)
+    const TfLiteStatus s = RunOp<K>(i, ctx, node);
+    if (n > sizeof(g_fuse_keep) || memcmp(g_fuse_keep, d, n) != 0) {
+      fprintf(stderr, "FC -> TRANSPOSE fusion mismatch at op %d\n", i);
+      abort();
+    }
+    ++g_stats.fc_tr_checked;
+    return s;
+#else
+    if (i == g_fuse_t) g_fuse_inf = -1;
+    return kTfLiteOk;
+#endif
+  }
+  if (i >= 0 && i == g_f2_t && g_f2_inf == g_stats.inferences) {
+    // The BATCH_MATMUL before has written this TRANSPOSE's result into its own
+    // output buffer: the TRANSPOSE is just a copy of it, left to the next op.
+    g_f2_inf = -1;
+    // every head was written fused (they all have the same shape, so they all
+    // take the same path); anything else would leave a mixed layout
+    if (g_f2_heads != g_f2_h) abort();
+    const int8_t* src = static_cast<const int8_t*>(g_evals[O[i].in[0]].data.data);
+    int8_t* dst = static_cast<int8_t*>(g_evals[O[i].out].data.data);
+    TfLiteStatus s = kTfLiteOk;
+#if FASTOPS_VERIFY
+    // host check: the tensor holds the normal layout; run the TRANSPOSE for
+    // real and compare with the fused layout, then put that into the tensor
+    s = RunOp<K>(i, ctx, node);
+    if (g_f2_n > sizeof(g_f2_shadow) || memcmp(g_f2_shadow, dst, g_f2_n) != 0) {
+      fprintf(stderr, "BMM -> TRANSPOSE fusion mismatch at op %d\n", i);
+      abort();
+    }
+    memcpy(const_cast<int8_t*>(src), g_f2_shadow, g_f2_n);
+    ++g_stats.bmm_tr_checked;
+#endif
+    fastops::LazyFlush();
+    fastops::LazyCopy& l = fastops::Lazy();
+    l.src = src;
+    l.dst = dst;
+    l.n = g_f2_n;
+    l.pending = true;
+    return s;
+  }
+  return RunOp<K>(i, ctx, node);
+}
+
+template <int K>
+TfLiteStatus RunOp(int i, TfLiteContext* ctx, TfLiteNode* node) {
   if (i < 0) return g_orig[K](ctx, node);
   if (dead[i]) return kTfLiteOk;
   if (!has_view[i]) return g_orig[K](ctx, node);
@@ -1055,9 +1138,8 @@ void Install(ProjectOpResolver* r) {
   WrapOne<0>(r); WrapOne<1>(r); WrapOne<2>(r); WrapOne<3>(r); WrapOne<4>(r); WrapOne<5>(r);
   WrapOne<6>(r); WrapOne<7>(r); WrapOne<8>(r); WrapOne<9>(r); WrapOne<10>(r);
 }
-bool OutputFeedsGemv() {
-  if (!g_active) return false;
-  const int i = g_last_idx;
+namespace {
+bool FeedsGemv(int i) {
   if (i < g_fin_at || i + 1 >= g_nops) return false;
   const int t = O[i].out, c = i + 1;
   if (g_cons1[t] != c || dead[c] || !has_view[c]) return false;
@@ -1068,6 +1150,132 @@ bool OutputFeedsGemv() {
   if (lv.size < 2 || lv.data[lv.size - 2] != 1) return false;
   return T[O[c].in[0]].int8 && T[t].int8;
 }
+
+size_t Bytes(int t) {
+  size_t e = 1;
+  if (tflite::TfLiteTypeSizeOf(g_evals[t].type, &e) != kTfLiteOk) e = 8;
+  return (size_t)Prod(T[t].D, 0, T[t].rank) * e;
+}
+// May FC op i write [t3, t3 + size) already? Every other tensor there must be
+// dead before op i (last read earlier) or written only after the TRANSPOSE
+// tr (the memory planner then has t3 dead by that time). t1 / t2 are never
+// written when the RESHAPE / TRANSPOSE are skipped.
+bool DstFree(int i, int tr, int t1, int t2, int t3) {
+  const uintptr_t a = (uintptr_t)g_evals[t3].data.data, b = a + Bytes(t3);
+  if (!a) return false;
+  for (int u = 0; u < g_nt; ++u) {
+    if (u == t1 || u == t2 || u == t3 || T[u].is_const) continue;
+    const uintptr_t ua = (uintptr_t)g_evals[u].data.data;
+    if (!ua || !(ua < b && a < ua + Bytes(u))) continue;
+    const int last = g_last[u] > T[u].producer ? g_last[u] : T[u].producer;
+    if (last >= 0 && last < i) continue;
+    if (T[u].producer > tr) continue;
+    return false;
+  }
+  return true;
+}
+}  // namespace
+
+bool OutputFeedsGemv() { return g_active && FeedsGemv(g_last_idx); }
+
+int8_t* FcWritesTransposed(const void* out, int M, int N, int* D, int* hstride) {
+  if (!NPU_FC_TRANSPOSE || !g_active) return nullptr;
+  const int i = g_last_idx;
+  if (i < g_fin_at || i + 2 >= g_nops) return nullptr;
+  if (O[i].code != BuiltinOperator_FULLY_CONNECTED || g_evals[O[i].out].data.data != out)
+    return nullptr;
+  const int r = i + 1, tr = i + 2, t1 = O[i].out;
+  if (g_cons1[t1] != r || g_last[t1] != r || O[r].code != BuiltinOperator_RESHAPE ||
+      O[r].in[0] != t1 || dead[r])
+    return nullptr;
+  const int t2 = O[r].out;
+  if (g_cons1[t2] != tr || g_last[t2] != tr || O[tr].code != BuiltinOperator_TRANSPOSE ||
+      O[tr].in[0] != t2 || dead[tr])
+    return nullptr;
+  const int t3 = O[tr].out;
+  if (!T[t1].int8 || !T[t3].int8 || T[t2].rank != 4 || T[t3].rank != 4) return nullptr;
+  const int32_t* perm = ConstI32(O[tr].in[1]);
+  if (!perm || perm[0] != 0 || perm[1] != 2 || perm[2] != 1 || perm[3] != 3) return nullptr;
+  if (FeedsGemv(tr)) return nullptr;   // the lazy TRANSPOSE (fastops::LazyTr) does better
+  // the shapes the TRANSPOSE would see: [1, M, H, Dh] -> [1, H, M, Dh], compact
+  int din[4], dout[4];
+  for (int a = 0; a < 4; ++a) {
+    din[a] = has_view[tr] ? V[tr][0].data[a] : T[t2].D[a];
+    dout[a] = has_view[tr] ? V[tr][kSlots].data[a] : T[t3].D[a];
+  }
+  if (has_view[tr] && (V[tr][0].size != 4 || V[tr][kSlots].size != 4)) return nullptr;
+  if (din[0] != 1 || din[1] != M || din[2] * din[3] != N || (din[3] % 16) != 0) return nullptr;
+  if (dout[0] != 1 || dout[1] != din[2] || dout[2] != M || dout[3] != din[3]) return nullptr;
+  if (g_fuse_ok[i] == 0) g_fuse_ok[i] = DstFree(i, tr, t1, t2, t3) ? 1 : 2;
+  if (g_fuse_ok[i] != 1) return nullptr;
+  *D = din[3];
+  *hstride = M * din[3];
+  return static_cast<int8_t*>(g_evals[t3].data.data);
+}
+
+void FcTransposedDone(const int8_t* dst, size_t n) {
+  g_fuse_inf = g_stats.inferences;
+  g_fuse_r = g_last_idx + 1;
+  g_fuse_t = g_last_idx + 2;
+  ++g_stats.fc_tr;
+#if FASTOPS_VERIFY
+  g_fuse_n = n;
+  if (n <= sizeof(g_fuse_keep)) memcpy(g_fuse_keep, dst, n);
+#else
+  (void)dst;
+  (void)n;
+#endif
+}
+
+int8_t* BmmWritesTransposed(const void* out, int M, int N, int* row_stride) {
+  if (!NPU_BMM_TRANSPOSE || !g_active) return nullptr;
+  const int i = g_last_idx;
+  if (i < g_fin_at || i + 1 >= g_nops || O[i].code != BuiltinOperator_BATCH_MATMUL) return nullptr;
+  const int t0 = O[i].out, tr = i + 1;
+  // (the TRANSPOSE's output becomes a deferred copy: it must have a reader
+  // that runs later, not be a graph output)
+  if (!T[t0].int8 || g_cons1[t0] != tr || g_last[t0] != tr ||
+      O[tr].code != BuiltinOperator_TRANSPOSE || O[tr].in[0] != t0 || dead[tr] ||
+      T[t0].rank != 4 || g_last[O[tr].out] >= g_nops)
+    return nullptr;
+  const int32_t* perm = ConstI32(O[tr].in[1]);
+  if (!perm || perm[0] != 0 || perm[1] != 2 || perm[2] != 1 || perm[3] != 3) return nullptr;
+  int din[4], dout[4];
+  for (int a = 0; a < 4; ++a) {
+    din[a] = has_view[tr] ? V[tr][0].data[a] : T[t0].D[a];
+    dout[a] = has_view[tr] ? V[tr][kSlots].data[a] : T[O[tr].out].D[a];
+  }
+  if (has_view[tr] && (V[tr][0].size != 4 || V[tr][kSlots].size != 4)) return nullptr;
+  if (din[0] != 1 || din[2] != M || din[3] != N || (N % 16) != 0) return nullptr;
+  if (dout[0] != 1 || dout[1] != M || dout[2] != din[1] || dout[3] != N) return nullptr;
+  const int H = din[1];
+  int8_t* base = static_cast<int8_t*>(g_evals[t0].data.data);
+  const ptrdiff_t off = static_cast<const int8_t*>(out) - base;
+  const ptrdiff_t head = (ptrdiff_t)M * N;
+  if (off < 0 || off % head != 0 || off / head >= H) return nullptr;
+  if (off == 0) {   // first head of this op
+    g_f2_inf = g_stats.inferences;
+    g_f2_t = tr;
+    g_f2_h = H;
+    g_f2_heads = 0;
+    g_f2_n = (size_t)H * head;
+  } else if (g_f2_t != tr) {
+    return nullptr;
+  }
+  *row_stride = H * N;
+#if FASTOPS_VERIFY
+  if (g_f2_n > sizeof(g_f2_shadow)) abort();
+  base = g_f2_shadow;
+#endif
+  return base + (off / head) * N;
+}
+void BmmTransposedHead() {
+  if (++g_f2_heads == g_f2_h) ++g_stats.bmm_tr;
+}
+
+#if FASTOPS_VERIFY
+const int8_t* FusedKeep() { return g_fuse_keep; }
+#endif
 int CurrentOp() { return (g_static_ok && g_active) ? g_last_idx : -1; }
 int OutputIsGemvRhsVia(const void* out) {
   if (!g_active) return -1;
