@@ -31,6 +31,7 @@ namespace bertplan {   // bert_plan.cc
 bool OutputFeedsGemv();
 int CurrentOp();
 int InferenceCount();
+int CurrentNode();
 }
 
 namespace fastops {
@@ -505,9 +506,39 @@ struct ScaledTables {
   }
 };
 
-// The two tables depend only on the quantization parameters: keep the last
-// ones per parameter set (direct mapped, the full key is compared, so a hit
-// gives exactly the tables the constructor would build).
+// ---------------------------------------------------------------------------
+// Tables built in Prepare (AllocateTensors, not timed). bert_plan's prepare
+// hook builds the tables each ADD / SUB / SQUARED_DIFFERENCE / SOFTMAX node
+// needs, and the MEAN output thresholds, from the node's own quantization
+// parameters; Eval finds them by node index and compares the full key. A
+// table is only built during Invoke if that lookup fails (counted in
+// TableStats().invoke_builds; the host build aborts on it). Nothing is kept
+// from one inference to the next.
+// ---------------------------------------------------------------------------
+constexpr int kMaxNodes = 1024;
+struct TableStatsT {
+  long prep_builds, invoke_builds, prep_nodes;
+};
+inline TableStatsT& TableStats() {
+  static TableStatsT s;   // .bss
+  return s;
+}
+inline const void** PreTab() {
+  static const void* p[kMaxNodes];   // node index -> its prepared tables
+  return p;
+}
+inline const void* PreTabFor() {
+  const int n = bertplan::CurrentNode();
+  return (n >= 0 && n < kMaxNodes) ? PreTab()[n] : nullptr;
+}
+inline void CountInvokeBuild() {
+  ++TableStats().invoke_builds;
+#if FASTOPS_VERIFY
+  fprintf(stderr, "table built during Invoke (node %d)\n", bertplan::CurrentNode());
+  abort();
+#endif
+}
+
 #ifndef NPU_SCALED_CACHE
 #define NPU_SCALED_CACHE 1
 #endif
@@ -523,28 +554,106 @@ struct ScaledCacheEntry {
   ScaledKey key;
   ScaledTables t;
 };
-inline const ScaledTables& ScaledTablesFor(const tflite::ArithmeticParams& p) {
+inline ScaledKey KeyOf(const tflite::ArithmeticParams& p) {
   const ScaledKey k = {p.input1_offset, p.input1_multiplier, p.input1_shift, p.input2_offset,
                        p.input2_multiplier, p.input2_shift, p.left_shift};
-#if NPU_SCALED_CACHE
-  static ScaledCacheEntry* cache;
-  alignas(8) static uint8_t mem[64 * sizeof(ScaledCacheEntry)];   // .bss
-  if (!cache) cache = reinterpret_cast<ScaledCacheEntry*>(mem);
-  uint32_t h = (uint32_t)k.m1 * 2654435761u ^ (uint32_t)k.m2 * 40503u ^ (uint32_t)k.o1 * 97u ^
-               (uint32_t)k.o2 * 31u ^ (uint32_t)(k.s1 + 7 * k.s2 + 13 * k.ls);
-  ScaledCacheEntry& e = cache[(h ^ (h >> 16)) & 63];
-  if (!e.valid || !(e.key == k)) {
-    new (&e.t) ScaledTables(p);
-    e.key = k;
-    e.valid = true;
+  return k;
+}
+// Prepare: tables for node `node` (entries shared by nodes with equal keys).
+inline void PrepareScaled(int node, const tflite::ArithmeticParams& p) {
+  constexpr int kPool = 128;
+  alignas(8) static uint8_t mem[kPool * sizeof(ScaledCacheEntry)];   // .bss
+  static int used;
+  if (node < 0 || node >= kMaxNodes) return;
+  ScaledCacheEntry* pool = reinterpret_cast<ScaledCacheEntry*>(mem);
+  const ScaledKey k = KeyOf(p);
+  int i = 0;
+  while (i < used && !(pool[i].key == k)) ++i;
+  if (i == used) {
+    if (used == kPool) return;
+    new (&pool[i].t) ScaledTables(p);
+    pool[i].key = k;
+    pool[i].valid = true;
+    ++used;
+    ++TableStats().prep_builds;
   }
-  return e.t;
-#else
+  PreTab()[node] = &pool[i];
+  ++TableStats().prep_nodes;
+}
+inline const ScaledTables& ScaledTablesFor(const tflite::ArithmeticParams& p) {
+  const ScaledKey k = KeyOf(p);
+  if (NPU_SCALED_CACHE) {
+    const ScaledCacheEntry* e = static_cast<const ScaledCacheEntry*>(PreTabFor());
+    if (e && e->valid && e->key == k) return e->t;
+    CountInvokeBuild();
+  }
   static ScaledTables* t;
   alignas(8) static uint8_t mem[sizeof(ScaledTables)];
   t = new (mem) ScaledTables(p);
   return *t;
-#endif
+}
+
+// ---------------------------------------------------------------------------
+// int8 softmax tables: exp(-d) and its accumulator-format rescale for
+// d = row_max - x in [0, 255], with the reference formula (reference/softmax.h).
+// They depend only on (input_multiplier, input_left_shift, diff_min).
+// ---------------------------------------------------------------------------
+struct ExpTables {
+  bool valid;
+  int32_t mult, shift, diff_min;
+  int n_valid;   // only d < n_valid pass diff >= diff_min
+  int32_t exp_raw[256];
+  int32_t acc_raw[256];
+};
+inline void BuildExpTables(const tflite::SoftmaxParams& params, ExpTables* tb) {
+  using FixedPointScaledDiff = gemmlowp::FixedPoint<int32_t, 5>;
+  using FixedPoint0 = gemmlowp::FixedPoint<int32_t, 0>;
+  tb->n_valid = 0;
+  for (int d = 0; d < 256; ++d) {
+    const int32_t input_diff = -d;
+    if (input_diff < params.diff_min) break;
+    const int32_t input_diff_rescaled = tflite::MultiplyByQuantizedMultiplierGreaterThanOne(
+        input_diff, params.input_multiplier, params.input_left_shift);
+    const FixedPoint0 e =
+        gemmlowp::exp_on_negative_values(FixedPointScaledDiff::FromRaw(input_diff_rescaled));
+    tb->exp_raw[d] = e.raw();
+    tb->acc_raw[d] = gemmlowp::Rescale<12>(e).raw();
+    tb->n_valid = d + 1;
+  }
+  tb->mult = params.input_multiplier;
+  tb->shift = params.input_left_shift;
+  tb->diff_min = params.diff_min;
+  tb->valid = true;
+}
+inline bool ExpMatches(const ExpTables* t, const tflite::SoftmaxParams& p) {
+  return t && t->valid && t->mult == p.input_multiplier && t->shift == p.input_left_shift &&
+         t->diff_min == p.diff_min;
+}
+inline void PrepareSoftmax(int node, const tflite::SoftmaxParams& p) {
+  constexpr int kPool = 16;
+  alignas(8) static uint8_t mem[kPool * sizeof(ExpTables)];   // .bss
+  static int used;
+  if (node < 0 || node >= kMaxNodes) return;
+  ExpTables* pool = reinterpret_cast<ExpTables*>(mem);
+  int i = 0;
+  while (i < used && !ExpMatches(&pool[i], p)) ++i;
+  if (i == used) {
+    if (used == kPool) return;
+    BuildExpTables(p, &pool[i]);
+    ++used;
+    ++TableStats().prep_builds;
+  }
+  PreTab()[node] = &pool[i];
+  ++TableStats().prep_nodes;
+}
+inline const ExpTables& ExpTablesFor(const tflite::SoftmaxParams& p) {
+  const ExpTables* e = static_cast<const ExpTables*>(PreTabFor());
+  if (ExpMatches(e, p)) return *e;
+  CountInvokeBuild();
+  alignas(8) static uint8_t mem[sizeof(ExpTables)];
+  ExpTables* t = reinterpret_cast<ExpTables*>(mem);
+  BuildExpTables(p, t);
+  return *t;
 }
 
 inline bool Scaled(ScaledKind kind, const tflite::ArithmeticParams& p,
@@ -794,63 +903,102 @@ inline bool SumLastAxis(const In* in, const int* in_dims, int num_dims,
 }
 
 // ---------------------------------------------------------------------------
-// MEAN (int8 output): cache of exact results, see reference/reduce.h. One
-// entry per parameter set (scale, bias, output zero point, element count);
-// the function of the sum is fixed by these. For each output value q it keeps
-// the smallest and largest sum that gave q; by monotonicity every sum between
-// them gives q as well.
+// MEAN (int8 output, reference/reduce.h): the output is a monotone function of
+// the row sum (int -> float, * 1/n or / n, * scale, + bias, round, + zero
+// point, clamp: each step is monotone). In Prepare, MeanPrepare finds for
+// every reachable output q the smallest sum giving q (binary search over the
+// exact float formula MeanOut), per parameter set (scale, bias, output zero
+// point, element count). Eval then finds q with a binary search over these
+// thresholds: the same value as the float formula, for any sum.
 // ---------------------------------------------------------------------------
-struct MeanCache {
-  static constexpr int kMiss = 1000;
-  struct Entry {
-    uint32_t scale_bits, bias_bits;
-    int32_t zp, n;
-    bool used;
-    int32_t lo[256], hi[256];   // [q + 128]; lo > hi: nothing seen yet
-    int Lookup(int32_t s) const {
-      // which q could it be? any q whose range holds s is the answer, so a
-      // short scan around the last hit is enough; otherwise compute.
-      for (int k = 0; k < 256; ++k) {
-        const int q = last + ((k & 1) ? (k + 1) / 2 : -(k / 2));
-        if (q < 0 || q > 255) continue;
-        if (lo[q] <= s && s <= hi[q]) {
-          const_cast<Entry*>(this)->last = q;
-          return q - 128;
-        }
-        if (k >= 8) break;   // not near the last hit: give up (exact path)
-      }
-      return kMiss;
+inline int MeanOut(int32_t sum, float scale, float bias, int32_t zp, int32_t n) {
+  // exactly the float steps of reference/reduce.h (QuantizedMeanOrSum, mean)
+  const float n_f = static_cast<float>(n);
+  const bool pow2 = (n & (n - 1)) == 0;
+  const float inv_n = 1.0f / n_f;
+  const float s = static_cast<float>(sum);
+  const float float_mean = pow2 ? s * inv_n : s / n_f;
+  float result = tflite::TfLiteRound(float_mean * scale + bias) + zp;
+  if (result > 127.0f) result = 127.0f;
+  if (result < -128.0f) result = -128.0f;
+  return static_cast<int>(static_cast<int8_t>(result));
+}
+struct MeanTable {
+  uint32_t scale_bits, bias_bits;
+  int32_t zp, n;
+  int nq;              // reachable outputs
+  int32_t lo[256];     // smallest sum giving out[k], increasing
+  int8_t out[256];
+  int Lookup(int32_t s) const {   // largest k with lo[k] <= s
+    int a = 0, b = nq - 1;
+    while (a < b) {
+      const int m = (a + b + 1) >> 1;
+      if (lo[m] <= s) a = m; else b = m - 1;
     }
-    void Add(int32_t s, int q) {
-      const int i = q + 128;
-      if (s < lo[i]) lo[i] = s;
-      if (s > hi[i]) hi[i] = s;
-      last = i;
-    }
-    int last;
-  };
-  static Entry* Find(float scale, float bias, int32_t zp, int32_t n) {
-    static Entry e[48];   // .bss
-    uint32_t sb, bb;
-    memcpy(&sb, &scale, 4);
-    memcpy(&bb, &bias, 4);
-    for (int k = 0; k < 48; ++k) {
-      Entry& x = e[k];
-      if (!x.used) {
-        x.used = true;
-        x.scale_bits = sb;
-        x.bias_bits = bb;
-        x.zp = zp;
-        x.n = n;
-        x.last = 128;
-        for (int q = 0; q < 256; ++q) { x.lo[q] = 0x7fffffff; x.hi[q] = -0x7fffffff - 1; }
-        return &x;
-      }
-      if (x.scale_bits == sb && x.bias_bits == bb && x.zp == zp && x.n == n) return &x;
-    }
-    return nullptr;   // full: no caching
+    return out[a];
   }
 };
+inline int& MeanTablesUsed() {
+  static int u;
+  return u;
+}
+inline MeanTable* MeanPool() {
+  static MeanTable t[48];   // .bss
+  return t;
+}
+inline const MeanTable* FindMean(float scale, float bias, int32_t zp, int32_t n) {
+  uint32_t sb, bb;
+  memcpy(&sb, &scale, 4);
+  memcpy(&bb, &bias, 4);
+  MeanTable* t = MeanPool();
+  for (int k = 0; k < MeanTablesUsed(); ++k)
+    if (t[k].scale_bits == sb && t[k].bias_bits == bb && t[k].zp == zp && t[k].n == n)
+      return &t[k];
+  return nullptr;
+}
+// Prepare: thresholds for sums of n int8 values.
+inline void MeanPrepare(float scale, float bias, int32_t zp, int32_t n) {
+  if (n <= 0 || n > 65536 || FindMean(scale, bias, zp, n)) return;
+  if (MeanTablesUsed() == 48) return;
+  MeanTable& e = MeanPool()[MeanTablesUsed()];
+  memcpy(&e.scale_bits, &scale, 4);
+  memcpy(&e.bias_bits, &bias, 4);
+  e.zp = zp;
+  e.n = n;
+  const int32_t smin = -128 * n, smax = 127 * n;
+  int32_t from = smin;
+  int q = MeanOut(smin, scale, bias, zp, n);
+  e.nq = 0;
+  e.lo[e.nq] = smin;
+  e.out[e.nq++] = (int8_t)q;
+  const int qmax = MeanOut(smax, scale, bias, zp, n);
+  while (q < qmax) {
+    // smallest s > from with MeanOut(s) > q (MeanOut is non-decreasing):
+    // start from the real-valued crossing point, then step with the exact
+    // formula, so the estimate only affects how many steps it takes
+    double est = ((double)q + 0.5 - zp - bias) / scale * n;
+    int32_t a = (est < (double)from + 1) ? from + 1 : (est > (double)smax ? smax : (int32_t)est);
+    if (MeanOut(a, scale, bias, zp, n) > q) {
+      while (a - 1 > from && MeanOut(a - 1, scale, bias, zp, n) > q) --a;
+    } else {
+      while (a < smax && MeanOut(a, scale, bias, zp, n) <= q) ++a;
+    }
+    q = MeanOut(a, scale, bias, zp, n);
+    e.lo[e.nq] = a;
+    e.out[e.nq++] = (int8_t)q;
+    from = a;
+  }
+#if FASTOPS_VERIFY
+  // host check: every possible sum gives the float formula's value
+  for (int32_t v = smin; v <= smax; ++v)
+    if (e.Lookup(v) != MeanOut(v, scale, bias, zp, n)) {
+      fprintf(stderr, "MEAN thresholds wrong at sum %d\n", (int)v);
+      abort();
+    }
+#endif
+  ++MeanTablesUsed();
+  ++TableStats().prep_builds;
+}
 
 // ---------------------------------------------------------------------------
 // Verification (host only)

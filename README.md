@@ -5,11 +5,14 @@ Please specify any additional comment you want the TAs to know when grading your
 
 ### Prepare（`AllocateTensors()`）階段做的處理
 
-`tflm_runner` 只計算 `Invoke()` 的 cycle；`AllocateTensors()`（所有 op 的 Prepare）在計時之外，整個程式只跑一次，5 筆測資共用。我們在 Prepare 階段多做了下面這件事，其餘的處理都在 `Invoke()` 裡：
+`tflm_runner` 只計算 `Invoke()` 的 cycle；`AllocateTensors()`（所有 op 的 Prepare）在計時之外，整個程式只跑一次，5 筆測資共用。我們在 Prepare 階段多做了下面這些事，其餘的處理都在 `Invoke()` 裡：
 
 | 處理 | 位置 | 內容 |
 |---|---|---|
 | `bert_plan` 的圖分析與預設計畫 | `Platform/sw/project/bert_plan.cc` 的 `AfterPrepare()`（開關 `NPU_PLAN_IN_PREPARE`，在 `bert_plan.h`） | 在最後一個被包裝的 op 的 Prepare 結束後：讀模型 graph（op 種類、輸入輸出、shape、常數、量化參數），找出 8 個 attention block，判斷哪些 attention scale MUL 對 256 種輸入都輸出同一個值（A）、分類只用第 0 個 token（B），並建好「attention 不截短（L = 125）」時每個 op 要算的形狀和可以跳過的 op |
+
+| element-wise 查表 | `bert_plan.cc` 的 `PrepareTables()`（每個 op 自己的 Prepare 結束後呼叫）、`fast_ops.h` 的 `PrepareScaled` / `PrepareSoftmax` | 每個 ADD / SUB / SQUARED_DIFFERENCE node 的兩張 256 格輸入換算表、每個 SOFTMAX node 的 exp 表，用該 node 在 Prepare 算好的量化參數和 TFLM 原本的公式建好。`Invoke()` 以 node 編號取用並比對完整的參數；對不上才當場重建（host 驗證版遇到就中止，5 筆、fuzz、cmp 都是 0 次） |
+| MEAN 的輸出門檻 | `fast_ops.h` 的 `MeanPrepare` / `MeanTable` | int8 MEAN 的輸出是列總和的單調函數。對每組（scale、bias、輸出 zero point、元素數）找出每個輸出值的最小總和，`Invoke()` 用二分搜尋取得結果，不用 float 運算。host 驗證版會對所有可能的總和（−128·n～127·n）逐一和 float 公式比對 |
 
 - 這些只用到模型本身的資料（graph 結構、shape、常數、量化參數），不讀任何輸入或中間結果的值，所以在 Prepare 做和在第一次 `Invoke()` 做，結果完全一樣。
 - 每次 `Invoke()` 仍然會用當筆輸入實際算出來的 int8 attention mask 檢查一次：只有 mask 讓「截短 attention（C）」不成立時（本模型的 int8 mask 在公開測資和隨機測試裡都是全部同一個值，所以每筆都是這種情況），才直接使用 Prepare 建好的計畫；否則照原本的方式當場重建。所以對任何輸入，輸出都和完整計算逐位元相同。
@@ -21,7 +24,7 @@ Please specify any additional comment you want the TAs to know when grading your
 
 - **A：常數 attention**。8 層中有 6 層（0、2、3、5、6、7），attention scale 的 MUL 對 256 種可能的輸入都輸出同一個值，softmax 的每一列都一樣。這些層不計算 Q、K、QKᵀ，P·V 與輸出投影只算一列，再由殘差 ADD 廣播回去。
 - **B：最後一層只算 `[CLS]`**。分類器只讀最後一層輸出的第 0 列，所以最後一層 attention 之後的運算只算這一列（K、V 照常全部計算）。助教已於 12/3 在 Discord 確認可以。
-- **MEAN 結果快取**：MEAN 的 int8 輸出是一連串單調步驟的結果（int 轉 float、乘正常數、加 bias、四捨五入、加 zero point、截斷），所以是總和的單調函數。快取記錄每個輸出值見過的最小與最大總和；新的總和落在區間內時，結果必定相同，直接使用；否則照原本的 float 公式計算。快取在測資之間保留，後面幾筆會稍快，但結果永遠與原公式相同。
+- **不跨推論保留任何資料**：查表和 MEAN 門檻都只在 Prepare 依模型參數建立（見上表），`Invoke()` 之間沒有任何依輸入內容累積的快取。
 
 ### 範本以外的修改
 

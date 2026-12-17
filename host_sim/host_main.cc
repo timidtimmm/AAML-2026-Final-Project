@@ -88,6 +88,8 @@ int main(int argc, char** argv) {
   tflite::MicroInterpreter interp(model, resolver, arena, TENSOR_ARENA_SIZE);
   if (interp.AllocateTensors() != kTfLiteOk) { printf("AllocateTensors failed\n"); return 1; }
   printf("arena used: %u bytes\n", (unsigned)interp.arena_used_bytes());
+  printf("prepared tables: %ld built for %ld nodes, %d MEAN threshold sets\n",
+         fastops::TableStats().prep_builds, fastops::TableStats().prep_nodes, fastops::MeanTablesUsed());
 
   // fuzz N: random token ids / attention masks, checks fast kernels vs reference
   if (argc > 2 && strcmp(argv[1], "fuzz") == 0) {
@@ -114,6 +116,7 @@ int main(int argc, char** argv) {
   printf("FC->TRANSPOSE fused %d checked %d\n", bertplan::GetStats().fc_tr, bertplan::GetStats().fc_tr_checked);
   printf("BMM->TRANSPOSE fused %d checked %d\n", bertplan::GetStats().bmm_tr, bertplan::GetStats().bmm_tr_checked);
   printf("VEC row sums: captured %ld used %ld\n", fastops::VecRows().captured, fastops::VecRows().used);
+  printf("tables built during Invoke: %ld\n", fastops::TableStats().invoke_builds);
     printf("bucketed requant tables built: %ld, avg buckets %ld\n", fastops::MonoStats()[0], fastops::MonoStats()[1] / (fastops::MonoStats()[0] ? fastops::MonoStats()[0] : 1));
 #endif
     return 0;

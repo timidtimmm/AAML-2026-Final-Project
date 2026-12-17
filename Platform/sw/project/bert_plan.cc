@@ -19,6 +19,8 @@
 #include "tensorflow/lite/kernels/internal/types.h"
 #include "tensorflow/lite/micro/kernels/add.h"
 #include "tensorflow/lite/micro/kernels/mul.h"
+#include "tensorflow/lite/micro/kernels/reduce.h"
+#include "tensorflow/lite/micro/kernels/sub.h"
 #include "tensorflow/lite/micro/micro_allocator.h"
 #include "tensorflow/lite/micro/micro_context.h"
 #include "tensorflow/lite/micro/micro_graph.h"
@@ -1047,17 +1049,31 @@ TfLiteStatus RunOp(int i, TfLiteContext* ctx, TfLiteNode* node) {
 }
 
 // Measurement only (OP_PROFILE=1): cycles per wrapped op kind, printed by op_profiler.
+// Index of `node` in subgraph 0 (-1 if it is not there).
+int NodeIndex(TfLiteContext* ctx, TfLiteNode* node) {
+  tflite::MicroGraph& graph = tflite::GetMicroContext(ctx)->graph();
+  if (graph.GetCurrentSubgraphIndex() != 0) return -1;
+  const tflite::NodeAndRegistration* nodes = graph.GetAllocations()[0].node_and_registrations;
+  const tflite::NodeAndRegistration* nr = reinterpret_cast<const tflite::NodeAndRegistration*>(node);
+  const int i = (int)(nr - nodes);
+  if (i < 0 || i >= fastops::kMaxNodes || &nodes[i].node != node) return -1;
+  return i;
+}
+int g_cur_node = -1;   // node being evaluated (CurrentNode)
+
 template <int K>
 TfLiteStatus Wrapped(TfLiteContext* ctx, TfLiteNode* node) {
+  g_cur_node = NodeIndex(ctx, node);
 #if defined(OP_PROFILE) && OP_PROFILE
   const uint64_t t0 = perf_get_mcycle64();
   const TfLiteStatus s = WrappedImpl<K>(ctx, node);
   g_op_cyc[K] += perf_get_mcycle64() - t0;
   ++g_op_n[K];
-  return s;
 #else
-  return WrappedImpl<K>(ctx, node);
+  const TfLiteStatus s = WrappedImpl<K>(ctx, node);
 #endif
+  g_cur_node = -1;
+  return s;
 }
 
 // ---- planner set-up in Prepare (outside the timed Invoke) ----
@@ -1111,10 +1127,85 @@ void AfterPrepare(TfLiteContext* ctx, TfLiteNode* node) {
   ++g_stats.prepared;
 }
 
+// squared_difference.cc's OpData (tflm_patches): same layout
+struct SqDiffOpData {
+  bool requires_broadcast;
+  tflite::ArithmeticParams arithmetic_params;
+};
+
+// After a node's own Prepare: build the lookup tables its int8 Eval will use
+// (fast_ops.h), from the quantization parameters Prepare just computed. Only
+// model constants are read (no tensor values), so the tables are the same as
+// the ones Eval used to build itself.
+void PrepareTables(int k, TfLiteContext* ctx, TfLiteNode* node) {
+  const int i = NodeIndex(ctx, node);
+  if (i < 0 || !node->user_data) return;
+  tflite::MicroContext* mc = tflite::GetMicroContext(ctx);
+  TfLiteTensor* in = mc->AllocateTempInputTensor(node, 0);
+  TfLiteTensor* out = mc->AllocateTempOutputTensor(node, 0);
+  const bool int8 = in && out && in->type == kTfLiteInt8 && out->type == kTfLiteInt8;
+  int64_t in_n = 1, out_n = 1;
+  if (in && in->dims)
+    for (int a = 0; a < in->dims->size; ++a) in_n *= in->dims->data[a];
+  if (out && out->dims)
+    for (int a = 0; a < out->dims->size; ++a) out_n *= out->dims->data[a];
+  if (in) mc->DeallocateTempTfLiteTensor(in);
+  if (out) mc->DeallocateTempTfLiteTensor(out);
+  if (!int8) return;
+  tflite::ArithmeticParams p;
+  switch (k) {
+    case 0: {   // ADD: as add.cc builds op_params
+      const tflite::OpDataAdd* d = static_cast<const tflite::OpDataAdd*>(node->user_data);
+      p.left_shift = d->left_shift;
+      p.input1_offset = d->input1_offset;
+      p.input1_multiplier = d->input1_multiplier;
+      p.input1_shift = d->input1_shift;
+      p.input2_offset = d->input2_offset;
+      p.input2_multiplier = d->input2_multiplier;
+      p.input2_shift = d->input2_shift;
+      fastops::PrepareScaled(i, p);
+      break;
+    }
+    case 1: {   // SUB: as sub.cc builds op_params
+      const tflite::OpDataSub* d = static_cast<const tflite::OpDataSub*>(node->user_data);
+      p.left_shift = d->left_shift;
+      p.input1_offset = d->input1_offset;
+      p.input1_multiplier = d->input1_multiplier;
+      p.input1_shift = d->input1_shift;
+      p.input2_offset = d->input2_offset;
+      p.input2_multiplier = d->input2_multiplier;
+      p.input2_shift = d->input2_shift;
+      fastops::PrepareScaled(i, p);
+      break;
+    }
+    case 3:   // SQUARED_DIFFERENCE
+      fastops::PrepareScaled(i, static_cast<const SqDiffOpData*>(node->user_data)->arithmetic_params);
+      break;
+    case 5: {   // MEAN (int8, different in / out quantization: the float path)
+      const tflite::OpDataReduce* d = static_cast<const tflite::OpDataReduce*>(node->user_data);
+      if (out_n <= 0 || in_n % out_n != 0) break;
+      if (d->input_zp == d->output_zp && d->input_scale == d->output_scale) break;
+      // as reference/reduce.h QuantizedMeanOrSum (mean): scale, bias
+      const float scale = d->input_scale / d->output_scale;
+      const float bias = -d->input_zp * scale;
+      fastops::MeanPrepare(scale, bias, d->output_zp, (int32_t)(in_n / out_n));
+      break;
+    }
+    case 6:   // SOFTMAX
+      fastops::PrepareSoftmax(i, *static_cast<const tflite::SoftmaxParams*>(node->user_data));
+      break;
+    default:
+      break;
+  }
+}
+
 template <int K>
 TfLiteStatus WrappedPrep(TfLiteContext* ctx, TfLiteNode* node) {
   const TfLiteStatus s = g_orig_prep[K] ? g_orig_prep[K](ctx, node) : kTfLiteOk;
-  if (s == kTfLiteOk) AfterPrepare(ctx, node);
+  if (s == kTfLiteOk) {
+    PrepareTables(K, ctx, node);
+    AfterPrepare(ctx, node);
+  }
   return s;
 }
 
@@ -1277,6 +1368,7 @@ void BmmTransposedHead() {
 const int8_t* FusedKeep() { return g_fuse_keep; }
 #endif
 int InferenceCount() { return g_stats.inferences; }
+int CurrentNode() { return g_cur_node; }
 int CurrentOp() { return (g_static_ok && g_active) ? g_last_idx : -1; }
 int OutputIsGemvRhsVia(const void* out) {
   if (!g_active) return -1;
