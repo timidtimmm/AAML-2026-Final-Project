@@ -100,6 +100,7 @@ TfLiteEvalTensor* g_evals;
 int16_t g_cons1[kMaxT];   // a consumer op (or -1); -2 if more than one
 int16_t g_last[kMaxT];    // last op reading the tensor (-1: none; g_nops: graph output)
 int8_t g_fuse_ok[kMaxOps];   // FC -> TRANSPOSE fusion allowed at op i: 0 not checked, 1 yes, 2 no
+int16_t g_pv_bmm[kMaxOps];   // SOFTMAX at op i: the P.V BATCH_MATMUL reading P padded, 0 unchecked, -1 none
 int g_fuse_inf = -1, g_fuse_r = -1, g_fuse_t = -1;   // RESHAPE / TRANSPOSE already done by the FC
 int g_f2_inf = -1, g_f2_t = -1, g_f2_heads = 0, g_f2_h = 0;   // BMM -> TRANSPOSE
 size_t g_f2_n;
@@ -254,6 +255,7 @@ bool StaticInit(TfLiteContext* ctx) {
   if (sg->outputs())
     for (unsigned k = 0; k < sg->outputs()->size(); ++k) g_last[sg->outputs()->Get(k)] = (int16_t)g_nops;
   for (int i = 0; i < g_nops; ++i) g_fuse_ok[i] = 0;
+  for (int i = 0; i < g_nops; ++i) g_pv_bmm[i] = 0;
 
   // attention blocks
   g_nblk = 0;
@@ -1588,6 +1590,53 @@ int8_t* BmmWritesTransposed(const void* out, int M, int N, int* row_stride) {
 }
 void BmmTransposedHead() {
   if (++g_f2_heads == g_f2_h) ++g_stats.bmm_tr;
+}
+
+namespace {
+// P.V with padded rows (NPU_PV_PAD)
+alignas(32) int8_t g_pv_x[8 * 128 * 128];   // P, rows of Kp bytes
+alignas(32) int8_t g_pv_w[8 * 64 * 128];    // transposed V, rows of Kp bytes
+int g_pv_inf = -1, g_pv_op = -1, g_pv_rows, g_pv_depth;
+const void* g_pv_src;
+// The BATCH_MATMUL that reads SOFTMAX s's output as its only reader (as the
+// LHS, no adjoint), or -1.
+int PvReader(int s) {
+  const int t = O[s].out, c = g_cons1[t];
+  if (c <= s || c >= g_nops || g_last[t] != c || !T[t].int8) return -1;
+  if (O[c].code != BuiltinOperator_BATCH_MATMUL || O[c].in[0] != t || O[c].in[1] == t) return -1;
+  const auto* bp = static_cast<const TfLiteBatchMatMulParams*>(g_nodes[c].node.builtin_data);
+  if (!bp || bp->adj_x || bp->adj_y) return -1;
+  if (!T[O[c].in[1]].int8 || !T[O[c].out].int8) return -1;
+  return c;
+}
+}  // namespace
+
+int8_t* SoftmaxPadsP(const void* out, int rows, int depth) {
+  if (!NPU_PV_PAD || !g_active) return nullptr;
+  const int s = g_last_idx;
+  if (s < g_fin_at || O[s].code != BuiltinOperator_SOFTMAX || g_evals[O[s].out].data.data != out)
+    return nullptr;
+  const int Kp = (depth + 7) & ~7;
+  if (depth % 8 == 0 || depth > 128 || rows <= 0 || (size_t)rows * Kp > sizeof(g_pv_x)) return nullptr;
+  if (g_pv_bmm[s] == 0) g_pv_bmm[s] = (int16_t)PvReader(s);
+  if (g_pv_bmm[s] < 0 || dead[g_pv_bmm[s]]) return nullptr;
+  g_pv_inf = g_stats.inferences;
+  g_pv_op = g_pv_bmm[s];
+  g_pv_src = out;
+  g_pv_rows = rows;
+  g_pv_depth = depth;
+  return g_pv_x;
+}
+
+const int8_t* PvPaddedP(const void* p, int rows, int depth) {
+  if (g_pv_inf != g_stats.inferences || g_pv_op != g_last_idx || p != g_pv_src) return nullptr;
+  if (rows != g_pv_rows || depth != g_pv_depth) abort();   // P was not written in full
+  return g_pv_x;
+}
+
+int8_t* PvPaddedW(int rows, int depth) {
+  const int Kp = (depth + 7) & ~7;
+  return (size_t)rows * Kp <= sizeof(g_pv_w) ? g_pv_w : nullptr;
 }
 
 #if FASTOPS_VERIFY

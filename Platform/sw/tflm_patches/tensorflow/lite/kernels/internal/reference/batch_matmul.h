@@ -254,7 +254,36 @@ inline void BatchMatMul(const FullyConnectedParams& params,
         // AAML final project: int8 on the NPU.
         //   out[j][i] = sum_k (lhs[i][k] + filter_offset) * (rhs[j][k] + input_offset)
         //   -> W = lhs (N = lhs_rows), X = rhs (M = rhs_cols), out[m * N + n]
-        const bool npu_done =
+        // P.V with padded operands (bert_plan.h NPU_PV_PAD): W = transposed V,
+        // X = P, both in rows of Kp bytes, one head after the other.
+        PvPad& pv = pv_pad();
+        bool npu_done = false;
+        if (std::is_same<T, int8_t>::value && pv.active) {
+          const int Kp = (accum_depth + 7) & ~7;
+          const int h = (b0 * batch_dim1 + b1) * batch_dim2 + b2;
+          const int8_t* pw = pv.w + (size_t)h * lhs_rows * Kp;
+          const int8_t* px = pv.x + (size_t)h * rhs_cols * Kp;
+          int8_t* po = reinterpret_cast<int8_t*>(out_ptr);
+          ++pv.heads;
+          if (!npu_gemm_s8_padded(pw, lhs_rows, px, rhs_cols, accum_depth, filter_offset,
+                                  input_offset, nullptr, output_multiplier, output_shift,
+                                  output_offset, output_activation_min,
+                                  output_activation_max, po)) {
+            for (int j = 0; j < rhs_cols; ++j)
+              for (int i = 0; i < lhs_rows; ++i) {
+                int32_t total = 0;
+                for (int k = 0; k < accum_depth; ++k)
+                  total += (pw[i * Kp + k] + filter_offset) * (px[j * Kp + k] + input_offset);
+                int32_t v = MultiplyByQuantizedMultiplier(total, output_multiplier, output_shift) +
+                            output_offset;
+                v = std::max(v, output_activation_min);
+                v = std::min(v, output_activation_max);
+                po[lhs_rows * j + i] = static_cast<int8_t>(v);
+              }
+          }
+          npu_done = true;
+        } else {
+          npu_done =
             std::is_same<T, int8_t>::value &&
             npu_gemm_s8(reinterpret_cast<const int8_t*>(lhs_ptr2), lhs_rows,
                         reinterpret_cast<const int8_t*>(rhs_ptr2), rhs_cols,
@@ -262,6 +291,7 @@ inline void BatchMatMul(const FullyConnectedParams& params,
                         output_multiplier, output_shift, output_offset,
                         output_activation_min, output_activation_max,
                         reinterpret_cast<int8_t*>(out_ptr));
+        }
 #if FASTOPS_VERIFY
         // host check: keep the NPU result, recompute with the reference below
         fastops::VerifyGuard npu_guard("BATCH_MATMUL(NPU)", out_ptr,

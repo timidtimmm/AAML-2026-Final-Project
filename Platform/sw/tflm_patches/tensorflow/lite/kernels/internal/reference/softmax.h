@@ -24,6 +24,7 @@ limitations under the License.
 #include "tensorflow/lite/kernels/internal/quantization_util.h"
 #include "tensorflow/lite/kernels/internal/types.h"
 #include "fast_ops.h"  // AAML final project: fast bit-exact int8 kernels
+#include "bert_plan.h"
 #include <type_traits>
 #include "tensorflow/lite/kernels/op_macros.h"
 
@@ -129,6 +130,47 @@ inline bool SoftmaxInt8Fast(const SoftmaxParams& params,
         op(NPU_VEC, 2, 0);   // STOP (the CPU path below runs instead)
       } else {
         op(NPU_SMX, NPU_SMX_START_B, 0);
+        if (int8_t* pp = bertplan::SoftmaxPadsP(output_data, outer_size, depth)) {
+          // P for the next P.V BATCH_MATMUL, rows padded to Kp bytes (see
+          // bert_plan.h NPU_PV_PAD); the FIFO delivers the rows back to back.
+          const int Kp = (depth + 7) & ~7, full = depth / 4, rem = depth % 4;
+          const int tail = Kp / 4 - full - (rem ? 1 : 0);
+          uint32_t cw = 0;   // bytes left over from the last FIFO word
+          int cn = 0;        // how many (0..3)
+          uint32_t* d = reinterpret_cast<uint32_t*>(pp);
+          for (int i = 0; i < outer_size; ++i) {
+            if (cn == 0) {
+              for (int w = 0; w < full; ++w) *d++ = op(NPU_VEC, 1, 0);
+            } else {
+              const int sl = 8 * cn, sr = 32 - sl;
+              for (int w = 0; w < full; ++w) {
+                const uint32_t x = op(NPU_VEC, 1, 0);
+                *d++ = cw | (x << sl);
+                cw = x >> sr;
+              }
+            }
+            if (rem) {
+              const uint32_t mask = (1u << (8 * rem)) - 1u;
+              if (cn >= rem) {
+                *d++ = cw & mask;
+                cw >>= 8 * rem;
+                cn -= rem;
+              } else {
+                const uint32_t x = op(NPU_VEC, 1, 0);
+                *d++ = (cw | (x << (8 * cn))) & mask;
+                cw = x >> (8 * (rem - cn));
+                cn += 4 - rem;
+              }
+            }
+            for (int w = 0; w < tail; ++w) *d++ = 0;
+          }
+          op(NPU_VEC, 2, 0);   // STOP
+#if FASTOPS_VERIFY
+          for (int i = 0; i < outer_size; ++i)   // host check: the real P too
+            memcpy(output_data + i * depth, pp + i * Kp, depth);
+#endif
+          return true;
+        }
         int e = 0;
         if (((uintptr_t)output_data & 3) == 0) {
           fifo_to_words(reinterpret_cast<uint32_t*>(output_data), total / 4);

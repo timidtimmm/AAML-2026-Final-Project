@@ -19,6 +19,24 @@ bool npu_gemm_s8(const int8_t* W, int N, const int8_t* X, int M, int K,
                  int32_t mult, int shift, int32_t out_off,
                  int32_t act_min, int32_t act_max, int8_t* out);
 
+// Same, with W and X already in rows of Kp bytes (K rounded up to 8,
+// padding bytes zero) and 4-byte aligned: no copy is made.
+bool npu_gemm_s8_padded(const int8_t* W, int N, const int8_t* X, int M, int K,
+                        int32_t w_off, int32_t x_off, const int32_t* bias,
+                        int32_t mult, int shift, int32_t out_off,
+                        int32_t act_min, int32_t act_max, int8_t* out);
+
+// P.V heads with padded operands (bert_plan.h NPU_PV_PAD): set by the
+// BATCH_MATMUL kernel for the reference loop of the same op. Head h uses
+// W = w + h * N * Kp and X = x + h * M * Kp.
+struct PvPad {
+  const int8_t* x;
+  const int8_t* w;
+  bool active;
+  long heads;   // statistics (host prints them)
+};
+PvPad& pv_pad();
+
 // Column sums of a GEMM output, captured while it is read back (G2). Filled
 // when the output feeds a single-row BATCH_MATMUL as its RHS (the A-layer
 // P*V, where every P is equal and only the column sums of V are needed);

@@ -707,6 +707,60 @@ bool GemvRowInt8(const OpData& data, const RuntimeShape& lhs_s, const int8_t* lh
 // RHS <..., C, B> X LHS <..., B, A>
 // where output is a C X A column-oriented, which is equivalent to
 // A X C row-oriented.
+// 4x4 byte transpose: rows w0..w3 in, columns out (little endian).
+inline void Transpose4x4(uint32_t w0, uint32_t w1, uint32_t w2, uint32_t w3,
+                         uint32_t* c0, uint32_t* c1, uint32_t* c2, uint32_t* c3) {
+  const uint32_t t0 = (w0 & 0x00ff00ffu) | ((w1 << 8) & 0xff00ff00u);
+  const uint32_t t1 = ((w0 >> 8) & 0x00ff00ffu) | (w1 & 0xff00ff00u);
+  const uint32_t t2 = (w2 & 0x00ff00ffu) | ((w3 << 8) & 0xff00ff00u);
+  const uint32_t t3 = ((w2 >> 8) & 0x00ff00ffu) | (w3 & 0xff00ff00u);
+  *c0 = (t0 & 0xffffu) | (t2 << 16);
+  *c1 = (t1 & 0xffffu) | (t3 << 16);
+  *c2 = (t0 >> 16) | (t2 & 0xffff0000u);
+  *c3 = (t1 >> 16) | (t3 & 0xffff0000u);
+}
+
+// V [H][K][D] -> per head V^T [D][Kp], zero past K. v must be word aligned
+// and D a multiple of 4. kD / kKp (when not 0) fix D / Kp at compile time.
+template <int kD, int kKp>
+void PadTransposeV(const int8_t* v, int8_t* pw, int H, int K, int D_, int Kp_) {
+  const int D = kD ? kD : D_, Kp = kKp ? kKp : Kp_;
+  const int K4 = K & ~3;
+  for (int h = 0; h < H; ++h) {
+    const int8_t* vh = v + (size_t)h * K * D;
+    int8_t* ph = pw + (size_t)h * D * Kp;
+    for (int k0 = 0; k0 < K4; k0 += 4) {
+      const int8_t* s = vh + (size_t)k0 * D;
+      int8_t* o = ph + k0;
+      for (int d0 = 0; d0 < D; d0 += 4, s += 4, o += 4 * Kp) {
+        uint32_t c0, c1, c2, c3;
+        Transpose4x4(*(const uint32_t*)s, *(const uint32_t*)(s + D),
+                     *(const uint32_t*)(s + 2 * D), *(const uint32_t*)(s + 3 * D),
+                     &c0, &c1, &c2, &c3);
+        *(uint32_t*)o = c0;
+        *(uint32_t*)(o + Kp) = c1;
+        *(uint32_t*)(o + 2 * Kp) = c2;
+        *(uint32_t*)(o + 3 * Kp) = c3;
+      }
+    }
+    for (int k0 = K4; k0 < Kp; k0 += 4) {   // last rows and the zero padding
+      const int rows = K - k0;
+      for (int d0 = 0; d0 < D; d0 += 4) {
+        const int8_t* s = vh + (size_t)k0 * D + d0;
+        uint32_t w[4] = {0, 0, 0, 0};
+        for (int r = 0; r < 4 && r < rows; ++r) w[r] = *(const uint32_t*)(s + r * D);
+        uint32_t c0, c1, c2, c3;
+        Transpose4x4(w[0], w[1], w[2], w[3], &c0, &c1, &c2, &c3);
+        int8_t* o = ph + (size_t)d0 * Kp + k0;
+        *(uint32_t*)o = c0;
+        *(uint32_t*)(o + Kp) = c1;
+        *(uint32_t*)(o + 2 * Kp) = c2;
+        *(uint32_t*)(o + 3 * Kp) = c3;
+      }
+    }
+  }
+}
+
 TfLiteStatus BatchMatMulEval(TfLiteContext* context, TfLiteNode* node) {
   EvalOpContext op_context(context, node);
   OpData* op_data = op_context.op_data;
@@ -786,10 +840,51 @@ TfLiteStatus BatchMatMulEval(TfLiteContext* context, TfLiteNode* node) {
                                        : const_cast<TfLiteEvalTensor*>(lhs);
   TF_LITE_ENSURE(context, rhs_tensor != nullptr);
   TF_LITE_ENSURE(context, lhs_tensor != nullptr);
+  // AAML: P.V with P already in padded rows (bert_plan.h NPU_PV_PAD): the
+  // transposed V goes straight into padded rows too, for the NPU.
+  PvPad& pv = pv_pad();
+  pv.active = false;
+  if (lhs->type == kTfLiteInt8 && !adj_x && !adj_y && !op_data->rhs_is_constant_tensor &&
+      rhs_dims_count == 4 && lhs_dims_count == 4 &&
+      orig_lhs_shape.Dims(0) == 1 && orig_rhs_shape.Dims(0) == 1 &&
+      orig_lhs_shape.Dims(1) == orig_rhs_shape.Dims(1) &&
+      orig_lhs_shape.Dims(3) == orig_rhs_shape.Dims(2)) {
+    const int H = orig_rhs_shape.Dims(1), K = orig_rhs_shape.Dims(2), D = orig_rhs_shape.Dims(3);
+    const int Kp = (K + 7) & ~7;
+    const int8_t* px = bertplan::PvPaddedP(tflite::micro::GetTensorData<int8_t>(lhs),
+                                           H * orig_lhs_shape.Dims(2), K);
+    int8_t* pw = px ? bertplan::PvPaddedW(H * D, K) : nullptr;
+    if (pw) {
+      const int8_t* v = tflite::micro::GetTensorData<int8_t>(rhs);
+      if ((D & 3) == 0 && ((uintptr_t)v & 3) == 0) {
+        if (D == 64 && Kp == 128)
+          PadTransposeV<64, 128>(v, pw, H, K, D, Kp);
+        else
+          PadTransposeV<0, 0>(v, pw, H, K, D, Kp);
+      } else {
+        for (int h = 0; h < H; ++h)
+          for (int d = 0; d < D; ++d) {
+            const int8_t* src = v + (size_t)h * K * D + d;
+            int8_t* dst = pw + ((size_t)h * D + d) * Kp;
+            int k = 0;
+            for (; k < K; ++k) dst[k] = src[(size_t)k * D];
+            for (; k < Kp; ++k) dst[k] = 0;
+          }
+      }
+      pv.x = px;
+      pv.w = pw;
+      pv.active = true;
+    } else if (px) {
+      abort();   // the real P was not written
+    }
+  }
   if (!adj_y) {
     // TODO(b/154760341): Constant tensors should already be transposed, but
     // we transpose once if necessary for now.
     if (!(op_data->rhs_is_constant_tensor && op_data->rhs_is_transposed)) {
+#if !FASTOPS_VERIFY
+      if (!pv.active)   // (host check builds: the reference path needs it)
+#endif
       TransposeRowsColumns(*rhs, rhs_tensor);
       op_data->rhs_is_transposed = true;
     }
@@ -811,10 +906,13 @@ TfLiteStatus BatchMatMulEval(TfLiteContext* context, TfLiteNode* node) {
           tflite::micro::GetTensorShape(output),
           tflite::micro::GetTensorData<float>(output));
       break;
-    case kTfLiteInt8:
-      return EvalInt8(context, *op_data, lhs_shape, *lhs_tensor, rhs_shape,
-                      *rhs_tensor, tflite::micro::GetTensorShape(output),
-                      output);
+    case kTfLiteInt8: {
+      const TfLiteStatus st =
+          EvalInt8(context, *op_data, lhs_shape, *lhs_tensor, rhs_shape,
+                   *rhs_tensor, tflite::micro::GetTensorShape(output), output);
+      pv.active = false;
+      return st;
+    }
     case kTfLiteInt16:
       return EvalInt16(context, *op_data, lhs_shape, *lhs_tensor, rhs_shape,
                        *rhs_tensor, tflite::micro::GetTensorShape(output),

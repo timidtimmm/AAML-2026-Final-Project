@@ -99,6 +99,8 @@ GemmColSums& gemm_colsums() {
 
 namespace {
 // x ^ 0x80 per byte, split into the even / odd byte lanes
+bool g_padded;   // npu_gemm_s8_padded: rows already Kp bytes, padding zero
+
 inline void colsum_add(uint32_t w, uint32_t& e, uint32_t& o) {
   const uint32_t u = w ^ 0x80808080u;
   e += u & 0x00ff00ffu;
@@ -117,8 +119,8 @@ static bool npu_gemm_impl(const int8_t* W, int N, const int8_t* X, int M, int K,
   if (Kw > kMaxKw) return false;
 
   // Rows must be 4-byte aligned for the NPU's word reads.
-  const bool x_ok = (K == Kp) && (((uintptr_t)X & 3) == 0);
-  const bool w_ok = (K == Kp) && (((uintptr_t)W & 3) == 0);
+  const bool x_ok = (g_padded || K == Kp) && (((uintptr_t)X & 3) == 0);
+  const bool w_ok = (g_padded || K == Kp) && (((uintptr_t)W & 3) == 0);
   if (!x_ok && M * Kp > kPackBytes) return false;
   if (!w_ok && N * Kp > kPackBytes) return false;
 #if !NPU_HW_ROWSUM
@@ -426,4 +428,20 @@ bool npu_gemm_s8(const int8_t* W, int N, const int8_t* X, int M, int K,
   return npu_gemm_impl(W, N, X, M, K, w_off, x_off, bias, mult, shift, out_off,
                        act_min, act_max, out);
 #endif
+}
+
+bool npu_gemm_s8_padded(const int8_t* W, int N, const int8_t* X, int M, int K,
+                        int32_t w_off, int32_t x_off, const int32_t* bias,
+                        int32_t mult, int shift, int32_t out_off,
+                        int32_t act_min, int32_t act_max, int8_t* out) {
+  g_padded = true;
+  const bool ok = npu_gemm_s8(W, N, X, M, K, w_off, x_off, bias, mult, shift, out_off,
+                              act_min, act_max, out);
+  g_padded = false;
+  return ok;
+}
+
+PvPad& pv_pad() {
+  static PvPad p = {nullptr, nullptr, false, 0};
+  return p;
 }

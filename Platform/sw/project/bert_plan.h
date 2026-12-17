@@ -93,16 +93,33 @@ const int8_t* FusedKeep();   // host check builds: copy of what the FC wrote
 // TRANSPOSE's result [1, M, H, D]: base + m * row_stride + n. The TRANSPOSE
 // then only records a deferred copy (fastops::LazyCopy) of that buffer.
 // Call BmmTransposedHead() after each head written this way.
-// The residual ADD + LayerNorm on the NPU without writing x (fast_ops.h
-// VecState, LnTail): 0 = run the ops one by one.
-#ifndef NPU_LN_FUSE
-#define NPU_LN_FUSE 1
-#endif
 #ifndef NPU_BMM_TRANSPOSE
 #define NPU_BMM_TRANSPOSE 1
 #endif
 int8_t* BmmWritesTransposed(const void* out, int M, int N, int* row_stride);
 void BmmTransposedHead();
+
+// The residual ADD + LayerNorm on the NPU without writing x (fast_ops.h
+// VecState, LnTail): 0 = run the ops one by one.
+#ifndef NPU_LN_FUSE
+#define NPU_LN_FUSE 1
+#endif
+
+// P.V with K % 8 != 0. The NPU reads rows of a multiple of 8 bytes, so P and
+// the transposed V would be copied into padded rows before each head. Instead,
+// when a SOFTMAX output P is only read by the next P.V BATCH_MATMUL, the
+// SOFTMAX writes P directly in padded rows (SoftmaxPadsP, the real P is then
+// not written) and the BATCH_MATMUL transposes V directly into padded rows.
+#ifndef NPU_PV_PAD
+#define NPU_PV_PAD 1
+#endif
+// SOFTMAX running now, output `out` = rows x depth: the buffer to write P to
+// (row r at r * Kp, Kp = depth rounded up to 8, padding zero), or nullptr.
+int8_t* SoftmaxPadsP(const void* out, int rows, int depth);
+// BATCH_MATMUL running now, P = `p`: the padded P written by the SOFTMAX, or nullptr.
+const int8_t* PvPaddedP(const void* p, int rows, int depth);
+// Buffer for the transposed V in padded rows (rows x Kp).
+int8_t* PvPaddedW(int rows, int depth);
 
 }  // namespace bertplan
 
