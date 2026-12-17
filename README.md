@@ -33,6 +33,10 @@ Please specify any additional comment you want the TAs to know when grading your
   - AXI 介面、AXI 設定、bridge、`build_SoC.tcl`、`.xdc`、mcycle 計數器都沒有更動。
 - **NPU（`NPU.v`）**：`LOAD_X` 的 `rs2[30] = 1` 為非同步載入；VEC 可以在 a 還在載入時開始，每個元素等到它需要的資料寫進 X_mem 才送出（`fast_ops.h` 的 `NPU_VEC_STREAM`）。NPU 的 AXI 介面沒有改。
 - **A 層的 P·V**：P 全部相同時只需要 V 的行總和。V 的 FC 在讀回 NPU 結果時順便累加行總和（`npu_gemm.cc`，`NPU_GEMM_COLSUM`），P·V 直接使用；只有在 `bert_plan` 確認該 FC 的輸出經過 RESHAPE → TRANSPOSE 成為單列 BatchMatMul 的 RHS、而且是同一次推論時才使用，否則照常讀 V。結果與完整計算逐位元相同。
+- **省掉 attention 前後的 TRANSPOSE**（純軟體，`bert_plan.cc`、`npu_gemm.cc`）：
+  - Q / K / V 的 FC 讀回 NPU 結果時，直接以 head-major 排列寫進後面 TRANSPOSE 的輸出 buffer，RESHAPE 與 TRANSPOSE 不再執行（`NPU_FC_TRANSPOSE`）。只有在依 planner 配好的位址確認「那塊記憶體上沒有其他仍要被讀的張量」時才這樣做，否則照原本的路徑。
+  - P·V 的每個 head 讀回時，直接以 token-major（TRANSPOSE 之後的）排列寫在 BatchMatMul 自己的輸出 buffer；TRANSPOSE 只記一筆延遲複製，由後面的 RESHAPE 與 FC 直接讀這塊 buffer（`NPU_BMM_TRANSPOSE`）。
+  - 寫入的位元組與原本 TRANSPOSE 的結果完全相同，只是少搬一次資料。
 - FC / BatchMatMul 的 NPU 呼叫除了 `reference/fully_connected.h`、`reference/batch_matmul.h`，也有一部分寫在 `tflm_patches` 的 `micro/kernels/batch_matmul.cc`。
 - 編譯使用助教提供的預設 `Platform/sw/project.mk`，沒有自訂設定。
 
@@ -42,7 +46,8 @@ Please specify any additional comment you want the TAs to know when grading your
 |---|---|---|---|
 | 原始 baseline（`2d52306`） | 3.19 × 10⁸ | 約 4.9 s | 約 24.5 s |
 | 12/16（`ded87f2`） | 6.92～7.09 × 10⁷ | 約 1.07 s | 5.37 s |
-| **12/17（overnight）** | **5.77～5.93 × 10⁷** | **約 0.90 s** | **4.50 s** |
+| 12/17（overnight） | 5.77～5.93 × 10⁷ | 約 0.90 s | 4.50 s |
+| **12/17（去掉 TRANSPOSE）** | **5.32～5.48 × 10⁷** | **約 0.83 s** | **4.16 s** |
 
 5 筆公開測資全部 PASS。Timing：WNS +0.125 ns、WHS +0.012 ns。NPU 資源：LUT 7,678、FF 5,532、RAMB36 50、RAMB18 52、DSP 159。
 

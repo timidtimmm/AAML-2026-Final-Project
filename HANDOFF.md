@@ -200,7 +200,7 @@ softmax 走 SMX、GEMM 走雙緩衝沒有開關（它們不碰 cache 一致性�
 | 拉高時脈（E） | 時間 −7%（70 MHz）～ −13%（75 MHz） | 見 §0 第 4 步；要上板跑 Vivado |
 | GEMM 再加倍到 256 MAC / 拍（一個 DSP 算兩個 int8 乘法，或 32 lane） | 約 0.8～1.0 × 10⁷ | CPU 現在約 1.0 × 10⁷ 在等 RUN；BRAM 多約 16 塊，timing 較緊 |
 | VEC 一拍 2 個元素，VEC READ 一次回 2 個 word | 約 0.5～0.8 × 10⁷ | element-wise 現在 NPU 和 CPU 兩邊都快滿了，要一起加速 |
-| 第 1、4 層的 Q / K TRANSPOSE 也延遲：NPU 的 LOAD_X 支援「每列 16 word、列距 512 byte」 | 約 0.2～0.3 × 10⁷ | 要改 NPU loader |
+| ~~第 1、4 層的 Q / K TRANSPOSE 也延遲~~（12/17 已用純軟體做掉，見第 13 節） | — | — |
 
 ## 9. 常用指令
 
@@ -382,6 +382,8 @@ SIM_FILL=5 SIM_WLAT=45 SIM_LAT_MIN=25 SIM_LAT_MAX=40 SIM_UART_CYCLES=0 \
 | G2 | `npu_gemm.cc`、`npu_gemm.h`、`batch_matmul.cc`、`bert_plan.cc`（`OutputIsGemvRhsVia`、`CurrentOp`） | `NPU_GEMM_COLSUM` |
 | T1 | `fast_ops.h` `ScaledTablesFor` | `NPU_SCALED_CACHE` |
 | T2 | `reference/softmax.h` `SoftmaxInt8Fast` | — |
+| F1（12/17 白天） | `bert_plan.cc` `FcWritesTransposed`、`npu_gemm.cc` | `NPU_FC_TRANSPOSE` |
+| F2（12/17 白天） | `bert_plan.cc` `BmmWritesTransposed`、`npu_gemm.cc`、`micro/kernels/reshape.cc`（延遲複製往下接） | `NPU_BMM_TRANSPOSE` |
 | per-op profiling | `bert_plan.cc` `Wrapped<K>`、`op_profiler.cc` | `OP_PROFILE`（預設關；要印出還需要在 `tflm_runner.cc` 呼叫 `op_profiler_print`，不要提交那個改動） |
 
 注意：`project.mk` 的 `APP_DEFINES` 只傳給 app 的原始碼，**不會傳給 TFLM kernel**（`fast_ops.h` 在 kernel 裡被編譯），要關掉 kernel 裡的功能請直接改原始碼的預設值。
@@ -389,3 +391,13 @@ SIM_FILL=5 SIM_WLAT=45 SIM_LAT_MIN=25 SIM_LAT_MAX=40 SIM_UART_CYCLES=0 \
 ### 12.4 板子
 
 - 按 CPU Reset 之後再跑「不一樣的程式」有機會卡在 `AllocateTensors()`；先 `make prog`（RTL 沒變時只燒 bitstream，約 1 分鐘）再 `make run` 就正常。助教的流程是 `make prog && make run`，不受影響。
+
+## 13. 12/17 白天：去掉 attention 前後的 TRANSPOSE（F1、F2）
+
+不用改 RTL。板上 5 筆合計 **4498 ms → 4157 ms**（5/5 PASS，bitstream 和 overnight 相同）；RTL 模擬 55.19 M / 54.10 M → 51.80 M / 50.28 M（第 1 / 2 筆）。詳細過程在 `Final_project/optimization_log.md`。
+
+- 為什麼不用 strided LOAD_X：第 2 層 K 的 FC 輸出（t167）和下一個 Q 的 FC 輸出（t170）被 planner 放在同一塊，K 的原始資料在 BMM 之前就被蓋掉。
+- **F1**：FC → RESHAPE → TRANSPOSE(0,2,1,3)。FC 讀回時直接寫 TRANSPOSE 的輸出（head-major：`(n / D) * L * D + m * D + n % D`），RESHAPE / TRANSPOSE 在 wrapper 直接跳過。只有在 TRANSPOSE 輸出那塊記憶體上的其他張量「FC 之前就不再被讀」或「TRANSPOSE 之後才被寫」時才做（`DstFree`，依 planner 的位址和每個張量的最後讀取 op 檢查）。每次推論 6 次（第 2、5 層的 K / Q / V）。
+- **F2**：P·V 的 BatchMatMul → TRANSPOSE(0,2,1,3)。目的地和 P 重疊，不能直接寫；改成每個 head 以 token-major 寫在 BMM 自己的輸出 buffer，TRANSPOSE 只記 `LazyCopy`，`reshape.cc` 把它往下接，FC 用 `LazyTake` 直接讀。`LazyFlush` 改成 `memmove`（接起來的來源和目的地在 planner 裡可能重疊）。每次推論 8 次。
+- 驗證：host VERIFY 模式下，被跳過的 op 照樣真的跑一次，和融合寫出的結果逐位元比對（`fc_tr_checked`、`bmm_tr_checked`）。關掉 VERIFY 的 host 版本（板子走的路徑）另外放在筆電的 `host_nv/`（未提交），5/5 PASS、cmp 40/40。
+
