@@ -529,3 +529,20 @@ GEMM 已經是 MAC 數量的上限（256 MAC/拍，整個模型約 3.1 G MAC ≈
 | `BatchMatMulEval` | 0.80 M | 第 1、4 層 P·V 的 V 轉置（`PadTransposeV`） |
 | `Scaled` | 0.62 M | |
 | `GemvRowInt8` | 0.52 M | |
+
+### 19.2 MEAN 分桶索引、DstFree（分支 `mean-bk`、`dstfree`）
+
+板上 5 筆 2287 ms → **2252 ms**（5/5 PASS，每筆 3.14～3.17 × 10⁷ cycles，bitstream 不變）。
+
+| commit | 內容 | RTL 模擬（第 1 / 2 筆） |
+|---|---|---|
+| `9de5305` | MEAN 的門檻查詢：Prepare 把「門檻所在的範圍」（lo[1]～lo[nq−1]）分成 1024 格，每格記下起點對應的輸出；`Invoke()` 查格子後往前比 0～1 次。第一版把整個 [−128n, 127n] 分格，門檻全擠在少數格子裡，反而變慢。host 驗證版對每組參數的所有總和比對 float 公式和舊的二分搜尋 | 29.89 M / 29.38 M |
+| `db883b6` | `DstFree`（F1 融合的檢查，第一次推論時每個 FC 算一次）先比生命週期再算位址重疊，不用對每個張量算 byte 數。結果相同，只影響第 1 筆 | 29.60 M / 29.37 M |
+
+### 19.3 試過沒用的：V 的 FC 直接寫出 V^T
+
+第 1、4 層把 V 的 FC 運算元對調（權重放 X_mem、token 當 W lane），直接寫出補齊的 V^T，省掉 `PadTransposeV`（約 0.8 M）。結果相同，但 FC 本身多了約 0.8 M：權重 256 KB 要分 3 次同步 LOAD_X，加上 512 列、每列 128 byte 的寫回。總共沒有變快，沒有提交（patch 在筆電 `~/AAML/Final/fc_vt_attempt.patch`）。
+
+### 19.4 75 MHz
+
+12/17 的時序報告裡，75 MHz 會失敗的路徑幾乎都是 CPU 的 MEM 階段 stall 扇出到前端指令佇列的 CE（4006 條裡有 3842 條）。要修必須改 CPU 管線，凍結前來不及驗證，沒有做。

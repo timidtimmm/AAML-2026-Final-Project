@@ -70,7 +70,8 @@ Please specify any additional comment you want the TAs to know when grading your
 | 12/17（VEC READ 加快） | 3.68～3.74 × 10⁷ | 約 0.53 s | 2.64 s |
 | 12/17（P·V 補齊、AXI 讀取 2 筆在途） | 3.41～3.47 × 10⁷ | 約 0.49 s | 2.46 s |
 | 12/17（`-flto`） | 3.31～3.37 × 10⁷ | 約 0.48 s | 2.39 s |
-| **12/18（softmax 倒數加快、TANH / RSQRT 查表）** | **3.19～3.24 × 10⁷** | **約 0.46 s** | **2.29 s** |
+| 12/18（softmax 倒數加快、TANH / RSQRT 查表） | 3.19～3.24 × 10⁷ | 約 0.46 s | 2.29 s |
+| **12/18（MEAN 分桶索引）** | **3.14～3.17 × 10⁷** | **約 0.45 s** | **2.25 s** |
 
 5 筆公開測資全部 PASS。Timing（70 MHz）：WNS +0.093 ns、WHS +0.009 ns。NPU 資源：LUT 9,344、FF 6,333、RAMB36 50、RAMB18 54、DSP 170。
 
