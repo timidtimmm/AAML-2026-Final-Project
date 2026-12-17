@@ -497,3 +497,10 @@ LayerNorm 的 11 個 op：a 殘差 ADD → x、a+1 MEAN、a+2 SQUARED_DIFFERENCE
 
 GEMM 已經是 MAC 數量的上限（256 MAC/拍，整個模型約 3.1 G MAC ≈ 12.2 M cycles）。剩下的候選每項都只有約 3%：VEC 引擎一拍兩個元素（RTL 大改）、75 MHz（要改好幾條 CPU 路徑）。
 
+
+## 18. 12/17 深夜：`-flto`（自訂 project.mk）
+
+- `Platform/sw/project.mk` 用 `git add -f` 放進 repo（助教同意有自訂編譯設定時這樣做）。內容是助教的預設值，加上一行 `override COMMON_FLAGS = <Makefile 原本的旗標> -flto`，所以 TFLM 也一起做 LTO。
+- 只對 app/project 做 LTO（`APP_DEFINES += -flto`）：RTL 模擬 32.19 M → 32.14 M，幾乎沒差。全部做：31.66 M。
+- 板上：5 筆 2455 ms → **2385 ms**，5/5 PASS，bitstream 不變。
+- 換編譯旗標之後要清 `Platform/build/sw/obj`，不然會沿用舊的 object。

@@ -52,7 +52,7 @@ Please specify any additional comment you want the TAs to know when grading your
 - **GEMM 提早載入權重**（`npu_gemm.cc`，`NPU_W_PREFETCH`）：W 的兩個 bank 輪流使用，RUN(t) 之後就先發 LOAD_W(t+2)。
 - **第 1、4 層 P·V 的補齊**（`softmax.h`、`batch_matmul.cc`、`batch_matmul.h`、`bert_plan.cc`，`NPU_PV_PAD`）：P·V 的 K = 125 不是 8 的倍數，NPU 需要每列補到 128 byte。softmax 從 NPU 讀回 P 時直接寫成補齊的列（補 0），BatchMatMul 直接把 V 轉置成補齊的列（補 0），省掉一次搬移與一次轉置。補的 0 對內積沒有貢獻，結果逐位元相同；只有在 softmax 的輸出唯一的讀者就是這個 BatchMatMul 時才這樣做。
 - FC / BatchMatMul 的 NPU 呼叫除了 `reference/fully_connected.h`、`reference/batch_matmul.h`，也有一部分寫在 `tflm_patches` 的 `micro/kernels/batch_matmul.cc`。
-- 編譯使用助教提供的預設 `Platform/sw/project.mk`，沒有自訂設定。
+- **自訂 `Platform/sw/project.mk`（已用 `git add -f` 放進 repo，請用這份編譯）**：模型、arena 等設定和助教的預設相同，只多一行把 Makefile 的 `COMMON_FLAGS` 換成原本的旗標加上 `-flto`，讓應用程式與 TFLM 的所有 object 都做 link-time optimization。只影響編譯器的最佳化，程式邏輯不變，5 筆結果相同。
 
 ## 成果（板上實測；70 MHz 以前為 65 MHz）
 
@@ -68,7 +68,8 @@ Please specify any additional comment you want the TAs to know when grading your
 | 12/17（70 MHz） | 3.94～4.01 × 10⁷ | 約 0.57 s | 2.84 s |
 | 12/17（提早載入權重） | 3.77～3.83 × 10⁷ | 約 0.54 s | 2.71 s |
 | 12/17（VEC READ 加快） | 3.68～3.74 × 10⁷ | 約 0.53 s | 2.64 s |
-| **12/17（P·V 補齊、AXI 讀取 2 筆在途）** | **3.41～3.47 × 10⁷** | **約 0.49 s** | **2.46 s** |
+| 12/17（P·V 補齊、AXI 讀取 2 筆在途） | 3.41～3.47 × 10⁷ | 約 0.49 s | 2.46 s |
+| **12/17（`-flto`）** | **3.31～3.37 × 10⁷** | **約 0.48 s** | **2.39 s** |
 
 5 筆公開測資全部 PASS。Timing（70 MHz）：WNS +0.093 ns、WHS +0.009 ns。NPU 資源：LUT 9,344、FF 6,333、RAMB36 50、RAMB18 54、DSP 170。
 
