@@ -21,6 +21,8 @@ int32_t vt1[256], vt2[256];
 int v_kind;
 uint32_t v_Ha = 1, v_Pa = 1, v_Hb = 1, v_Pb = 1, v_ha, v_pa, v_hb, v_pb;
 bool q_mode;                       // VEC READ pops QSTART results
+uint32_t v_rlen, v_rcnt, v_row;    // VEC row sums (READ_RSUM)
+int32_t v_racc, rsum_mem[256];
 // SMX (softmax)
 uint32_t sm_expT[256], sm_accT[256];
 int sm_L, sm_rows;
@@ -133,7 +135,8 @@ uint32_t software_cfu_raw(uint32_t funct3, uint32_t funct7, CfuWord rs1, CfuWord
           case 1: v_Ha = rs2 & 0x1ffff; break;
           case 2: v_Pa = rs2 & 0x1ffff; break;
           case 3: v_Hb = rs2 & 0x1ffff; break;
-          default: v_Pb = rs2 & 0x1ffff; break;
+          case 4: v_Pb = rs2 & 0x1ffff; break;
+          default: v_rlen = rs2 & 0x1ffff; break;
         }
       }
       else if ((sel >> 12 & 15) == 2) {
@@ -149,7 +152,12 @@ uint32_t software_cfu_raw(uint32_t funct3, uint32_t funct7, CfuWord rs1, CfuWord
       return 0;
     }
     case 7: {  // VEC
-      if ((rs1 & 3) == 0) { v_ha = v_pa = v_hb = v_pb = 0; q_mode = sm_mode = false; return 0; }   // START
+      if ((rs1 & 3) == 0) {   // START
+        v_ha = v_pa = v_hb = v_pb = 0; q_mode = sm_mode = false;
+        v_rcnt = v_row = 0; v_racc = 0;
+        return 0;
+      }
+      if ((rs1 & 3) == 3) return (uint32_t)rsum_mem[rs2 & 255];   // READ_RSUM
       if ((rs1 & 3) == 2) { q_mode = sm_mode = false; return 0; }                                 // STOP
       return next_word();
     }
@@ -198,6 +206,13 @@ uint32_t next_word() {
         if (o < q_min) o = q_min;
         if (o > q_max) o = q_max;
         w |= (uint32_t)(uint8_t)o << (8 * j);
+        if (v_rlen) {
+          v_racc += (int8_t)o;
+          if (++v_rcnt == v_rlen) {
+            if (v_row < 256) rsum_mem[v_row++] = v_racc;
+            v_rcnt = 0; v_racc = 0;
+          }
+        }
         if (++v_ha == v_Ha) { v_ha = 0; if (++v_pa == v_Pa) v_pa = 0; }
         if (++v_hb == v_Hb) { v_hb = 0; if (++v_pb == v_Pb) v_pb = 0; }
       }

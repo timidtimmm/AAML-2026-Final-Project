@@ -66,6 +66,8 @@ bool OutputFeedsGemv();
 int OutputIsGemvRhsVia(const void* out);
 // Index of the op running now (-1 if unknown).
 int CurrentOp();
+// Inferences started so far (GetStats().inferences).
+int InferenceCount();
 
 // FC -> RESHAPE -> TRANSPOSE(0, 2, 1, 3) fusion. For the op running now (a
 // FULLY_CONNECTED writing `out`, M x N): if its output only reaches such a

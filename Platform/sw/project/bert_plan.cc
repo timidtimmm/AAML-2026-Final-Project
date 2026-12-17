@@ -1276,6 +1276,7 @@ void BmmTransposedHead() {
 #if FASTOPS_VERIFY
 const int8_t* FusedKeep() { return g_fuse_keep; }
 #endif
+int InferenceCount() { return g_stats.inferences; }
 int CurrentOp() { return (g_static_ok && g_active) ? g_last_idx : -1; }
 int OutputIsGemvRhsVia(const void* out) {
   if (!g_active) return -1;

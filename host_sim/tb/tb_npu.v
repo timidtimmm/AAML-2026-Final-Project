@@ -412,11 +412,12 @@ module tb_npu;
         end
         // ================= VEC：逐元素運算 =================
         begin : vec_tests
-            integer vt, n, Ha, Pa, Hb, Pb, kind, e, ia, ib, ta, tb2, sv, nw, aa, bb, vchk, ob, vwb;
+            integer vt, n, Ha, Pa, Hb, Pb, kind, e, ia, ib, ta, tb2, sv, nw, aa, bb, vchk, ob, vwb, rl, rchk;
+            integer rexp [0:255];
             reg signed [31:0] tab1 [0:255];
             reg signed [31:0] tab2 [0:255];
             reg signed [7:0]  av, bv, expv;
-            vchk = 0;
+            vchk = 0;  rchk = 0;
             for (vt = 0; vt < 16; vt = vt + 1) begin
                 kind = vt % 4;
                 case (vt / 4)
@@ -446,6 +447,16 @@ module tb_npu;
                 npu_op(6, 32'h5000, kind, r);
                 npu_op(6, 32'h5001, Ha, r);  npu_op(6, 32'h5002, Pa, r);
                 npu_op(6, 32'h5003, Hb, r);  npu_op(6, 32'h5004, Pb, r);
+                // 列總和：列長 rl（n 的因數），每 4 個測試換一種
+                case (vt % 4)
+                    0: rl = (n % 512 == 0) ? 512 : 125;
+                    1: rl = (n % 100 == 0) ? 100 : 125;
+                    2: rl = 0;                               // 關閉
+                    default: rl = (n % 8 == 0) ? 8 : 125;    // 列多（> 256 列時只存前 256 列）
+                endcase
+                if (n % 125 == 0 && rl == 512) rl = 125;
+                npu_op(6, 32'h5005, rl, r);
+                for (e = 0; e < 256; e = e + 1) rexp[e] = 0;
                 npu_op(1, aa, (Pa + 3) / 4, r);                 // A → X_mem
                 npu_op(1, bb, ((Pb + 3) / 4) | 32'h80000000, r);  // B → B_mem
                 nw = (n + 3) / 4;
@@ -478,6 +489,7 @@ module tb_npu;
                     endcase
                     expv = ref_q(sv);
                     vchk = vchk + 1;
+                    if (rl != 0 && e / rl < 256) rexp[e / rl] = rexp[e / rl] + expv;
                     if ($signed(r[(e%4)*8 +: 8]) !== expv) begin
                         if (errors < 10) $display("ERROR VEC t=%0d kind=%0d e=%0d got %0d exp %0d", vt, kind, e,
                                                   $signed(r[(e%4)*8 +: 8]), expv);
@@ -488,10 +500,19 @@ module tb_npu;
                     $display("ERROR VEC WB wrote past the end (n=%0d)", n);  errors = errors + 1;
                 end
                 npu_op(7, 2, 0, r);                             // STOP
+                if (rl != 0)
+                    for (e = 0; e < n / rl && e < 256; e = e + 1) begin
+                        npu_op(7, 3, e, r);                     // READ_RSUM
+                        rchk = rchk + 1;
+                        if ($signed(r) !== rexp[e]) begin
+                            if (errors < 10) $display("ERROR RSUM t=%0d rl=%0d row=%0d got %0d exp %0d", vt, rl, e, $signed(r), rexp[e]);
+                            errors = errors + 1;
+                        end
+                    end
                 $display("vec test %0d: kind=%0d n=%0d Ha=%0d Pa=%0d Hb=%0d Pb=%0d last VEC read %0d cycles errors=%0d",
                          vt, kind, n, Ha, Pa, Hb, Pb, cyc, errors);
             end
-            $display("VEC elements checked: %0d", vchk);
+            $display("VEC elements checked: %0d, row sums checked: %0d", vchk, rchk);
         end
         // ================= SMX：int8 softmax =================
         begin : smx_tests

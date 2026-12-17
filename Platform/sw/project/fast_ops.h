@@ -27,8 +27,10 @@
 #endif
 
 
-namespace bertplan {
-bool OutputFeedsGemv();   // bert_plan.cc
+namespace bertplan {   // bert_plan.cc
+bool OutputFeedsGemv();
+int CurrentOp();
+int InferenceCount();
 }
 
 namespace fastops {
@@ -377,6 +379,22 @@ inline VecScratch& VecBuf() {
   return v;
 }
 
+// The NPU also adds up each row (the last output dimension) of the int8
+// results while they are produced. If the very next op is a MEAN over that
+// last dimension of this output (LayerNorm: residual ADD -> MEAN, SQDIFF ->
+// MEAN), SumLastAxis reads those sums (READ_RSUM) instead of loading the
+// output again. Valid for one use, same op chain and inference only.
+struct VecRowSums {
+  const int8_t* out;
+  int n, rlen, op, inf;
+  bool valid;
+  long captured, used;   // statistics (host prints them)
+};
+inline VecRowSums& VecRows() {
+  static VecRowSums r;   // .bss
+  return r;
+}
+
 // kind: 0 add, 1 sub, 2 mul, 3 squared difference. t1/t2: 256 entries, [v + 128]
 inline bool Vec(int kind, const int32_t* t1, const int32_t* t2, int32_t mult,
                 int shift, int32_t off, int32_t lo, int32_t hi,
@@ -418,6 +436,12 @@ inline bool Vec(int kind, const int32_t* t1, const int32_t* t2, int32_t mult,
   op(NPU_SET, 0x5002, (uint32_t)Pa);
   op(NPU_SET, 0x5003, (uint32_t)Hb);
   op(NPU_SET, 0x5004, (uint32_t)Pb);
+  VecRowSums& rsum = VecRows();
+  rsum.valid = false;
+  const int rlen = so.DimensionsCount() > 0 ? so.Dims(so.DimensionsCount() - 1) : 0;
+  const bool want_rows = NPU_VEC_ROWSUM && rlen >= 8 && rlen <= 65536 && n % rlen == 0 &&
+                         n / rlen <= 256 && bertplan::CurrentOp() >= 0;
+  op(NPU_SET, 0x5005, want_rows ? (uint32_t)rlen : 0u);
 #if NPU_VEC_STREAM
   // b first (synchronous), then a in the background: VEC starts at once and
   // each element waits only for its own word of a (NPU.v, LOAD_X rs2[30])
@@ -447,6 +471,15 @@ inline bool Vec(int kind, const int32_t* t1, const int32_t* t2, int32_t mult,
     for (int j = 0; e + j < n; ++j) out[e + j] = (int8_t)(w >> (8 * j));
   }
   op(NPU_VEC, 2, 0);   // STOP: engine idle again before any other NPU instruction
+  if (want_rows) {
+    rsum.out = out;
+    rsum.n = n;
+    rsum.rlen = rlen;
+    rsum.op = bertplan::CurrentOp();
+    rsum.inf = bertplan::InferenceCount();
+    rsum.valid = true;
+    ++rsum.captured;
+  }
   return true;
 }
 
@@ -721,6 +754,17 @@ inline bool SumLastAxis(const In* in, const int* in_dims, int num_dims,
   const int inner = in_dims[num_dims - 1];
   int rows = 1;
   for (int i = 0; i < num_dims - 1; ++i) rows *= in_dims[i];
+  // the previous op's VEC already summed these rows (see VecRowSums)
+  VecRowSums& rs = VecRows();
+  if (NPU_VEC_ROWSUM && rs.valid && sizeof(In) == 1 && (In)-1 < 0 &&
+      (const void*)in == (const void*)rs.out && inner == rs.rlen && rows * inner == rs.n &&
+      bertplan::CurrentOp() == rs.op + 1 && bertplan::InferenceCount() == rs.inf) {
+    rs.valid = false;
+    ++rs.used;
+    for (int r = 0; r < rows; ++r)
+      out[r] = (Out)(out[r] + (Out)(int32_t)npu_hw::op(NPU_VEC, 3, (uintptr_t)r));
+    return true;
+  }
   // int8 rows on the NPU: RUN with W = all ones gives C[.][m] = sum_k X[m][k]
   // (exact integer sums, any order). Rows of whole word pairs, up to 255 per RUN.
   if (NPU_HW_MEAN && sizeof(In) == 1 && (In)-1 < 0 && sizeof(Out) == 4 && (inner & 7) == 0 &&

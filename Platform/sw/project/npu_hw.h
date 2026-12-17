@@ -16,7 +16,7 @@
 #define NPU_READ_C 4   // rs1 = m | (c bank << 9), rs2 = lane
 #define NPU_READ_Q 5   // QSTART: rs1 = rows | (c bank << 9), rs2 = groups; results via NPU_VEC read
 #define NPU_SET    6   // rs1 = selector, rs2 = value
-#define NPU_VEC    7   // rs1 = 0 start, 1 next 4 element-wise results, 2 stop
+#define NPU_VEC    7   // rs1 = 0 start, 1 next 4 element-wise results, 2 stop, 3 row sum rs2 (READ_RSUM)
 #define NPU_SMX    0   // int8 softmax: rs1[31:28] = sub-op (see NPU.v)
 
 // SMX sub-ops (rs1[31:28])
@@ -36,6 +36,9 @@
 #endif
 #ifndef NPU_VEC_STREAM      // VEC starts while a is still loading (needs the bitstream with async LOAD_X)
 #define NPU_VEC_STREAM 1
+#endif
+#ifndef NPU_VEC_ROWSUM      // VEC also sums each output row; the next op's MEAN uses it (needs READ_RSUM)
+#define NPU_VEC_ROWSUM 1
 #endif
 
 namespace npu_hw {

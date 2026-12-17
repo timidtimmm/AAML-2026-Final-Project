@@ -38,10 +38,13 @@
 //                       rs1[15:12] = 2 → 參數 rs1[2:0]：0 mult、1 shift、2 out_off、3 act_min、4 act_max、5 row_en
 //                       rs1[15:12] = 3 → vt1[rs1[7:0]] = rs2（VEC 的 a 表）
 //                       rs1[15:12] = 4 → vt2[rs1[7:0]] = rs2（VEC 的 b 表）
-//                       rs1[15:12] = 5 → VEC 參數 rs1[2:0]：0 種類（0 加、1 減、2 乘、3 差的平方）、1 Ha、2 Pa、3 Hb、4 Pb
+//                       rs1[15:12] = 5 → VEC 參數 rs1[2:0]：0 種類（0 加、1 減、2 乘、3 差的平方）、1 Ha、2 Pa、3 Hb、4 Pb、
+//                                        5 列長 R（0 = 不算列總和）
 //   funct3 = 7  VEC   ：rs1[1:0] = 0 → START：從第 0 個元素開始，引擎每拍算一個元素，結果放進 16 個 word 的 FIFO
 //                       rs1[1:0] = 1 → READ ：從 FIFO 拿下 4 個結果（4 個 int8，第一個在 [7:0]）
 //                       rs1[1:0] = 2 → STOP ：停下引擎、等管線清空（之後才能用其他指令）
+//                       rs1[1:0] = 3 → READ_RSUM：rs2 = 列 r → 回傳上一次 VEC 第 r 列（每 R 個結果一列）int8 結果的總和
+//                                     （r < 256；START 之後重新開始算，STOP 之後才完整）
 //                       第 e 個元素：a = A[(e / Ha) % Pa]、b = B[(e / Hb) % Pb]（A 在 X_mem、B 在 B_mem，int8）
 //                       ta = vt1[a]、tb = vt2[b]；s = ta+tb / ta-tb / ta*tb / (ta-tb)^2
 //                       out = clamp(MBQM(s, mult, shift) + out_off, act_min, act_max)（和 READ_Q 同一套參數）
@@ -335,6 +338,18 @@ module NPU (
     // QSTART：從送出到推進 FIFO 要 6 拍 → 最多 6 個 word 在路上，FIFO 少於 10 格才送（9 + 6 ≤ 16）
     // （VEC：最多 10 個元素在管線 + 3 個在組 word → 4 個 word，11 + 4 ≤ 16）
     wire       q_go   = q_active && (vf_cnt < 5'd10);
+
+    // 列總和：每 R 個結果（int8）加成一列，存進 rsum_mem（給 MEAN 用，省掉再讀一次輸出）
+    reg [16:0] v_rlen;                  // R（0 = 不算）
+    reg [16:0] v_rcnt;                  // 這一列已經加了幾個
+    reg [8:0]  v_row;                   // 第幾列（≥ 256 就不再寫）
+    reg signed [31:0] v_racc;
+    reg        vv10;                    // 第 10 級：結果暫存一拍再加（不放在 clamp 同一拍）
+    reg signed [7:0] vo10;
+    reg [31:0] rsum_mem [0:255];
+    wire signed [31:0] v_rnext = v_racc + {{24{vo10[7]}}, vo10};
+    wire       v_rend  = vv10 && (v_rcnt + 1'b1 == v_rlen);
+    always @(posedge clk) if (v_rend && !v_row[8]) rsum_mem[v_row[7:0]] <= v_rnext;
 
     reg signed [31:0] vt1 [0:255];      // a 表（CPU 用參考公式算好）
     reg signed [31:0] vt2 [0:255];      // b 表
@@ -655,6 +670,7 @@ module NPU (
             v_kind <= 2'd0;  v_Ha <= 17'd1;  v_Pa <= 17'd1;  v_Hb <= 17'd1;  v_Pb <= 17'd1;
             v_ha <= 17'd0;  v_pa <= 18'd0;  v_hb <= 17'd0;  v_pb <= 17'd0;
             v_active <= 1'b0;  v_cnt <= 2'd0;  vf_wr <= 4'd0;  vf_rd <= 4'd0;  vf_cnt <= 5'd0;
+            v_rlen <= 17'd0;  v_rcnt <= 17'd0;  v_row <= 9'd0;  v_racc <= 32'sd0;  vv10 <= 1'b0;
             vv1 <= 1'b0; vv2 <= 1'b0; vv3 <= 1'b0; vv4 <= 1'b0; vv5 <= 1'b0;
             vv6 <= 1'b0; vv7 <= 1'b0; vv8 <= 1'b0; vv9 <= 1'b0;
             vj1 <= 2'd0; vj2 <= 2'd0; vj3 <= 2'd0; vj4 <= 2'd0; vj5 <= 2'd0;
@@ -717,6 +733,19 @@ module NPU (
                 v_cnt <= v_cnt + 1'b1;
             end
             if (vv9) vres[vj9*8 +: 8] <= v_o[7:0];
+            // 列總和（第 10 級）
+            vv10 <= vv9 && (v_rlen != 17'd0);
+            vo10 <= v_o[7:0];
+            if (vv10) begin
+                if (v_rend) begin
+                    v_rcnt <= 17'd0;
+                    v_racc <= 32'sd0;
+                    if (!v_row[8]) v_row <= v_row + 1'b1;
+                end else begin
+                    v_rcnt <= v_rcnt + 1'b1;
+                    v_racc <= v_rnext;
+                end
+            end
 
             // ===== QSTART 引擎：每拍送出一組 (m, g)；rc_m 永遠是「這拍要讀的列」=====
             if (q_go) begin
@@ -943,7 +972,8 @@ module NPU (
                                     3'd1: v_Ha   <= rs2_i[16:0];
                                     3'd2: v_Pa   <= rs2_i[16:0];
                                     3'd3: v_Hb   <= rs2_i[16:0];
-                                    default: v_Pb <= rs2_i[16:0];
+                                    3'd4: v_Pb   <= rs2_i[16:0];
+                                    default: v_rlen <= rs2_i[16:0];
                                 endcase
                             end
                             state <= S_DONE;   // row、vt1、vt2 的寫入在 row_we / vt_we
@@ -956,9 +986,14 @@ module NPU (
                                     v_cnt  <= 2'd0;
                                     vf_wr  <= 4'd0;  vf_rd <= 4'd0;  vf_cnt <= 5'd0;
                                     v_active <= 1'b1;
+                                    v_rcnt <= 17'd0;  v_row <= 9'd0;  v_racc <= 32'sd0;
                                     state  <= S_DONE;
                                 end
                                 2'd1: state <= S_VPOP;   // READ
+                                2'd3: begin              // READ_RSUM
+                                    NPU_out <= rsum_mem[rs2_i[7:0]];
+                                    state   <= S_DONE;
+                                end
                                 default: begin           // STOP
                                     v_active <= 1'b0;
                                     q_active <= 1'b0;
@@ -1021,7 +1056,7 @@ module NPU (
 
                 // ===== VEC STOP：等管線裡的元素都走完 =====
                 S_VDRAIN: begin
-                    if (!(vv1 | vv2 | vv3 | vv4 | vv5 | vv6 | vv7 | vv8 | vv9 |
+                    if (!(vv1 | vv2 | vv3 | vv4 | vv5 | vv6 | vv7 | vv8 | vv9 | vv10 |
                           qv1 | qv2 | qv3 | qv4 | qv5 |
                           sav1 | sav2 | sav3 | sav4 | sav5 |
                           sbv1 | sbv2 | sbv3 | sbv4 | sbv5 | sbv6 | sbv7)) state <= S_DONE;
