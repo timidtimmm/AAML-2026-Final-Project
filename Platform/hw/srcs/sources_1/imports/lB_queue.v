@@ -24,9 +24,14 @@ module IB_queue
 
 localparam ADDRSIZE = 32;
 
-reg [DATASIZE-1:0] ram_q[DEPTH-1:0];
+// Storage has 2 * DEPTH entries while at most DEPTH are valid. When the queue
+// is full, wr_ptr is DEPTH entries ahead of rd_ptr, so a write never hits a
+// valid entry. The array write enable is then just push_i: it does not depend
+// on flush_i or pop_i (both come from the late branch redirect).
+localparam SLOTS = 2 * DEPTH;
+reg [DATASIZE-1:0] ram_q[SLOTS-1:0];
 
-localparam PTR_WIDTH = $clog2(DEPTH);
+localparam PTR_WIDTH = $clog2(SLOTS);
 reg [PTR_WIDTH-1:0] wr_ptr;
 reg [PTR_WIDTH-1:0] rd_ptr;
 reg [CNT_WIDTH-1:0] count;
@@ -35,8 +40,6 @@ wire empty = (count == 0);
 wire full  = (count == DEPTH);
 wire accept = ~full | pop_i;
 wire valid  = ~empty;
-
-integer i;
 
 assign data_o = ram_q[rd_ptr];
 assign is_full = full;
@@ -48,9 +51,6 @@ always @(posedge clk_i or negedge rst_n) begin
         wr_ptr <= 0;
         rd_ptr <= 0;
         count  <= 0;
-        for (i = 0; i < DEPTH; i = i + 1) begin
-            ram_q[i] <= 0;
-        end
     end else if (flush_i)begin // flush
 		wr_ptr <= 0;
 		rd_ptr <= 0;
@@ -58,13 +58,12 @@ always @(posedge clk_i or negedge rst_n) begin
 	end else begin
         // Push
         if (accept && push_i) begin
-            ram_q[wr_ptr] <= data_i;
-            wr_ptr <= (wr_ptr == DEPTH - 1) ? 0 : wr_ptr + 1;
+            wr_ptr <= wr_ptr + 1'b1;
         end
 
         // Pop
         if (valid && pop_i) begin
-            rd_ptr <= (rd_ptr == DEPTH - 1) ? 0 : rd_ptr + 1;
+            rd_ptr <= rd_ptr + 1'b1;
         end
 		
 
@@ -77,6 +76,11 @@ always @(posedge clk_i or negedge rst_n) begin
         endcase
 
     end
+end
+
+// Entries outside the valid window are never read as valid data.
+always @(posedge clk_i) begin
+    if (push_i) ram_q[wr_ptr] <= data_i;
 end
 
 endmodule
