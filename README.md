@@ -32,6 +32,7 @@ Please specify any additional comment you want the TAs to know when grading your
   - 軟體在 NPU 讀取 4 KB 以上的資料前，改用 `fence.i` 一次寫回整個 D-cache（`npu_hw.h` 的 `NPU_CLEAN_ALL_MIN`），不再逐條 `cbo.clean`。
   - AXI 介面、AXI 設定、bridge、`build_SoC.tcl`、`.xdc`、mcycle 計數器都沒有更動。
 - **NPU（`NPU.v`）**：`LOAD_X` 的 `rs2[30] = 1` 為非同步載入；VEC 可以在 a 還在載入時開始，每個元素等到它需要的資料寫進 X_mem 才送出（`fast_ops.h` 的 `NPU_VEC_STREAM`）。NPU 的 AXI 介面沒有改。
+- **VEC 列總和取代 MEAN**：VEC 產生結果時，硬體同時把每列（輸出最後一維）的 int8 結果加總，存在 NPU 內（`READ_RSUM`）。LayerNorm 的兩個 MEAN 輸入正好是前一個 op（殘差 ADD、SQDIFF）的 VEC 輸出；只有在「MEAN 是緊接著的下一個 op、輸入就是那塊輸出、形狀相同、同一次推論」時才使用這些總和，否則照原本的方式計算（`fast_ops.h` 的 `NPU_VEC_ROWSUM`）。整數總和，結果逐位元相同。
 - **A 層的 P·V**：P 全部相同時只需要 V 的行總和。V 的 FC 在讀回 NPU 結果時順便累加行總和（`npu_gemm.cc`，`NPU_GEMM_COLSUM`），P·V 直接使用；只有在 `bert_plan` 確認該 FC 的輸出經過 RESHAPE → TRANSPOSE 成為單列 BatchMatMul 的 RHS、而且是同一次推論時才使用，否則照常讀 V。結果與完整計算逐位元相同。
 - **省掉 attention 前後的 TRANSPOSE**（純軟體，`bert_plan.cc`、`npu_gemm.cc`）：
   - Q / K / V 的 FC 讀回 NPU 結果時，直接以 head-major 排列寫進後面 TRANSPOSE 的輸出 buffer，RESHAPE 與 TRANSPOSE 不再執行（`NPU_FC_TRANSPOSE`）。只有在依 planner 配好的位址確認「那塊記憶體上沒有其他仍要被讀的張量」時才這樣做，否則照原本的路徑。
@@ -47,9 +48,10 @@ Please specify any additional comment you want the TAs to know when grading your
 | 原始 baseline（`2d52306`） | 3.19 × 10⁸ | 約 4.9 s | 約 24.5 s |
 | 12/16（`ded87f2`） | 6.92～7.09 × 10⁷ | 約 1.07 s | 5.37 s |
 | 12/17（overnight） | 5.77～5.93 × 10⁷ | 約 0.90 s | 4.50 s |
-| **12/17（去掉 TRANSPOSE）** | **5.32～5.48 × 10⁷** | **約 0.83 s** | **4.16 s** |
+| 12/17（去掉 TRANSPOSE） | 5.32～5.48 × 10⁷ | 約 0.83 s | 4.16 s |
+| **12/17（VEC 列總和）** | **5.23～5.40 × 10⁷** | **約 0.82 s** | **4.09 s** |
 
-5 筆公開測資全部 PASS。Timing：WNS +0.125 ns、WHS +0.012 ns。NPU 資源：LUT 7,678、FF 5,532、RAMB36 50、RAMB18 52、DSP 159。
+5 筆公開測資全部 PASS。Timing：WNS +0.136 ns、WHS +0.009 ns。NPU 資源：LUT 7,808、FF 5,475、RAMB36 50、RAMB18 52、DSP 159。
 
 ## 系統架構
 

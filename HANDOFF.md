@@ -383,6 +383,7 @@ SIM_FILL=5 SIM_WLAT=45 SIM_LAT_MIN=25 SIM_LAT_MAX=40 SIM_UART_CYCLES=0 \
 | T1 | `fast_ops.h` `ScaledTablesFor` | `NPU_SCALED_CACHE` |
 | T2 | `reference/softmax.h` `SoftmaxInt8Fast` | — |
 | F1（12/17 白天） | `bert_plan.cc` `FcWritesTransposed`、`npu_gemm.cc` | `NPU_FC_TRANSPOSE` |
+| R1 列總和（12/17 白天） | `NPU.v`（VEC 第 10 級、`rsum_mem`、`SET 0x5005`、`VEC rs1=3`）、`fast_ops.h` `VecRowSums` / `SumLastAxis` | `NPU_VEC_ROWSUM` |
 | F2（12/17 白天） | `bert_plan.cc` `BmmWritesTransposed`、`npu_gemm.cc`、`micro/kernels/reshape.cc`（延遲複製往下接） | `NPU_BMM_TRANSPOSE` |
 | per-op profiling | `bert_plan.cc` `Wrapped<K>`、`op_profiler.cc` | `OP_PROFILE`（預設關；要印出還需要在 `tflm_runner.cc` 呼叫 `op_profiler_print`，不要提交那個改動） |
 
@@ -400,4 +401,13 @@ SIM_FILL=5 SIM_WLAT=45 SIM_LAT_MIN=25 SIM_LAT_MAX=40 SIM_UART_CYCLES=0 \
 - **F1**：FC → RESHAPE → TRANSPOSE(0,2,1,3)。FC 讀回時直接寫 TRANSPOSE 的輸出（head-major：`(n / D) * L * D + m * D + n % D`），RESHAPE / TRANSPOSE 在 wrapper 直接跳過。只有在 TRANSPOSE 輸出那塊記憶體上的其他張量「FC 之前就不再被讀」或「TRANSPOSE 之後才被寫」時才做（`DstFree`，依 planner 的位址和每個張量的最後讀取 op 檢查）。每次推論 6 次（第 2、5 層的 K / Q / V）。
 - **F2**：P·V 的 BatchMatMul → TRANSPOSE(0,2,1,3)。目的地和 P 重疊，不能直接寫；改成每個 head 以 token-major 寫在 BMM 自己的輸出 buffer，TRANSPOSE 只記 `LazyCopy`，`reshape.cc` 把它往下接，FC 用 `LazyTake` 直接讀。`LazyFlush` 改成 `memmove`（接起來的來源和目的地在 planner 裡可能重疊）。每次推論 8 次。
 - 驗證：host VERIFY 模式下，被跳過的 op 照樣真的跑一次，和融合寫出的結果逐位元比對（`fc_tr_checked`、`bmm_tr_checked`）。關掉 VERIFY 的 host 版本（板子走的路徑）另外放在筆電的 `host_nv/`（未提交），5/5 PASS、cmp 40/40。
+
+## 14. 12/17 白天：VEC 列總和取代 MEAN（R1，改 NPU RTL）
+
+板上 5 筆合計 **4157 ms → 4091 ms**（5/5 PASS，WNS +0.136 ns、WHS +0.009 ns）；RTL 模擬 51.80 M / 50.28 M → 50.88 M / 49.40 M。
+
+- VEC 每 R 個結果（R = 輸出最後一維，`SET 0x5005`，0 = 關）加成一列，存進 `rsum_mem[256]`；STOP 之後用 `VEC rs1 = 3, rs2 = 列` 讀。START 時重新開始。
+- 34 個 MEAN 中 30 個使用（LayerNorm 的 mean 和 variance）；其他（例如第一個 LayerNorm 前不是 VEC 的輸出）照原本的 NPU 列總和。
+- 省得比預估少（約 0.9 M，不是 3.5 M）：MEAN 原本的時間有一大塊是把上一個 op 的輸出寫回 DDR（`fence.i`），下一個 SQDIFF 還是要讀那份資料，所以寫回只是移到後面。
+- `host_sim/tb/tb_npu.v` 的 VEC 測試會比對 READ_RSUM；host 模擬器（`host_npu.cc`）也模擬了列總和。
 
