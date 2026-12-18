@@ -70,7 +70,7 @@ module dcache_pro(
 	wire [17:0] tag_0,tag_1;
     reg [1:0]mem_wr;  
 	reg [1:0]wr_vld;
-	reg [1:0]wr_dty;
+	reg [1:0]wr_dty_non_idle;
 	reg vld_i;
 	reg dty_i;
 	wire dty_0,dty_1;
@@ -269,6 +269,9 @@ module dcache_pro(
     wire recomp_wr1 = cs_is_recomp & hold_cpu_wr &  lru;
     wire [1:0] cpu_wr = {(idle_wr_en & match1) | recomp_wr1,
                          (idle_wr_en & match0) | recomp_wr0};
+    wire idle_dty_en = cs_is_idle & ~(flush_i | writeback_i | zero_i) & (invalidate_i | cpu_req_wr);
+    wire [1:0] wr_dty = {wr_dty_non_idle[1] | (idle_dty_en & vld_1 & tag_eq1),
+                         wr_dty_non_idle[0] | (idle_dty_en & vld_0 & tag_eq0)};
     
 	// state transfer //
     always@(*)begin
@@ -343,7 +346,7 @@ module dcache_pro(
         vld_i = 0;
         wr_vld = 2'b00;
         dty_i = 0;
-        wr_dty = 2'b00;
+        wr_dty_non_idle = 2'b00;
         mem_wr = 2'b00;
         {exception_saf,exception_laf} = 0;
 		case(cs)
@@ -356,7 +359,6 @@ module dcache_pro(
 					end
 					else if(invalidate_i) begin
                         wr_vld = {match1,match0};
-						wr_dty = {match1,match0};
 						data_vld = ns == IDLE;
 					end
 					// else if(writeback_i) begin
@@ -365,14 +367,13 @@ module dcache_pro(
 					else if(hit)begin
 						do_lru = 1;
 						dty_i = cpu_req_wr;
-						wr_dty = cpu_wr;
 						data_vld = 1;
 					end
 			// posted: the victim's data is with the bridge now, so it is clean
 			WM :    if(wm_rdy & wb_ok & posted)
-						wr_dty = {lru, ~lru};
+						wr_dty_non_idle = {lru, ~lru};
 			WMEND: 	if(wm_complete & (wb_cnt == 1) & wm_success)begin //update cache block&status
-						wr_dty = (hold_wb | hold_flush) ? {hold_match1, hold_match0} : {lru, ~lru};//lru ? 2'b10 : 2'b01;
+						wr_dty_non_idle = (hold_wb | hold_flush) ? {hold_match1, hold_match0} : {lru, ~lru};//lru ? 2'b10 : 2'b01;
 						wr_vld = {hold_match1 & hold_flush, hold_match0 & hold_flush};
 						//dty_i = 0;
 						data_vld = ns == IDLE;
@@ -382,21 +383,21 @@ module dcache_pro(
 			DRAIN : data_vld = (wb_cnt == 0);
 			RMEND : if(rm_complete & rm_success)begin
 					    mem_wr = {lru, ~lru};//lru ? 2'b10 : 2'b01;
-						wr_dty = mem_wr;
+						wr_dty_non_idle = mem_wr;
 						wr_vld = mem_wr;
 						vld_i = 1;
 					end
 				    else if(rm_complete & ~rm_success)
 				        {exception_saf,exception_laf} = {hold_cpu_wr,~hold_cpu_wr};
 			CL_WM : if(wm_rdy & wb_ok & WB_POST)
-						wr_dty = {walk_way, ~walk_way};
+						wr_dty_non_idle = {walk_way, ~walk_way};
 			CL_WMEND: if(wm_complete)   // clear dirty even on a failed write, so the walk always terminates
-						wr_dty = {walk_way, ~walk_way};
+						wr_dty_non_idle = {walk_way, ~walk_way};
 			ZFILL : begin               // zero-fill hit (hold_match*) or miss (LRU way)
 						mem_wr = (hold_match0 | hold_match1) ? {hold_match1, hold_match0} : {lru, ~lru};
 						wr_vld = mem_wr;
 						vld_i  = 1;
-						wr_dty = mem_wr;
+						wr_dty_non_idle = mem_wr;
 						dty_i  = 1;
 						do_lru = 1;
 						data_vld = 1;
@@ -405,7 +406,7 @@ module dcache_pro(
                         //cpu_wr = {(hold_tag_i == tag_1) & hold_cpu_wr, (hold_tag_i == tag_0) & hold_cpu_wr};
                         do_lru = 1;
                         dty_i  = hold_cpu_wr;
-                        wr_dty = cpu_wr;
+                        wr_dty_non_idle = {recomp_wr1, recomp_wr0};
 						data_vld = 1;
 			        end            
 		endcase
@@ -513,15 +514,15 @@ module dcache_pro(
 	// output logic
     assign dcache_rdy_o = (cs == IDLE);
     
-    // always@(posedge clk or negedge rst_n)begin
-        // if(!rst_n)
-            // data_o_sel <= 0;
-        // else 
-			// data_o_sel <= match1;
-    // end
-    
-    always@(*)begin
-            cpu_data_o = match1 ? cpu_data_o1 : cpu_data_o0;
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n)
+            data_o_sel <= 1'b0;
+        else if (data_vld)
+            data_o_sel <= cs_is_recomp ? lru : match1;
+    end
+
+    always @(*) begin
+        cpu_data_o = data_o_sel ? cpu_data_o1 : cpu_data_o0;
     end
 	
 	always@(posedge clk or negedge rst_n)begin
@@ -535,7 +536,7 @@ module dcache_pro(
     
     // instance construction //
     wire data_sel_mem = (cs == RMEND) | (cs == ZFILL);
-    (* max_fanout = 12 *) wire [8:0] cache_idx = cs_is_idle ? idx_i : (cs_is_cl ? walk_idx : hold_idx_i);
+    (* max_fanout = 6 *) wire [8:0] cache_idx = cs_is_idle ? idx_i : (cs_is_cl ? walk_idx : hold_idx_i);
 
     lru_1b lru_arr(clk, do_lru, cache_idx, lru);
 	
