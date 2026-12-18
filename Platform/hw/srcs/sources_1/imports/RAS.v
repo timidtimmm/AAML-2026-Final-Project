@@ -64,6 +64,15 @@ assign predict_raw_o   = fire_raw & is_return & (sp != {PTR_W{1'b0}});
 assign predict_valid_o = fire     & is_return & (sp != {PTR_W{1'b0}});
 assign predict_pc_o    = stack[sp - 1'b1];
 
+// Speculatively write the empty slot stack[sp] on fire_raw; when redirect_flush
+// cancels sp's increment, valid entries stack[0..sp-1] stay intact while keeping
+// redirect_flush off all 256 stack_reg CE pins.
+always @(posedge clk) begin
+    if (fire_raw && is_call && (sp != DEPTH[PTR_W-1:0])) begin
+        stack[sp] <= id_pc_p4;
+    end
+end
+
 always @(posedge clk or negedge rst_n) begin
     if (~rst_n) begin
         sp <= {PTR_W{1'b0}};
@@ -75,7 +84,6 @@ always @(posedge clk or negedge rst_n) begin
             // EX-verified flush -- a missed prediction opportunity, not a
             // correctness risk.
             if (sp != DEPTH[PTR_W-1:0]) begin
-                stack[sp] <= id_pc_p4;
                 sp <= sp + 1'b1;
             end
         end else if (is_return & (sp != {PTR_W{1'b0}})) begin
