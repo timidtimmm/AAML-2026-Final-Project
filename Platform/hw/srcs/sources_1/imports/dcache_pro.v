@@ -76,7 +76,6 @@ module dcache_pro(
 	reg dty_i;
 	wire dty_0,dty_1;
     reg [17:0]cache_tag_i;
-    reg [8:0]cache_idx_i;
     reg [2:0]cache_ofs_i; 
 	reg [3:0]cache_mask;
     reg [31:0]cache_cpu_data_i;
@@ -249,11 +248,17 @@ module dcache_pro(
     end
     
     // state control //
+    reg cs_is_idle, cs_is_cl;
     always@(posedge clk or negedge rst_n)begin //state update
-        if(!rst_n)
-            cs <= IDLE;
-        else
-            cs <= ns;
+        if(!rst_n) begin
+            cs         <= IDLE;
+            cs_is_idle <= 1'b1;
+            cs_is_cl   <= 1'b0;
+        end else begin
+            cs         <= ns;
+            cs_is_idle <= (ns == IDLE);
+            cs_is_cl   <= (ns == CL_SCAN) || (ns == CL_WM) || (ns == CL_WMEND);
+        end
     end
     
 	// state transfer //
@@ -266,7 +271,7 @@ module dcache_pro(
 						ns = (match1 & dty_1 | match0 & dty_0) ? WM : (wb_cnt != 0 ? DRAIN : IDLE);
 					end
 					else if(zero_i)
-						ns = match ? IDLE : (is_dty ? WM : ZFILL);
+						ns = (match | ~is_dty) ? ZFILL : WM;
 					else if(invalidate_i)
 						ns = (wb_cnt != 0) ? DRAIN : IDLE;
 					else if(hit | !comp_mode ) begin
@@ -339,15 +344,7 @@ module dcache_pro(
 						data_vld = ns == IDLE;
 					end
 					else if(zero_i) begin
-						if(match) begin          // hit: overwrite the line with zeros, mark dirty
-							mem_wr = {match1, match0};
-							wr_vld = mem_wr;
-							vld_i  = 1;
-							wr_dty = mem_wr;
-							dty_i  = 1;
-							do_lru = 1;
-							data_vld = 1;
-						end
+						// Zero-fill executes in ZFILL on the next cycle to keep mem_wr off the tag-match path.
 					end
 					else if(invalidate_i) begin
                         wr_vld = {match1,match0};
@@ -388,8 +385,8 @@ module dcache_pro(
 						wr_dty = {walk_way, ~walk_way};
 			CL_WMEND: if(wm_complete)   // clear dirty even on a failed write, so the walk always terminates
 						wr_dty = {walk_way, ~walk_way};
-			ZFILL : begin               // same way choice as a refill (RMEND), data = 0, dirty
-						mem_wr = {lru, ~lru};
+			ZFILL : begin               // zero-fill hit (hold_match*) or miss (LRU way)
+						mem_wr = (hold_match0 | hold_match1) ? {hold_match1, hold_match0} : {lru, ~lru};
 						wr_vld = mem_wr;
 						vld_i  = 1;
 						wr_dty = mem_wr;
@@ -422,63 +419,54 @@ module dcache_pro(
 	always@(*)begin
 		if(cs == IDLE)begin
 			cache_tag_i = tag_i;
-			cache_idx_i = idx_i;
 			cache_ofs_i = word_ofs_i;
 			cache_mask = mask_i;
-			cache_mem_data_i = zero_i ? 256'd0 : rm_data;
+			cache_mem_data_i = rm_data;
 			cache_cpu_data_i = cpu_data_i;end
 		else if(cs == WM)begin //RO cache, tag & data
 			cache_tag_i = hold_tag_i;
-			cache_idx_i = hold_idx_i;
 			cache_ofs_i = 0;
 			cache_mask = 0;
 			cache_mem_data_i = rm_data;
 			cache_cpu_data_i = 0;end
 		else if(cs == WMEND)begin
 			cache_tag_i = hold_tag_i;
-			cache_idx_i = hold_idx_i;
 			cache_ofs_i = 0;
 			cache_mem_data_i = rm_data;
 			cache_mask = 0;
 			cache_cpu_data_i = 0;end
 		else if(cs == RM)begin
 			cache_tag_i = hold_tag_i;
-			cache_idx_i = hold_idx_i;
 			cache_ofs_i = 0;
 			cache_mem_data_i = rm_data;
 			cache_mask = 0;
 			cache_cpu_data_i = 0;end
 		else if(cs == RMEND)begin
 			cache_tag_i = hold_tag_i;
-			cache_idx_i = hold_idx_i;
 			cache_ofs_i = 0;
 			cache_mask = 0;
 			cache_mem_data_i = rm_data;
 			cache_cpu_data_i = 0;end	
 		else if(cs == CL_SCAN || cs == CL_WM || cs == CL_WMEND)begin
 			cache_tag_i = walk_tag;
-			cache_idx_i = walk_idx;
 			cache_ofs_i = 0;
 			cache_mask = 0;
 			cache_mem_data_i = rm_data;
 			cache_cpu_data_i = 0;end
 		else if(cs == ZFILL)begin
 			cache_tag_i = hold_tag_i;
-			cache_idx_i = hold_idx_i;
 			cache_ofs_i = 0;
 			cache_mask = 0;
 			cache_mem_data_i = 256'd0;
 			cache_cpu_data_i = 0;end
 		else if(cs == RECOMP)begin
 			cache_tag_i = hold_tag_i;
-			cache_idx_i = hold_idx_i;
 			cache_ofs_i = hold_word_ofs;
 			cache_mask = hold_mask;
 			cache_mem_data_i = rm_data;
 			cache_cpu_data_i = hold_data_i;end
 		else begin
 			cache_tag_i = 0;
-			cache_idx_i = 0;
 			cache_ofs_i = 0;
 			cache_mask = 0;
 			cache_mem_data_i = rm_data;
@@ -540,7 +528,12 @@ module dcache_pro(
 
     
     // instance construction //
-    lru_1b lru_arr(clk, do_lru, cache_idx_i, lru);
+    wire data_sel_mem = (cs == RMEND) | (cs == ZFILL);
+    (* keep = "true", max_fanout = 64 *) wire [8:0] cache_idx_w0  = cs_is_idle ? idx_i : (cs_is_cl ? walk_idx : hold_idx_i);
+    (* keep = "true", max_fanout = 64 *) wire [8:0] cache_idx_w1  = cs_is_idle ? idx_i : (cs_is_cl ? walk_idx : hold_idx_i);
+    wire [8:0] cache_idx_lru = cs_is_idle ? idx_i : (cs_is_cl ? walk_idx : hold_idx_i);
+
+    lru_1b lru_arr(clk, do_lru, cache_idx_lru, lru);
 	
     way_32Bx512 way0(
         .clk(clk),
@@ -552,8 +545,9 @@ module dcache_pro(
 		.dty_i(dty_i),
         .mask(cache_mask),
         .tag_i(cache_tag_i),
-        .index(cache_idx_i),
+        .index(cache_idx_w0),
         .word_offset(cache_ofs_i),
+        .data_sel_mem(data_sel_mem),
         .cpu_data_i(cache_cpu_data_i),
         .mem_data_i(cache_mem_data_i),
         .cpu_data_o(cpu_data_o0),
@@ -573,8 +567,9 @@ module dcache_pro(
 		.dty_i(dty_i),
         .mask(cache_mask),
         .tag_i(cache_tag_i),
-        .index(cache_idx_i),
+        .index(cache_idx_w1),
         .word_offset(cache_ofs_i),
+        .data_sel_mem(data_sel_mem),
         .cpu_data_i(cache_cpu_data_i),
         .mem_data_i(cache_mem_data_i),
         .cpu_data_o(cpu_data_o1),

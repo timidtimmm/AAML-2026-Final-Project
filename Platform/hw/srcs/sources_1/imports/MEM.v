@@ -45,6 +45,7 @@ module MEM
     // ---- EX's live one-shot dispatch pulse (mem_req) -- NOT the held output,
     // see header comment for why this one signal still comes straight from EX
     ,input           req_i
+    ,input           ex_mem_fast_elig_i
 
     // ---- held request, straight off EX_MEM_Reg (valid for the entire
     // in-flight window, not just the dispatch cycle) --------------------
@@ -143,17 +144,14 @@ end
 
 assign mem_busy_o = mem_busy_p;
 
-// ---- fast-path eligibility (combinational off EX_MEM_Reg's held output) ---
-// is_cacheable itself is no longer computed here -- it is classified in
-// Exec.v (mem_cacheable_o, mirrors mmu.v's D_ADDR_MIN/D_ADDR_MAX range check)
-// and arrives already held via reg_mem_cacheable_i, same as the address/mask.
-wire is_plain_ldst = reg_mem_rd_i | reg_mem_wr_i; // CBO/fence.i never assert these
-wire is_cacheable  = reg_mem_cacheable_i;
-wire is_unaligned_half = (reg_mem_addr_i[1:0] == 2'b11) & (reg_mem_ctrl_i[2:0] == 3'b010); // lh/sh straddle
-wire is_unaligned_word = (reg_mem_addr_i[1:0] != 2'b00) & (reg_mem_ctrl_i[2:0] == 3'b100); // lw/sw misaligned
-wire is_misaligned = is_unaligned_half | is_unaligned_word;
-
-wire dispatch_is_fast = req_p & is_plain_ldst & is_cacheable & ~is_misaligned;
+// Register fast-path dispatch directly off EX eligibility so dcache muxes
+// start from flip-flops instead of combinational misalignment checks.
+reg dispatch_is_fast_r;
+always @(posedge clk_i or negedge rst_i) begin
+    if (~rst_i) dispatch_is_fast_r <= 1'b0;
+    else        dispatch_is_fast_r <= req_i & ex_mem_fast_elig_i;
+end
+wire dispatch_is_fast = dispatch_is_fast_r;
 
 // ---- fence.i: whole-D-cache writeback, handled here instead of in lsu.v ----
 wire dispatch_is_fencei = req_p & (reg_mem_ctrl_i == 4'b0110);
@@ -267,7 +265,16 @@ assign mem_confirmed_hit_o = dispatch_is_fast & dcache_hit_i;
 // reg_mem_mask_i/reg_mem_rd_i/reg_mem_wr_i are already held steady by
 // EX_MEM_Reg for the whole window, so no separate latch is needed here the
 // way the old mem_fast_addr_p/mem_fast_mask_p family required.
-wire mem_fast_hold = dispatch_is_fast | mem_fast_active;
+(* max_fanout = 32 *) reg mem_fast_hold_r;
+always @(posedge clk_i or negedge rst_i) begin
+    if (~rst_i)
+        mem_fast_hold_r <= 1'b0;
+    else if (req_i & ex_mem_fast_elig_i)
+        mem_fast_hold_r <= 1'b1;
+    else if (mem_fast_active & dcache_resp_valid_i)
+        mem_fast_hold_r <= 1'b0;
+end
+wire mem_fast_hold = mem_fast_hold_r;
 assign dcache_daddr_o  = mem_fast_hold ? reg_mem_addr_i    : mmu_dcache_addr;
 assign dcache_data_o   = mem_fast_hold ? reg_mem_data_wr_i : mmu_dcache_data;
 assign dcache_mask_o   = mem_fast_hold ? reg_mem_mask_i    : mmu_dcache_mask;

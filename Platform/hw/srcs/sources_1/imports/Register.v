@@ -10,12 +10,16 @@ module Register #(parameter sp_init = 65536) (
     input [31:0] data_i,
     
     output [31:0] rd_data1_o,
-    output [31:0] rd_data2_o
+    output [31:0] rd_data2_o,
+    output [31:0] x1_o,
+    output [31:0] x5_o
 );
     reg [31:0] regs [0:31];
     
     assign rd_data1_o = regs[rs1];
     assign rd_data2_o = regs[rs2];
+    assign x1_o = regs[1];
+    assign x5_o = regs[5];
 
     always @(negedge clk, negedge rst_n) begin
         if(~rst_n) begin

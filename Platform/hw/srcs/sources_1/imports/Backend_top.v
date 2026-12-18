@@ -88,6 +88,7 @@ wire [31:0] MUL_DIV_out, bypass_out, csr_rd_data;
 wire [31:0] EX_mem_addr_out, EX_mem_data_wr_out;
 wire [3:0]  EX_mem_mask_out;
 wire        EX_mem_cacheable_out;
+wire        EX_mem_fast_elig_out;
 
 wire        MEM_reg_wr_en, MEM_mem_rd_en;
 wire [31:0] MEM_result;
@@ -301,13 +302,15 @@ assign ID_reads_pending_load = ID_pc_valid_out & (
 );
 
 wire [31:0] wb_data_in, reg_data1_out, reg_data2_out;
+wire [31:0] reg_x1_out, reg_x5_out;
 wire        WB_reg_wr_en_out;
 wire [4:0]  WB_rd_out;
 
 Register m_Register(
     .clk        (clk), .rst_n      (rst_n), .wr_en      (WB_reg_wr_en_out),
     .rs1        (decode_rs1), .rs2        (decode_rs2), .rd         (WB_rd_out),
-    .data_i     (wb_data_in), .rd_data1_o (reg_data1_out), .rd_data2_o (reg_data2_out)
+    .data_i     (wb_data_in), .rd_data1_o (reg_data1_out), .rd_data2_o (reg_data2_out),
+    .x1_o       (reg_x1_out), .x5_o       (reg_x5_out)
 );
 
 PipelineRegister #(.WIDTH(1)) m_EX_pred_taken (
@@ -345,7 +348,7 @@ Exec m_EX(
     .is_npu_o         (EX_is_npu_out), .bypass_sel_o     (EX_bypass_sel_out), .bypass_o         (bypass_out),
     .fetch_invalid_o  (EX_fetch_invalid_out),
     .mem_addr_o       (EX_mem_addr_out), .mem_mask_o       (EX_mem_mask_out), .mem_data_wr_o    (EX_mem_data_wr_out),
-    .mem_cacheable_o  (EX_mem_cacheable_out),
+    .mem_cacheable_o  (EX_mem_cacheable_out), .mem_fast_elig_o  (EX_mem_fast_elig_out),
 
     .EX_start_o       (EX_start), .MUL_DIV_start_o  (MUL_DIV_start), .NPU_start_o      (NPU_start_raw),
     .mem_req_o        (mem_req), .MUL_done_i       (MUL_done), .DIV_done_i       (DIV_done),
@@ -412,8 +415,11 @@ wire id_rs1_hazard = (decode_rs1 != 5'd0) &
 // compare + the ALU's carry-chain adder on the path feeding
 // redirect_valid_o, which fans out to the whole frontend instruction
 // buffer's flush logic and blew timing by -2.8ns when first tried.
-wire [31:0] id_jalr_target = reg_data1_out + decode_imm;
-wire        id_jalr_target_valid = ~id_rs1_hazard;
+// RAS only predicts returns with rs1 in {x1, x5} and zero offset; select
+// the dedicated link register output directly to avoid a 32-to-1 regfile mux
+// and 32-bit adder on the negedge-to-posedge half-cycle path.
+wire [31:0] id_jalr_target = decode_rs1[2] ? reg_x5_out : reg_x1_out;
+wire        id_jalr_target_valid = ~id_rs1_hazard & (ID_inst_out[31:20] == 12'd0);
 
 // EX's own live-signal-derived reg_wr_en, shared by both the pending buffer
 // (below) and the direct/normal path -- ~EX_is_mem_op: a load/store/CBO/
@@ -586,6 +592,7 @@ MEM m_MEM (
     .clk_i (clk), .rst_i (rst_n),
 
     .req_i               (mem_req),
+    .ex_mem_fast_elig_i  (EX_mem_fast_elig_out),
 
     .reg_inst_i          (MEM_inst), .reg_rb_data_i       (MEM_rb_data),
     .reg_mem_rd_i        (MEM_mem_rd_en), .reg_mem_wr_i        (MEM_mem_wr_en),

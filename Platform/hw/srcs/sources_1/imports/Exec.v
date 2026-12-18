@@ -115,6 +115,7 @@ module Exec(
     ,output wire [31:0] mem_data_wr_o
     // cacheable-address classification, computed here instead of MEM.v (Phase 1 roadmap)
     ,output wire         mem_cacheable_o
+    ,output wire         mem_fast_elig_o
 
     // MUL/DIV
     ,output wire is_MUL_DIV_o
@@ -320,6 +321,12 @@ assign mem_addr_o = reg_fwd_data1_o + imm_o;
 localparam [31:0] D_ADDR_MIN = 32'h6000_0000;
 localparam [31:0] D_ADDR_MAX = 32'hFFFF_FFFF;
 assign mem_cacheable_o = (mem_addr_o >= D_ADDR_MIN) && (mem_addr_o <= D_ADDR_MAX);
+
+wire mem_is_plain_ldst_w     = mem_rd_en_o | mem_wr_en_o;
+wire mem_is_unaligned_half_w = (mem_addr_o[1:0] == 2'b11) & (mem_ctrl_o[2:0] == 3'b010);
+wire mem_is_unaligned_word_w = (mem_addr_o[1:0] != 2'b00) & (mem_ctrl_o[2:0] == 3'b100);
+assign mem_fast_elig_o = mem_is_plain_ldst_w & mem_cacheable_o &
+                         ~(mem_is_unaligned_half_w | mem_is_unaligned_word_w);
 
 reg [31:0] mem_data_wr_r;
 reg [ 3:0] mem_mask_r;

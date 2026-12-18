@@ -27,6 +27,7 @@ module data_block32B(
     input [3:0]mask,
     input [8:0]index,
     input [2:0]word_offset, 
+    input data_sel_mem,
     input [31:0]cpu_data_i,
     input [255:0]mem_data_i,
     output [31:0]cpu_data_o,
@@ -39,21 +40,19 @@ module data_block32B(
     reg  [3:0] wea [0:7];
     reg [31:0] data_i[0:7];
     
-    // write policy //
+    // Keep BRAM write data muxed solely by registered data_sel_mem so tag match does not drive DIADI/DIBDI.
     integer i;
-    always@(*)begin
-        for(i = 0; i < 8 ; i = i + 1)begin
-            if(cpu_wr)begin
-                wea[i] = word_ena[i] ? mask : 0;
-                data_i[i] = word_ena[i] ? cpu_data_i : 0; end
-            else if(mem_wr)begin
+    always @(*) begin
+        for (i = 0; i < 8; i = i + 1) begin
+            if (mem_wr)
                 wea[i] = 4'hf;
-                data_i[i] = mem_data_i[i*32 + 31 -: 32]; end
-            else begin
-            wea[i] = 4'b0000;
-            data_i[i] = 32'h00000000; end
-        end 
-    end    
+            else if (cpu_wr & word_ena[i])
+                wea[i] = mask;
+            else
+                wea[i] = 4'b0000;
+            data_i[i] = data_sel_mem ? mem_data_i[i*32 + 31 -: 32] : cpu_data_i;
+        end
+    end
 
     genvar j;
     generate
