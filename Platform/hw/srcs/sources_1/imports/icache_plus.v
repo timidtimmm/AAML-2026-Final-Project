@@ -63,13 +63,13 @@ module icache_plus(
                 IDLE : begin
                     vld_i <= 0; i_exception <= 0; fifo_en <= 0;
                     invld_s <= 0; flush_s <= 0; mem_addr <= {tag_i, idx_i, ofs_i};
+                    cpu_inst_o <= match1 ? cpu_inst_1 : cpu_inst_0;
                     if(invalidate_i | flush_i) begin
                         cs <= IDLE; vld_out_inst <= 0; {wr_vld1, wr_vld0} <= 2'b00; icache_vld_o <= 0;
                     end else if (!sram_ready && fetch_vld) begin 
                         {wr_vld1, wr_vld0} <= 2'b00; icache_vld_o <= 0;
                     end else if(hit && fetch_vld) begin
                         cs <= IDLE; {wr_vld1, wr_vld0} <= 2'b00; vld_out_inst <= {match1, match0}; icache_vld_o <= 1;
-                        cpu_inst_o <= match1 ? cpu_inst_1 : cpu_inst_0;
                     end else if(fetch_vld) begin
                         cs <= RM; {wr_vld1, wr_vld0} <= 2'b00; vld_out_inst <= 0; req_rm <= 1; icache_vld_o <= 0;
                     end else begin

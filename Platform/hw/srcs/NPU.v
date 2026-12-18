@@ -209,7 +209,15 @@ module NPU (
     reg [16:0] r_left;        // words still to receive
     reg        r_busy;        // r_left != 0
     reg [1:0]  ld_ost;        // bursts requested but not finished
-    wire       ld_busy = (ld_state != LD_IDLE) || r_busy;
+    (* keep = "true" *) reg        ww_en_lo, ww_en_hi;
+    (* keep = "true" *) reg        ww_wb_lo, ww_wb_hi;
+    (* keep = "true" *) reg [3:0]  ww_lane_lo, ww_lane_hi;
+    (* keep = "true" *) reg [8:0]  ww_row_lo, ww_row_hi;
+    (* keep = "true" *) reg [31:0] ww_data_lo, ww_data_hi;
+    reg        xw_en;
+    reg [15:0] xw_idx;
+    reg [31:0] xw_data;
+    wire       ld_busy = (ld_state != LD_IDLE) || r_busy || ww_en_lo || xw_en;
     reg        ld_wb;         // LOAD_W 寫進哪一個 W bank
     reg [9:0]  ld_Kw;         // LOAD_W：每條 lane 幾個 word
     assign M_AXI_RREADY = r_busy;
@@ -331,6 +339,27 @@ module NPU (
     wire b_we = M_AXI_RVALID && M_AXI_RREADY && to_X && to_B;
     wire w_we = M_AXI_RVALID && M_AXI_RREADY && !to_X;
 
+    // Register AXI R writes by 1 cycle with lo/hi W-bank copies to ease long interconnect routing.
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            ww_en_lo <= 1'b0;
+            ww_en_hi <= 1'b0;
+            xw_en    <= 1'b0;
+        end else begin
+            ww_en_lo <= w_we;
+            ww_en_hi <= w_we;
+            xw_en    <= x_we;
+        end
+    end
+    always @(posedge clk) begin
+        ww_wb_lo   <= ld_wb;       ww_wb_hi   <= ld_wb;
+        ww_lane_lo <= w_lane;      ww_lane_hi <= w_lane;
+        ww_row_lo  <= w_row;       ww_row_hi  <= w_row;
+        ww_data_lo <= M_AXI_RDATA; ww_data_hi <= M_AXI_RDATA;
+        xw_idx     <= x_widx;
+        xw_data    <= M_AXI_RDATA;
+    end
+
     // ===================== ④ VEC：逐元素運算 =====================
     reg [2:0]  v_kind;                  // 0 add, 1 sub, 2 mul, 3 squared diff, 4 LayerNorm tail
     reg [16:0] v_Ha, v_Pa, v_Hb, v_Pb;  // 第 e 個元素：a 用 (e/Ha)%Pa、b 用 (e/Hb)%Pb
@@ -423,14 +452,15 @@ module NPU (
                            (v_rlen == 17'd0 || !v_rlen[0]) &&
                            va_can2 && vb_can2;
 
-    // A port：loader 寫入；RUN 時（loader 不會寫 X）拿來讀 b 列。位址都直接是暫存器 x_widx。
+    // Port A: pipelined loader write (X_lo/X_hi) or RUN row-b read when idle.
+    wire [13:0] xa_addr = xw_en ? xw_idx[14:1] : x_widx[14:1];
     always @(posedge clk) begin
-        if (x_we && !x_widx[0]) X_lo[x_widx[14:1]] <= M_AXI_RDATA;
-        xla1 <= X_lo[x_widx[14:1]];
+        if (xw_en && !xw_idx[0]) X_lo[xa_addr] <= xw_data;
+        xla1 <= X_lo[xa_addr];
     end
     always @(posedge clk) begin
-        if (x_we &&  x_widx[0]) X_hi[x_widx[14:1]] <= M_AXI_RDATA;
-        xha1 <= X_hi[x_widx[14:1]];
+        if (xw_en &&  xw_idx[0]) X_hi[xa_addr] <= xw_data;
+        xha1 <= X_hi[xa_addr];
     end
     // B port：只讀（RUN 的 a 列、VEC、SMX）
     always @(posedge clk) begin
@@ -821,9 +851,15 @@ module NPU (
                     .p(pp[j]));
             end
 
+            wire        w_en_g   = (g < 8) ? ww_en_lo   : ww_en_hi;
+            wire        w_wb_g   = (g < 8) ? ww_wb_lo   : ww_wb_hi;
+            wire [3:0]  w_lane_g = (g < 8) ? ww_lane_lo : ww_lane_hi;
+            wire [8:0]  w_row_g  = (g < 8) ? ww_row_lo  : ww_row_hi;
+            wire [31:0] w_data_g = (g < 8) ? ww_data_lo : ww_data_hi;
+
             always @(posedge clk) begin
-                if (w_we && w_lane == g && !w_row[0]) W_lo[{ld_wb, w_row[8:1]}] <= M_AXI_RDATA;
-                if (w_we && w_lane == g &&  w_row[0]) W_hi[{ld_wb, w_row[8:1]}] <= M_AXI_RDATA;
+                if (w_en_g && w_lane_g == g && !w_row_g[0]) W_lo[{w_wb_g, w_row_g[8:1]}] <= w_data_g;
+                if (w_en_g && w_lane_g == g &&  w_row_g[0]) W_hi[{w_wb_g, w_row_g[8:1]}] <= w_data_g;
                 wl1 <= W_lo[{run_wb, run_q[7:0]}];
                 wh1 <= W_hi[{run_wb, run_q[7:0]}];
                 wl2 <= wl1;

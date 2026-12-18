@@ -31,6 +31,7 @@ module RAS #(
     input  wire        rst_n,
     input  wire        en,
     input  wire        clear,
+    input  wire        stall_clear,
 
     input  wire        id_valid,
     input  wire [31:0] id_inst,
@@ -39,7 +40,8 @@ module RAS #(
     input  wire [31:0] id_pc_p4,
 
     output wire        predict_valid_o,
-    output wire [31:0] predict_pc_o
+    output wire [31:0] predict_pc_o,
+    output wire        predict_raw_o
 );
 
 localparam PTR_W = $clog2(DEPTH + 1);
@@ -55,9 +57,11 @@ wire rs1_is_link = (id_rs1 == 5'd1) | (id_rs1 == 5'd5);
 wire is_call   = id_valid & (is_jal | is_jalr) & rd_is_link;
 wire is_return = id_valid & is_jalr & rs1_is_link & ~rd_is_link;
 
-wire fire = en & ~clear;
+wire fire     = en & ~clear;
+wire fire_raw = en & ~stall_clear;
 
-assign predict_valid_o = fire & is_return & (sp != {PTR_W{1'b0}});
+assign predict_raw_o   = fire_raw & is_return & (sp != {PTR_W{1'b0}});
+assign predict_valid_o = fire     & is_return & (sp != {PTR_W{1'b0}});
 assign predict_pc_o    = stack[sp - 1'b1];
 
 always @(posedge clk or negedge rst_n) begin
