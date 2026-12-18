@@ -132,7 +132,7 @@ inline bool SoftmaxInt8Fast(const SoftmaxParams& params,
       }
       clean_range(input_data, (size_t)total);
       op(NPU_LOAD_X, after_mem_idle(input_data, (uintptr_t)input_data),
-         (uintptr_t)((total + 3) / 4));
+         (uintptr_t)((total + 3) / 4) | (NPU_VEC_STREAM ? 0x40000000u : 0u));
       op(NPU_SMX, NPU_SMX_START_A | (uint32_t)depth, (uintptr_t)outer_size);
       for (int i = 0; ok && i < outer_size; ++i) {
         const int32_t sum = (int32_t)op(NPU_SMX, NPU_SMX_READSUM, (uintptr_t)i);

@@ -271,7 +271,8 @@ module NPU (
                         (cf3 == F3_READ_C || cf3 == F3_READ_Q) ? !(run_busy && run_cb == rs1_i[9]) :
                         // VEC START：loader 可以正在把 a 載進 X_mem（非同步 LOAD_X），元素等資料到了才送
                         (cf3 == F3_VEC)    ? (rs1_i[1:0] != 2'd0 || (!run_busy && (!ld_busy || (to_X && !to_B)))) :
-                        (cf3 == F3_SMX)    ? ((rs1_i[31:28] != 4'd1 && rs1_i[31:28] != 4'd4) || quiet) :
+                        (cf3 == F3_SMX)    ? ((rs1_i[31:28] == 4'd1) ? (!run_busy && (!ld_busy || (to_X && !to_B))) :
+                                              (rs1_i[31:28] != 4'd4 || quiet)) :
                         1'b1;
     wire       npu_cmd = (state == S_IDLE) && (NPU_start || cmd_pend) && cmd_ok;
 
@@ -654,16 +655,18 @@ module NPU (
     reg [10:0] sm_done;            // pass A 已經寫好 sum 的列數
     reg [10:0] sm_rd_r;            // READ_SUM 要的列
 
-    // pass A 管線：1 送出 → 2 資料到（max / 算 d）→ 3 查 accT → 4 累加 → 5 寫 sum_mem
-    reg        sav1, sav2, sav3, sav4, sav5;   // 3 之後只剩加總的元素
-    reg        sap1, sap2;                     // phase
-    reg        saf1, saf2, saf3, saf4;         // 這個 phase 的第一個元素
-    reg        sal1, sal2, sal3, sal4, sal5;   // 這個 phase 的最後一個元素
-    reg [1:0]  sas1, sas2;                     // 元素在 word 裡的第幾個 byte
-    reg [9:0]  sar1, sar2, sar3, sar4, sar5;   // 第幾列
+    // pass A pipeline: 1 issue -> 2 data (1..4 byte max / 1..2 byte d) -> 3 accT LUT -> 4 accumulate -> 5 write sum_mem
+    reg        sav1, sav2, sav3, sav4, sav5;   // stages 3..5 only carry sum phase elements
+    reg        sap1, sap2;                     // phase (0 = max, 1 = sum)
+    reg        saf1, saf2, saf3, saf4;         // first beat of this phase
+    reg        sal1, sal2, sal3, sal4, sal5;   // last beat of this phase
+    reg        sad1, sad2, sad3, sad4;         // sum phase dual-element flag
+    reg [2:0]  sac1, sac2;                     // max phase byte count (1..4)
+    reg [1:0]  sas1, sas2;                     // first byte offset in word
+    reg [9:0]  sar1, sar2, sar3, sar4, sar5;   // row index
     reg signed [7:0] sm_mx;
-    reg [7:0]  sa_d;
-    reg [31:0] sa_e, sa_acc;
+    reg [7:0]  sa_d, sa_d1;
+    reg [31:0] sa_e, sa_e1, sa_acc;
 
     // pass B 管線：1 送出（讀列參數）→ 2 資料到（d）→ 3 查 expT → 4 乘 → 5 乘法管線 → 6 RDBP → 7 -128、打包
     reg        sbv1, sbv2, sbv3, sbv4, sbv5, sbv6, sbv7;
@@ -677,42 +680,62 @@ module NPU (
     reg [31:0] sb_r;
     reg [23:0] sres;
 
-    // 表格、每列的參數
-    reg [31:0] sm_expT [0:255];
-    reg [31:0] sm_accT [0:255];
-    reg [7:0]  max_mem [0:1023];
-    reg [31:0] sum_mem [0:1023];
-    reg [35:0] sp_mem  [0:1023];   // {exponent[4:0], scale[30:0]}
+    // Lookup tables and per-row parameters
+    reg [31:0] sm_expT  [0:255];
+    reg [31:0] sm_accT  [0:255], sm_accT_b [0:255];
+    reg [7:0]  max_mem  [0:1023];
+    reg [31:0] sum_mem  [0:1023];
+    reg [35:0] sp_mem   [0:1023];   // {exponent[4:0], scale[30:0]}
     reg [31:0] sum_q;
     reg [7:0]  pm1_max, pm2_max;
     reg [35:0] pm1_sp, pm2_sp;
 
     wire sm_cmd = npu_cmd && (funct3_i[2:0] == F3_SMX);
+    wire sa_go  = sa_active && (!a_ldg || ({1'b0, run_xa} + 17'd2 <= {1'b0, x_widx}));
     wire sb_go  = sb_active && (vf_cnt < 6'd28);   // at most 7 elements in the pipeline + 3 being packed -> at most 3 more words
 
-    wire signed [7:0] sm_b  = xr2[{sas2, 3'b000} +: 8];          // pass A 的元素
-    wire signed [7:0] sb_b  = xr2[{sbj2, 3'b000} +: 8];          // pass B 的元素（輸出位置 = 輸入位置）
-    wire signed [7:0] mx_new = (saf2 || sm_b > sm_mx) ? sm_b : sm_mx;
+    // Pass A step size: 1..4 bytes within the current word for max, 1..2 bytes for sum.
+    wire [8:0] sa_rem   = sm_L - sm_c;
+    wire [2:0] sa_wrem  = 3'd4 - {1'b0, sm_ba[1:0]};
+    wire [2:0] sa_mstep = ({6'd0, sa_wrem} > sa_rem) ? sa_rem[2:0] : sa_wrem;
+    wire       sa_sdual = (sm_c + 9'd1 < sm_L) && (sm_ba[1:0] != 2'd3);
+    wire [2:0] sa_step  = sm_ph ? (sa_sdual ? 3'd2 : 3'd1) : sa_mstep;
+    wire       sa_last  = (sm_c + {6'd0, sa_step} == sm_L);
+
+    wire signed [7:0] sm_b0  = xr2[{sas2, 3'b000} +: 8];
+    wire signed [7:0] sm_b1  = xr2[{(sas2 + 2'd1), 3'b000} +: 8];
+    wire signed [7:0] sm_b2  = xr2[{(sas2 + 2'd2), 3'b000} +: 8];
+    wire signed [7:0] sm_b3  = xr2[{(sas2 + 2'd3), 3'b000} +: 8];
+    wire signed [7:0] mx_01  = (sac2 >= 3'd2 && sm_b1 > sm_b0) ? sm_b1 : sm_b0;
+    wire signed [7:0] mx_23  = (sac2 >= 3'd4 && sm_b3 > sm_b2) ? sm_b3 : sm_b2;
+    wire signed [7:0] mx_w   = (sac2 >= 3'd3 && mx_23 > mx_01) ? mx_23 : mx_01;
+    wire signed [7:0] mx_new = (saf2 || mx_w > sm_mx) ? mx_w : sm_mx;
+    wire signed [7:0] sb_b   = xr2[{sbj2, 3'b000} +: 8];
 
     always @(posedge clk) begin
-        // 表格、每列參數的寫入（CPU）
+        // Table and per-row parameter writes
         if (sm_cmd && rs1_i[31:28] == 4'd5 && !rs1_i[8]) sm_expT[rs1_i[7:0]] <= rs2_i;
-        if (sm_cmd && rs1_i[31:28] == 4'd5 &&  rs1_i[8]) sm_accT[rs1_i[7:0]] <= rs2_i;
+        if (sm_cmd && rs1_i[31:28] == 4'd5 &&  rs1_i[8]) begin
+            sm_accT[rs1_i[7:0]]   <= rs2_i;
+            sm_accT_b[rs1_i[7:0]] <= rs2_i;
+        end
         if (sm_cmd && rs1_i[31:28] == 4'd3) sp_mem[rs1_i[9:0]] <= {rs1_i[20:16], rs2_i[30:0]};
         sum_q <= sum_mem[sm_rd_r[9:0]];
 
         // ---- pass A ----
-        sap2 <= sap1;  saf2 <= saf1;  sal2 <= sal1;  sas2 <= sas1;  sar2 <= sar1;
-        saf3 <= saf2;  sal3 <= sal2;  sar3 <= sar2;
-        saf4 <= saf3;  sal4 <= sal3;  sar4 <= sar3;
+        sap2 <= sap1;  saf2 <= saf1;  sal2 <= sal1;  sas2 <= sas1;  sar2 <= sar1;  sac2 <= sac1;  sad2 <= sad1;
+        saf3 <= saf2;  sal3 <= sal2;  sar3 <= sar2;  sad3 <= sad2;
+        saf4 <= saf3;  sal4 <= sal3;  sar4 <= sar3;  sad4 <= sad3;
         sal5 <= sal4;  sar5 <= sar4;
-        // 2：max（這列的 max 在加總開始前一拍一定已經更新好）；加總的元素算 d = max - x（0..255）
+        // 2: max or d = max - x (up to 2 elements in sum phase)
         if (sav2 && !sap2) sm_mx <= mx_new;
         if (sav2 && !sap2 && sal2) max_mem[sar2] <= mx_new;
-        sa_d  <= sm_mx - sm_b;
-        // 3、4
+        sa_d  <= sm_mx - sm_b0;
+        sa_d1 <= sm_mx - sm_b1;
+        // 3, 4: lookup and accumulate
         sa_e  <= sm_accT[sa_d];
-        if (sav4) sa_acc <= (saf4 ? 32'd0 : sa_acc) + sa_e;
+        sa_e1 <= sm_accT_b[sa_d1];
+        if (sav4) sa_acc <= (saf4 ? 32'd0 : sa_acc) + sa_e + (sad4 ? sa_e1 : 32'd0);
         // 5
         if (sav5 && sal5) sum_mem[sar5] <= sa_acc;
 
@@ -887,6 +910,7 @@ module NPU (
             sm_done <= 11'd0;  sm_rd_r <= 11'd0;
             sav1 <= 1'b0; sav2 <= 1'b0; sav3 <= 1'b0; sav4 <= 1'b0; sav5 <= 1'b0;
             sap1 <= 1'b0; saf1 <= 1'b0; sal1 <= 1'b0; sas1 <= 2'd0; sar1 <= 10'd0;
+            sad1 <= 1'b0; sac1 <= 3'd1;
             sbv1 <= 1'b0; sbv2 <= 1'b0; sbv3 <= 1'b0; sbv4 <= 1'b0; sbv5 <= 1'b0; sbv6 <= 1'b0; sbv7 <= 1'b0;
             sbj1 <= 2'd0; sbl1 <= 1'b0;
             for (qi = 0; qi < LANES; qi = qi + 1) chan[qi] <= 32'sd0;
@@ -1057,25 +1081,27 @@ module NPU (
                 default: rs_state <= RS_IDLE;
             endcase
 
-            // ===== SMX：管線的有效位元、pass A / pass B 送元素 =====
-            sav1 <= sa_active;
+            // ===== SMX: pipeline valid bits and pass A / pass B issue =====
+            sav1 <= sa_go;
             sav2 <= sav1;  sav3 <= sav2 && sap2;  sav4 <= sav3;  sav5 <= sav4;
             sbv1 <= sb_go;
             sbv2 <= sbv1;  sbv3 <= sbv2;  sbv4 <= sbv3;  sbv5 <= sbv4;  sbv6 <= sbv5;  sbv7 <= sbv6;
             if (sav5 && sal5) sm_done <= sm_done + 1'b1;
-            if (sa_active) begin
+            if (sa_go) begin
                 sap1 <= sm_ph;
                 saf1 <= (sm_c == 9'd0);
-                sal1 <= (sm_c == sm_L - 1'b1);
+                sal1 <= sa_last;
                 sas1 <= sm_ba[1:0];
                 sar1 <= sm_r[9:0];
-                if (sm_c == sm_L - 1'b1) begin
+                sac1 <= sa_mstep;
+                sad1 <= sm_ph && sa_sdual;
+                if (sa_last) begin
                     sm_c <= 9'd0;
-                    if (!sm_ph) begin                 // max 找完 → 同一列從頭再送一次做加總
+                    if (!sm_ph) begin                 // max done -> restart row for sum
                         sm_ph  <= 1'b1;
                         sm_ba  <= sm_rs;
                         run_xa <= sm_rs[16:2];
-                    end else begin                    // 加總送完 → 下一列
+                    end else begin                    // sum done -> next row
                         sm_ph  <= 1'b0;
                         sm_rs  <= sm_rs + sm_L;
                         sm_ba  <= sm_rs + sm_L;
@@ -1084,9 +1110,9 @@ module NPU (
                         if (sm_r == sm_rows - 1'b1) sa_active <= 1'b0;
                     end
                 end else begin
-                    sm_c   <= sm_c + 1'b1;
-                    sm_ba  <= sm_ba + 1'b1;
-                    run_xa <= (sm_ba + 1'b1) >> 2;
+                    sm_c   <= sm_c + {6'd0, sa_step};
+                    sm_ba  <= sm_ba + {14'd0, sa_step};
+                    run_xa <= (sm_ba + {14'd0, sa_step}) >> 2;
                 end
             end
             if (sb_go) begin
@@ -1111,7 +1137,7 @@ module NPU (
             case (state)
                 S_IDLE: if (npu_cmd) begin
                     case (funct3_i[2:0])
-                        F3_LOAD_X: begin   // 同步：等 loader 讀完才回 done
+                        F3_LOAD_X: begin   // sync unless rs2[30] = 1 (async for streaming VEC / SMX)
                             M_AXI_ARADDR <= rs1_i;
                             rd_left      <= rs2_i[16:0];
                             r_left       <= rs2_i[16:0];
@@ -1120,31 +1146,31 @@ module NPU (
                             to_B         <= rs2_i[31];
                             x_widx       <= 16'd0;
                             if (rs2_i[16:0] != 17'd0) ld_state <= LD_PREP;
-                            // rs2[30] = 1：非同步（loader 在背景讀；給 VEC 邊載邊算用）
-                            state        <= (rs2_i[16:0] == 17'd0 || rs2_i[30]) ? S_DONE : S_LDWAIT;
+                            if (rs2_i[16:0] == 17'd0 || rs2_i[30]) NPU_done <= 1'b1;
+                            else state <= S_LDWAIT;
                         end
-                        F3_LOAD_W: begin   // 非同步：loader 在背景讀進 W bank rs2[24]
+                        F3_LOAD_W: begin   // async: load into W bank rs2[24]
                             M_AXI_ARADDR <= rs1_i;
                             ld_Kw        <= rs2_i[9:0];
                             ld_wb        <= rs2_i[24];
-                            rd_left      <= rs2_i[9:0] * rs2_i[20:16];   // Kw × lane 數
+                            rd_left      <= rs2_i[9:0] * rs2_i[20:16];
                             r_left       <= rs2_i[9:0] * rs2_i[20:16];
                             r_busy       <= (rs2_i[9:0] != 10'd0 && rs2_i[20:16] != 5'd0);
                             to_X         <= 1'b0;
                             w_lane       <= 4'd0;
                             w_row        <= 9'd0;
                             if (rs2_i[9:0] != 10'd0 && rs2_i[20:16] != 5'd0) ld_state <= LD_PREP;
-                            state        <= S_DONE;
+                            NPU_done     <= 1'b1;
                         end
-                        F3_RUN: begin      // 非同步：W bank rs1[18]、C bank rs1[19]
-                            M_r          <= rs1_i[8:0] + rs1_i[16];      // 全 1 列也算一列
+                        F3_RUN: begin      // async: W bank rs1[18], C bank rs1[19]
+                            M_r          <= rs1_i[8:0] + rs1_i[16];
                             ones_r       <= rs1_i[16];
                             onesw_r      <= rs1_i[17];
                             run_wb       <= rs1_i[18];
                             run_cb       <= rs1_i[19];
-                            Kw_r         <= {1'b0, rs2_i[9:1]};   // 一對 word 一拍（Kw 必須是偶數）
+                            Kw_r         <= {1'b0, rs2_i[9:1]};
                             run_pend     <= !(rs2_i[9:1] == 9'd0 || (rs1_i[8:0] + rs1_i[16]) == 9'd0);
-                            state        <= S_DONE;
+                            NPU_done     <= 1'b1;
                         end
                         F3_READ_C: begin
                             rc_m         <= rs1_i[8:0];
@@ -1161,14 +1187,14 @@ module NPU (
                             rc_m     <= 9'd0;
                             vf_wr    <= 5'd0;  vf_rd <= 5'd0;  vf_cnt <= 6'd0;
                             q_active <= (rs1_i[8:0] != 9'd0) && (rs2_i[2:0] != 3'd0);
-                            state    <= S_DONE;
+                            NPU_done <= 1'b1;
                         end
                         F3_SET: begin
                             if (rs1_i[15:12] == 4'd0) chan[rs1_i[3:0]] <= rs2_i;
                             if (rs1_i[15:12] == 4'd2) begin
                                 case (rs1_i[2:0])
                                     3'd0: q_mult <= rs2_i;
-                                    3'd1: begin   // shift：正的左移，負的右移
+                                    3'd1: begin   // shift: positive = left, negative = right
                                         q_left  <= rs2_i[31] ? 5'd0 : rs2_i[4:0];
                                         q_right <= rs2_i[31] ? (5'd0 - rs2_i[4:0]) : 5'd0;
                                     end
@@ -1190,19 +1216,19 @@ module NPU (
                                     default: v_n <= rs2_i[16:0];
                                 endcase
                             end
-                            state <= S_DONE;   // row、vt1、vt2 的寫入在 row_we / vt_we
+                            NPU_done <= 1'b1;
                         end
                         F3_VEC: begin
                             case (rs1_i[1:0])
                                 2'd0: begin   // START
                                     v_ha <= 17'd0;  v_pa <= 18'd0;  v_hb <= 17'd0;  v_pb <= 17'd0;
-                                    run_xa <= 16'd0;   // 第 0 個元素的 word
+                                    run_xa <= 16'd0;
                                     v_cnt  <= 2'd0;
                                     vf_wr  <= 5'd0;  vf_rd <= 5'd0;  vf_cnt <= 6'd0;
                                     v_active <= !(v_nof && v_n == 17'd0);
                                     v_rcnt <= 17'd0;  v_row <= 9'd0;  v_racc <= 32'sd0;
                                     v_ecnt <= 17'd0;  v_kw <= 14'd0;  v_lr <= 8'd0;
-                                    state  <= S_DONE;
+                                    NPU_done <= 1'b1;
                                 end
                                 2'd1: begin              // READ
                                     if (vf_cnt != 6'd0) begin
@@ -1235,7 +1261,7 @@ module NPU (
                                     sm_done   <= 11'd0;
                                     run_xa    <= 16'd0;
                                     sa_active <= (rs1_i[8:0] != 9'd0) && (rs2_i[10:0] != 11'd0);
-                                    state     <= S_DONE;
+                                    NPU_done  <= 1'b1;
                                 end
                                 4'd2: begin   // READ_SUM
                                     sm_rd_r <= rs2_i[10:0];
@@ -1246,12 +1272,12 @@ module NPU (
                                     run_xa    <= 16'd0;
                                     vf_wr     <= 5'd0;  vf_rd <= 5'd0;  vf_cnt <= 6'd0;
                                     sb_active <= (sm_L != 9'd0) && (sm_rows != 11'd0);
-                                    state     <= S_DONE;
+                                    NPU_done  <= 1'b1;
                                 end
-                                default: state <= S_DONE;   // SET_ROW、SET_TAB：寫入在 SMX 的 always
+                                default: NPU_done <= 1'b1;   // SET_ROW, SET_TAB
                             endcase
                         end
-                        default: state <= S_DONE;
+                        default: NPU_done <= 1'b1;
                     endcase
                 end
 
