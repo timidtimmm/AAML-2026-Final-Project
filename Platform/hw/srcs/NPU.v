@@ -345,11 +345,10 @@ module NPU (
     reg [13:0] v_kw;                    // keep: next B_mem word to write
     reg [7:0]  v_lr;                    // LayerNorm: row of the issued element (+1 each time a wraps)
     wire       v_ln   = (v_kind == 3'd4);
-    // May a new element issue: FIFO below 28 entries (at most 4 more words in the pipeline;
-    // the LayerNorm tail pipeline has 28 stages -> at most 8 words, so below 22 entries)
-    // a 還在載（非同步 LOAD_X）：這拍要讀的 word（run_xa）至少早兩拍已經寫進 X_mem 才送
+    // May a new element issue: FIFO below 24 entries for dual-issue VEC (at most 6 words in flight),
+    // or below 22 entries for the 28-stage LayerNorm tail pipeline.
     wire       a_ldg  = ld_busy && to_X && !to_B;
-    wire       v_go   = v_active && (v_nof || (vf_cnt < (v_ln ? 6'd22 : 6'd28))) &&
+    wire       v_go   = v_active && (v_nof || (vf_cnt < (v_ln ? 6'd22 : 6'd24))) &&
                         (!a_ldg || ({1'b0, run_xa} + 17'd2 <= {1'b0, x_widx}));
     // QSTART: 6 cycles from issue to FIFO -> at most 6 words in flight, issue only below 26 entries (25 + 6 <= 32)
     wire       q_go   = q_active && (vf_cnt < 6'd26);
@@ -359,33 +358,67 @@ module NPU (
     reg [16:0] v_rcnt;                  // 這一列已經加了幾個
     reg [8:0]  v_row;                   // 第幾列（≥ 256 就不再寫）
     reg signed [31:0] v_racc;
-    reg        vv10;                    // 第 10 級：結果暫存一拍再加（不放在 clamp 同一拍）
-    reg signed [7:0] vo10;
+    reg        vv10, vd10;              // stage 10: accumulate 1 or 2 results into row sum
+    reg signed [7:0] vo10, vo10_1;
     reg [31:0] rsum_mem [0:255];
-    wire signed [31:0] v_rnext = v_racc + {{24{vo10[7]}}, vo10};
-    wire       v_rend  = vv10 && (v_rcnt + 1'b1 == v_rlen);
+    wire signed [31:0] v_rnext = v_racc + {{24{vo10[7]}}, vo10} +
+                                 (vd10 ? {{24{vo10_1[7]}}, vo10_1} : 32'sd0);
+    wire [16:0] v_rstep = vd10 ? 17'd2 : 17'd1;
+    wire       v_rend  = vv10 && (v_rcnt + v_rstep == v_rlen);
     always @(posedge clk) if (v_rend && !v_row[8]) rsum_mem[v_row[7:0]] <= v_rnext;
 
-    reg signed [31:0] vt1 [0:255];      // a 表（CPU 用參考公式算好）
-    reg signed [31:0] vt2 [0:255];      // b 表
+    reg signed [31:0] vt1 [0:255], vt1_b [0:255];      // a lookup tables (two read copies)
+    reg signed [31:0] vt2 [0:255], vt2_b [0:255];      // b lookup tables (two read copies)
     reg [31:0] B_mem [0:16383];
     reg [31:0] br1, br2;
 
-    // 管線標籤：1 送出 → 2 資料到 → 3 查表 → 4 組合 → 5 s → 6 左移 → 7 乘 → 8 管線 → 9 RDBP → 10 clamp
+    // Pipeline tags: 1 issue -> 2 data -> 3 LUT -> 4 combine -> 5 s -> 6 lshift -> 7 mul -> 8 pipe -> 9 RDBP -> 10 clamp
     reg        vv1, vv2, vv3, vv4, vv5, vv6, vv7, vv8, vv9;
+    reg        vd1_p, vd2_p, vd3_p, vd4_p, vd5_p, vd6_p, vd7_p, vd8_p, vd9_p;
     reg [19:0] lnv;                     // LayerNorm pipeline valid bits: lnv[k] = stage k + 2
     reg [39:0] lnj;                     // same, byte index of the element in its word (2 bits per stage)
     reg [1:0]  vj1, vj2, vj3, vj4, vj5, vj6, vj7, vj8, vj9;
-    reg [1:0]  vsa1, vsa2, vsb1, vsb2;  // word 裡的第幾個 byte
+    reg [1:0]  vsa1, vsa2, vsb1, vsb2;  // byte lane of element 0
+    reg [1:0]  vsa1_1, vsa2_1, vsb1_1, vsb2_1; // byte lane of element 1 (dual issue)
     reg signed [31:0] vta, vtb, vd, vpm, vs, va2, vr;
     reg signed [63:0] vp, vp2;
+    reg signed [31:0] vta1, vtb1, vd1, vpm1, vs1, va2_1, vr_1;
+    reg signed [63:0] vp_1, vp2_1;
     reg [31:0] vres;
 
-    // X_mem 的讀取位址一律是暫存器 run_xa（RUN 和 VEC 共用）。
-    // 不能用 mux 的輸出：串接的 BRAM 會各自複製一份 mux，ADDR15 就不是同一條線（DRC REQP-1962）。
-    // VEC 模式下 run_xa 提前一拍放好「這拍要送出的元素」的 word 位址。
-    wire        va_wrap = (v_ha + 1'b1 == v_Ha);
-    wire [17:0] va_next = !va_wrap ? v_pa : ((v_pa + 1'b1 == {1'b0, v_Pa}) ? 18'd0 : v_pa + 1'b1);
+    // X_mem read address is always the registered run_xa (shared by RUN and VEC) to avoid DRC REQP-1962.
+    wire        va_wrap  = (v_ha + 1'b1 == v_Ha);
+    wire [17:0] va_next  = !va_wrap ? v_pa : ((v_pa + 1'b1 == {1'b0, v_Pa}) ? 18'd0 : v_pa + 1'b1);
+    wire        vb_wrap  = (v_hb + 1'b1 == v_Hb);
+    wire [16:0] vb_next  = !vb_wrap ? v_pb : ((v_pb + 1'b1 == v_Pb) ? 17'd0 : v_pb + 1'b1);
+
+    // Dual-issue address check: issue two elements when both lie in the same 32-bit word of X_mem and B_mem.
+    wire        va_p1    = (v_Pa == 17'd1);
+    wire        va_h1    = (v_Ha == 17'd1);
+    wire        va_can2  = va_p1 || !va_wrap || (va_h1 && (v_pa + 18'd1 < {1'b0, v_Pa}) && (v_pa[1:0] != 2'd3));
+    wire        va_adv1  = !va_p1 && va_h1;
+    wire [1:0]  vsa_b1   = va_adv1 ? (v_pa[1:0] + 2'd1) : v_pa[1:0];
+    wire        va_wrap2 = !va_p1 && (v_ha + 17'd2 == v_Ha);
+    wire [16:0] v_ha_2   = (va_p1 || va_h1 || va_wrap2) ? 17'd0 : (v_ha + 17'd2);
+    wire [17:0] v_pa_2   = va_p1 ? 18'd0 :
+                           va_h1 ? ((v_pa + 18'd2 == {1'b0, v_Pa}) ? 18'd0 : (v_pa + 18'd2)) :
+                           va_wrap2 ? ((v_pa + 18'd1 == {1'b0, v_Pa}) ? 18'd0 : (v_pa + 18'd1)) : v_pa;
+
+    wire        vb_p1    = (v_Pb == 17'd1);
+    wire        vb_h1    = (v_Hb == 17'd1);
+    wire        vb_can2  = vb_p1 || !vb_wrap || (vb_h1 && (v_pb + 17'd1 < v_Pb) && (v_pb[1:0] != 2'd3));
+    wire        vb_adv1  = !vb_p1 && vb_h1;
+    wire [1:0]  vsb_b1   = vb_adv1 ? (v_pb[1:0] + 2'd1) : v_pb[1:0];
+    wire        vb_wrap2 = !vb_p1 && (v_hb + 17'd2 == v_Hb);
+    wire [16:0] v_hb_2   = (vb_p1 || vb_h1 || vb_wrap2) ? 17'd0 : (v_hb + 17'd2);
+    wire [16:0] v_pb_2   = vb_p1 ? 17'd0 :
+                           vb_h1 ? ((v_pb + 17'd2 == v_Pb) ? 17'd0 : (v_pb + 17'd2)) :
+                           vb_wrap2 ? ((v_pb + 17'd1 == v_Pb) ? 17'd0 : (v_pb + 17'd1)) : v_pb;
+
+    wire        v_dual   = !v_ln && !v_cnt[0] &&
+                           (!v_nof || (v_ecnt + 17'd2 <= v_n)) &&
+                           (v_rlen == 17'd0 || !v_rlen[0]) &&
+                           va_can2 && vb_can2;
 
     // A port：loader 寫入；RUN 時（loader 不會寫 X）拿來讀 b 列。位址都直接是暫存器 x_widx。
     always @(posedge clk) begin
@@ -410,13 +443,16 @@ module NPU (
         br2 <= br1;
     end
 
-    // 管線最後一級：+ out_off、clamp；第 4 個 byte 到齊就推進 FIFO
-    wire signed [31:0] v_o_raw = vr + q_off;
-    wire signed [31:0] v_o = (v_o_raw < q_min) ? q_min : ((v_o_raw > q_max) ? q_max : v_o_raw);
+    // Final stage: add output offset, clamp, and pack 1 or 2 bytes per cycle.
+    wire signed [31:0] v_o_raw  = vr + q_off;
+    wire signed [31:0] v_o      = (v_o_raw < q_min) ? q_min : ((v_o_raw > q_max) ? q_max : v_o_raw);
+    wire signed [31:0] v_o1_raw = vr_1 + q_off;
+    wire signed [31:0] v_o1     = (v_o1_raw < q_min) ? q_min : ((v_o1_raw > q_max) ? q_max : v_o1_raw);
     wire       q_push = qv5;
-    wire       s_push;            // SMX pass B（下面定義）
+    wire       s_push;            // SMX pass B
     wire [31:0] s_word;
-    wire       v_wdone = vv9 && (vj9 == 2'd3);    // VEC: all 4 results of a word are ready
+    wire       v_wdone = vv9 && (vd9_p ? (vj9 == 2'd2) : (vj9 == 2'd3));
+    wire [31:0] v_word_out = vd9_p ? {v_o1[7:0], v_o[7:0], vres[15:0]} : {v_o[7:0], vres[23:0]};
     wire       v_push = (v_wdone && !v_nof) || q_push || s_push;
     // VEC READ: answered at once when the FIFO has a word, else in S_VPOP
     wire       v_rd_now = npu_cmd && (funct3_i[2:0] == F3_VEC) && (rs1_i[1:0] == 2'd1);
@@ -434,7 +470,7 @@ module NPU (
             q_word[qk*8 +: 8] = o[7:0];
         end
     end
-    always @(posedge clk) if (v_push) vfifo[vf_wr] <= q_push ? q_word : s_push ? s_word : {v_o[7:0], vres[23:0]};
+    always @(posedge clk) if (v_push) vfifo[vf_wr] <= q_push ? q_word : s_push ? s_word : v_word_out;
     // B_mem write: loader (LOAD_X rs2[31]) or VEC results in keep mode; address / data / enable are registered first
     reg        bw_en;
     reg [13:0] bw_addr;
@@ -442,41 +478,61 @@ module NPU (
     always @(posedge clk) begin
         bw_en   <= b_we || (v_wdone && v_keep);
         bw_addr <= b_we ? x_widx[13:0] : v_kw;
-        bw_data <= b_we ? M_AXI_RDATA : {v_o[7:0], vres[23:0]};
+        bw_data <= b_we ? M_AXI_RDATA : v_word_out;
         if (bw_en) B_mem[bw_addr] <= bw_data;
     end
 
-    wire signed [7:0] v_a = xr2[{vsa2, 3'b000} +: 8];
-    wire signed [7:0] v_b = br2[{vsb2, 3'b000} +: 8];
+    wire signed [7:0] v_a  = xr2[{vsa2, 3'b000} +: 8];
+    wire signed [7:0] v_b  = br2[{vsb2, 3'b000} +: 8];
+    wire signed [7:0] v_a1 = xr2[{vsa2_1, 3'b000} +: 8];
+    wire signed [7:0] v_b1 = br2[{vsb2_1, 3'b000} +: 8];
 
-    // 表格寫入（SET 3、4）
+    // Table writes (SET 3 and 4)
     wire vt_we = npu_cmd && (funct3_i[2:0] == F3_SET);
     always @(posedge clk) begin
-        if (vt_we && rs1_i[15:12] == 4'd3) vt1[rs1_i[7:0]] <= rs2_i;
-        if (vt_we && rs1_i[15:12] == 4'd4) vt2[rs1_i[7:0]] <= rs2_i;
+        if (vt_we && rs1_i[15:12] == 4'd3) begin
+            vt1[rs1_i[7:0]]   <= rs2_i;
+            vt1_b[rs1_i[7:0]] <= rs2_i;
+        end
+        if (vt_we && rs1_i[15:12] == 4'd4) begin
+            vt2[rs1_i[7:0]]   <= rs2_i;
+            vt2_b[rs1_i[7:0]] <= rs2_i;
+        end
     end
 
-    // 資料管線（和 RUN 一樣：標籤跟著資料走）
+    // VEC data pipeline (lane 0 + dual-issue lane 1)
     always @(posedge clk) begin
-        // 3: table lookup (LayerNorm: xm, bb of ⑥, after stage 21 of ⑥)
-        vta <= vt1[(v_ln ? ln_xm21 : v_a) + 8'd128];
-        vtb <= vt2[(v_ln ? ln_b21 : v_b) + 8'd128];
-        // 4: combine (the LayerNorm ends with an ADD)
-        vd  <= (v_kind == 3'd0 || v_kind == 3'd4) ? vta + vtb : vta - vtb;
-        vpm <= vta * vtb;
-        // 5：s
-        vs  <= (v_kind == 3'd2) ? vpm : (v_kind == 3'd3) ? vd * vd : vd;
-        // 6～9：MBQM（和 READ_Q 相同的公式）
-        va2 <= vs <<< q_left;
-        vp  <= va2 * q_mult;
-        vp2 <= vp;
+        // 3: table lookup (LayerNorm: xm, bb of stage 21 on lane 0)
+        vta  <= vt1[(v_ln ? ln_xm21 : v_a) + 8'd128];
+        vtb  <= vt2[(v_ln ? ln_b21 : v_b) + 8'd128];
+        vta1 <= vt1_b[v_a1 + 8'd128];
+        vtb1 <= vt2_b[v_b1 + 8'd128];
+        // 4: combine
+        vd   <= (v_kind == 3'd0 || v_kind == 3'd4) ? vta + vtb : vta - vtb;
+        vpm  <= vta * vtb;
+        vd1  <= (v_kind == 3'd0) ? vta1 + vtb1 : vta1 - vtb1;
+        vpm1 <= vta1 * vtb1;
+        // 5: s
+        vs   <= (v_kind == 3'd2) ? vpm : (v_kind == 3'd3) ? vd * vd : vd;
+        vs1  <= (v_kind == 3'd2) ? vpm1 : (v_kind == 3'd3) ? vd1 * vd1 : vd1;
+        // 6..9: MBQM
+        va2   <= vs <<< q_left;
+        vp    <= va2 * q_mult;
+        vp2   <= vp;
+        va2_1 <= vs1 <<< q_left;
+        vp_1  <= va2_1 * q_mult;
+        vp2_1 <= vp_1;
         begin : vrdbp
-            reg signed [63:0] t;
-            reg signed [31:0] h;
-            t = vp2 + 64'sd1073741824;
-            h = t[62:31];
+            reg signed [63:0] t, t1;
+            reg signed [31:0] h, h1;
+            t  = vp2 + 64'sd1073741824;
+            h  = t[62:31];
             vr <= (h >>> q_right) +
                   (((h & q_mask) > ((q_mask >> 1) + {31'd0, h[31]})) ? 32'sd1 : 32'sd0);
+            t1 = vp2_1 + 64'sd1073741824;
+            h1 = t1[62:31];
+            vr_1 <= (h1 >>> q_right) +
+                    (((h1 & q_mask) > ((q_mask >> 1) + {31'd0, h1[31]})) ? 32'sd1 : 32'sd0);
         end
     end
 
@@ -802,12 +858,15 @@ module NPU (
             v_ha <= 17'd0;  v_pa <= 18'd0;  v_hb <= 17'd0;  v_pb <= 17'd0;
             v_active <= 1'b0;  v_cnt <= 2'd0;  vf_wr <= 5'd0;  vf_rd <= 5'd0;  vf_cnt <= 6'd0;
             v_nof <= 1'b0;  v_keep <= 1'b0;  v_n <= 17'd0;  v_ecnt <= 17'd0;  v_kw <= 14'd0;  v_lr <= 8'd0;
-            v_rlen <= 17'd0;  v_rcnt <= 17'd0;  v_row <= 9'd0;  v_racc <= 32'sd0;  vv10 <= 1'b0;
+            v_rlen <= 17'd0;  v_rcnt <= 17'd0;  v_row <= 9'd0;  v_racc <= 32'sd0;  vv10 <= 1'b0;  vd10 <= 1'b0;
             vv1 <= 1'b0; vv2 <= 1'b0; vv3 <= 1'b0; vv4 <= 1'b0; vv5 <= 1'b0;
             vv6 <= 1'b0; vv7 <= 1'b0; vv8 <= 1'b0; vv9 <= 1'b0;  lnv <= 20'd0;  lnj <= 40'd0;
+            vd1_p <= 1'b0; vd2_p <= 1'b0; vd3_p <= 1'b0; vd4_p <= 1'b0; vd5_p <= 1'b0;
+            vd6_p <= 1'b0; vd7_p <= 1'b0; vd8_p <= 1'b0; vd9_p <= 1'b0;
             vj1 <= 2'd0; vj2 <= 2'd0; vj3 <= 2'd0; vj4 <= 2'd0; vj5 <= 2'd0;
             vj6 <= 2'd0; vj7 <= 2'd0; vj8 <= 2'd0; vj9 <= 2'd0;
             vsa1 <= 2'd0; vsa2 <= 2'd0; vsb1 <= 2'd0; vsb2 <= 2'd0;
+            vsa1_1 <= 2'd0; vsa2_1 <= 2'd0; vsb1_1 <= 2'd0; vsb2_1 <= 2'd0;
             vres <= 32'd0;
             x_widx <= 16'd0;  w_lane <= 4'd0;  w_row <= 9'd0;  Kw_r <= 10'd1;
             ld_state <= LD_IDLE;  ld_wb <= 1'b0;  ld_Kw <= 10'd1;
@@ -843,43 +902,51 @@ module NPU (
             v2 <= v1;  v3 <= v2;  v4 <= v3;  v5 <= v4;
             v6 <= v5;  v7 <= v6;  v8 <= v7;  v9 <= v8;
 
-            // VEC 管線標籤
-            vv1  <= v_go;  vj1 <= v_cnt;  vsa1 <= v_pa[1:0];  vsb1 <= v_pb[1:0];
-            vv2  <= vv1;  vj2 <= vj1;  vsa2 <= vsa1;  vsb2 <= vsb1;
+            // VEC pipeline tags
+            vv1  <= v_go;  vd1_p <= v_dual;  vj1 <= v_cnt;
+            vsa1 <= v_pa[1:0];  vsb1 <= v_pb[1:0];  vsa1_1 <= vsa_b1;  vsb1_1 <= vsb_b1;
+            vv2  <= vv1;   vd2_p <= vd1_p;   vj2 <= vj1;
+            vsa2 <= vsa1;  vsb2 <= vsb1;  vsa2_1 <= vsa1_1;  vsb2_1 <= vsb1_1;
             lnv  <= {lnv[18:0], vv1 && v_ln};  lnj <= {lnj[37:0], vj1};
-            vv3  <= v_ln ? lnv[19] : vv2;  vj3 <= v_ln ? lnj[39:38] : vj2;
-            vv4  <= vv3;  vj4 <= vj3;
-            vv5  <= vv4;  vj5 <= vj4;
-            vv6  <= vv5;  vj6 <= vj5;
-            vv7  <= vv6;  vj7 <= vj6;
-            vv8  <= vv7;  vj8 <= vj7;
-            vv9  <= vv8;  vj9 <= vj8;
+            vv3  <= v_ln ? lnv[19] : vv2;  vd3_p <= v_ln ? 1'b0 : vd2_p;  vj3 <= v_ln ? lnj[39:38] : vj2;
+            vv4  <= vv3;  vd4_p <= vd3_p;  vj4 <= vj3;
+            vv5  <= vv4;  vd5_p <= vd4_p;  vj5 <= vj4;
+            vv6  <= vv5;  vd6_p <= vd5_p;  vj6 <= vj5;
+            vv7  <= vv6;  vd7_p <= vd6_p;  vj7 <= vj6;
+            vv8  <= vv7;  vd8_p <= vd7_p;  vj8 <= vj7;
+            vv9  <= vv8;  vd9_p <= vd8_p;  vj9 <= vj8;
 
-            // ===== VEC 引擎：每拍送出一個元素（FIFO 快滿就停），位址產生器往前走 =====
+            // VEC engine: issue 1 or 2 elements per cycle and advance address generators.
             if (v_go) begin
-                v_ha   <= va_wrap ? 17'd0 : v_ha + 1'b1;
-                v_pa   <= va_next;
-                run_xa <= va_next[17:2];   // 下一拍要送出的元素
-                if (v_hb + 1'b1 == v_Hb) begin
-                    v_hb <= 17'd0;
-                    v_pb <= (v_pb + 1'b1 == v_Pb) ? 17'd0 : v_pb + 1'b1;
-                end else v_hb <= v_hb + 1'b1;
-                v_cnt <= v_cnt + 1'b1;
-                v_ecnt <= v_ecnt + 1'b1;
-                if (v_nof && v_ecnt + 1'b1 == v_n) v_active <= 1'b0;   // last element issued
+                v_ha   <= v_dual ? v_ha_2 : (va_wrap ? 17'd0 : v_ha + 1'b1);
+                v_pa   <= v_dual ? v_pa_2 : va_next;
+                run_xa <= v_dual ? v_pa_2[17:2] : va_next[17:2];
+                v_hb   <= v_dual ? v_hb_2 : (vb_wrap ? 17'd0 : v_hb + 1'b1);
+                v_pb   <= v_dual ? v_pb_2 : vb_next;
+                v_cnt  <= v_cnt + (v_dual ? 2'd2 : 2'd1);
+                v_ecnt <= v_ecnt + (v_dual ? 17'd2 : 17'd1);
+                if (v_nof && (v_ecnt + (v_dual ? 17'd2 : 17'd1) == v_n)) v_active <= 1'b0;
                 if (va_wrap && v_pa + 1'b1 == {1'b0, v_Pa}) v_lr <= v_lr + 1'b1;   // a wrapped = next row (LayerNorm)
             end
-            if (vv9) vres[vj9*8 +: 8] <= v_o[7:0];
-            // 列總和（第 10 級）
-            vv10 <= vv9 && (v_rlen != 17'd0);
-            vo10 <= v_o[7:0];
+            if (vv9) begin
+                if (vd9_p) begin
+                    if (vj9 == 2'd0) vres[15:0] <= {v_o1[7:0], v_o[7:0]};
+                end else begin
+                    vres[vj9*8 +: 8] <= v_o[7:0];
+                end
+            end
+            // Row sum (stage 10)
+            vv10   <= vv9 && (v_rlen != 17'd0);
+            vd10   <= vd9_p;
+            vo10   <= v_o[7:0];
+            vo10_1 <= v_o1[7:0];
             if (vv10) begin
                 if (v_rend) begin
                     v_rcnt <= 17'd0;
                     v_racc <= 32'sd0;
                     if (!v_row[8]) v_row <= v_row + 1'b1;
                 end else begin
-                    v_rcnt <= v_rcnt + 1'b1;
+                    v_rcnt <= v_rcnt + v_rstep;
                     v_racc <= v_rnext;
                 end
             end
