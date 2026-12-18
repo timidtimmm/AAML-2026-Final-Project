@@ -11,9 +11,9 @@
 
 namespace {
 uint32_t X_mem[65536];
-uint32_t W_mem[2][16][512];
-int32_t C_mem[2][16][512];
-int32_t chan[16], row_mem[512];
+uint32_t W_mem[2][24][512];
+int32_t C_mem[2][24][512];
+int32_t chan[24], row_mem[512];
 int32_t q_mult, q_shift, q_off, q_min = -128, q_max = 127;
 bool row_en;
 uint32_t B_mem[16384];
@@ -132,14 +132,14 @@ uint32_t software_cfu_raw(uint32_t funct3, uint32_t funct7, CfuWord rs1, CfuWord
         memcpy(B_mem, (const void*)rs1, n * 4);
         return 0;
       }
-      if (n > 32768) die("LOAD_X too long");
+      if (n > 65536) die("LOAD_X too long");
       memcpy(X_mem, (const void*)rs1, n * 4);
       return 0;
     }
     case 2: {  // LOAD_W
       if (rs1 & 3) die("LOAD_W unaligned");
       uint32_t kw = rs2 & 0x3ff, lanes = (rs2 >> 16) & 0x1f, wb = (rs2 >> 24) & 1;
-      if (kw > 512 || lanes > 16) die("LOAD_W too big");
+      if (kw > 512 || lanes > 24) die("LOAD_W too big");
       const uint32_t* p = (const uint32_t*)rs1;
       for (uint32_t l = 0; l < lanes; ++l)
         for (uint32_t q = 0; q < kw; ++q) W_mem[wb][l][q] = *p++;
@@ -148,11 +148,11 @@ uint32_t software_cfu_raw(uint32_t funct3, uint32_t funct7, CfuWord rs1, CfuWord
     case 3: {  // RUN
       uint32_t M = rs1 & 0x1ff, ones = (rs1 >> 16) & 1, onesw = (rs1 >> 17) & 1, kw = rs2 & 0x3ff;
       const uint32_t wb = (rs1 >> 18) & 1, cb = (rs1 >> 19) & 1;
-      if (M + ones > 256 || (M + ones) * kw > 32768) die("RUN too big");
+      if (M + ones > 256 || M * kw > 65536) die("RUN too big");
       if (kw & 1) die("RUN Kw must be even (word pairs)");
       run_cycles += (M + ones) * (kw / 2) + 8;
       for (uint32_t m = 0; m < M + ones; ++m)
-        for (int l = 0; l < 16; ++l) {
+        for (int l = 0; l < 24; ++l) {
           int32_t acc = 0;
           for (uint32_t q = 0; q < kw; ++q) {
             uint32_t x = (m == M) ? 0x01010101u : X_mem[m * kw + q];
@@ -164,7 +164,8 @@ uint32_t software_cfu_raw(uint32_t funct3, uint32_t funct7, CfuWord rs1, CfuWord
       return 0;
     }
     case 4:  // READ_C
-      return (uint32_t)C_mem[(rs1 >> 9) & 1][rs2 & 15][rs1 & 0x1ff];
+      if ((rs2 & 31) >= 24) die("READ_C lane");
+      return (uint32_t)C_mem[(rs1 >> 9) & 1][rs2 & 31][rs1 & 0x1ff];
     case 5:  // QSTART
       q_rows = rs1 & 0x1ff; q_bank = (rs1 >> 9) & 1; q_groups = rs2 & 7; q_m = q_g = 0; q_mode = true;
       if (wb_en && q_rows > 0 && q_groups > 0) {
@@ -176,7 +177,7 @@ uint32_t software_cfu_raw(uint32_t funct3, uint32_t funct7, CfuWord rs1, CfuWord
       return 0;
     case 6: {  // SET
       const uint32_t sel = rs1;
-      if ((sel >> 12 & 15) == 0) chan[sel & 15] = (int32_t)rs2;
+      if ((sel >> 12 & 15) == 0) { if ((sel & 31) < 24) chan[sel & 31] = (int32_t)rs2; }
       else if ((sel >> 12 & 15) == 1) row_mem[sel & 0x1ff] = (int32_t)rs2;
       else if ((sel >> 12 & 15) == 3) vt1[sel & 255] = (int32_t)rs2;
       else if ((sel >> 12 & 15) == 4) vt2[sel & 255] = (int32_t)rs2;

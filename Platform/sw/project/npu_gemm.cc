@@ -32,8 +32,8 @@ extern "C" const int g_model_len __attribute__((weak));
 
 namespace {
 
-constexpr int kLanes = 16;
-constexpr int kXWords = 32768;   // X_mem
+constexpr int kLanes = 24;
+constexpr int kXWords = 65536;   // Unified X_mem (256 KiB)
 constexpr int kMaxKw = 512;      // W_mem rows per lane
 constexpr int kMaxRows = 255;    // C_mem rows per bank (one is used by the all-ones row)
 
@@ -42,7 +42,6 @@ constexpr int kMaxRows = 255;    // C_mem rows per bank (one is used by the all-
 constexpr int kPackBytes = 65536;
 alignas(32) int8_t x_pack[kPackBytes];
 alignas(32) int8_t w_pack[kPackBytes];
-uint32_t half_buf[4 * (kMaxRows + 1)];   // one tile's 16 bytes per row, until the next tile
 #if !NPU_HW_ROWSUM
 int32_t x_rowsum[kMaxRows + 1];
 #endif
@@ -152,7 +151,7 @@ static bool npu_gemm_impl(const int8_t* W, int N, const int8_t* X, int M, int K,
 #endif
   // G2: this output's column sums are wanted by a later single-row GEMV
   GemmColSums* cs = nullptr;
-  if (NPU_GEMM_COLSUM && (N % kLanes) == 0 && N <= 512 && M <= 257) {
+  if (NPU_GEMM_COLSUM && (N % 4) == 0 && N <= 512 && M <= 257) {
     const int cons = bertplan::OutputIsGemvRhsVia(out);
     if (cons >= 0) {
       cs = &gemm_colsums();
@@ -190,8 +189,20 @@ static bool npu_gemm_impl(const int8_t* W, int N, const int8_t* X, int M, int K,
   const int32_t kxw = K * w_off * x_off;
   const uint32_t ones = (x_off != 0) ? 1u : 0u;   // need sum_k W[n][k]
   const bool use_wb = NPU_AXI_WB && !cs && (N % 4 == 0) && (ors % 4 == 0) &&
-                      (ohs % 4 == 0) && (oD % kLanes == 0 || N <= oD) &&
+                      (ohs % 4 == 0) && (oD % 4 == 0) &&
                       (((uintptr_t)obase & 3) == 0);
+
+  // Precompute output-channel tiles (up to kLanes=24; fused QKV splits at head boundary oD=64).
+  int tile_n0[256], tile_nl[256];
+  int tiles = 0;
+  for (int n0 = 0; n0 < N;) {
+    int nl = (N - n0 < kLanes) ? (N - n0) : kLanes;
+    if (fused && (n0 % oD) + nl > oD) nl = oD - (n0 % oD);
+    tile_n0[tiles] = n0;
+    tile_nl[tiles] = nl;
+    ++tiles;
+    n0 += nl;
+  }
 
   // requantization runs on the NPU (READ_Q)
   npu(NPU_SET, 0x2000, (uint32_t)mult);
@@ -217,18 +228,13 @@ static bool npu_gemm_impl(const int8_t* W, int N, const int8_t* X, int M, int K,
 #endif
     }
 
-    // Tiles of 16 output channels, double-buffered: tile t uses W bank and
+    // Tiles of up to 24 output channels, double-buffered: tile t uses W bank and
     // C bank (t & 1). LOAD_W and RUN return at once and run in the background;
     // the NPU itself holds back an instruction whose bank is still busy. So
-    // while the NPU loads and computes tile t+1, the CPU reads tile t.
-    const int tiles = (N + kLanes - 1) / kLanes;
-    // whole-line output writes (see below): rows a multiple of 32 bytes apart
-    const bool pairable = NPU_CBO_ZERO && (oD % 32) == 0 && (ors % 32) == 0 &&
-                          mc <= kMaxRows && (((uintptr_t)obase) & 15) == 0;
-    bool pending_half = false;
+    // while the NPU loads and computes tile t+1, the CPU reads/drains tile t.
     auto load_w = [&](int t) {
-      const int n0 = t * kLanes;
-      const int nl = (N - n0 < kLanes) ? N - n0 : kLanes;
+      const int n0 = tile_n0[t];
+      const int nl = tile_nl[t];
       const uint32_t b = (uint32_t)(t & 1);
       npu(NPU_LOAD_W, (uintptr_t)(Wp + (size_t)n0 * Kp),
           ((uintptr_t)nl << 16) | Kw | (b << 24));
@@ -238,7 +244,7 @@ static bool npu_gemm_impl(const int8_t* W, int N, const int8_t* X, int M, int K,
       npu(NPU_RUN, (uintptr_t)mc | (ones << 16) | (b << 18) | (b << 19), Kw);
     };
 #if NPU_W_PREFETCH
-    // W of tile t+2 is loaded while tile t+1 runs and tile t is read back:
+    // W of tile t+2 is loaded while tile t+1 runs and tile t drains:
     // its bank is free as soon as RUN(t) is done, which is when RUN(t+1) is
     // accepted.
     load_w(0);
@@ -261,8 +267,8 @@ static bool npu_gemm_impl(const int8_t* W, int N, const int8_t* X, int M, int K,
       (void)npu(NPU_SET, 0xA001, npu_hw::mem_idle_barrier((uintptr_t)ors));
     }
     for (int t = 0; t < tiles; ++t) {
-      const int n0 = t * kLanes;
-      const int nl = (N - n0 < kLanes) ? N - n0 : kLanes;
+      const int n0 = tile_n0[t];
+      const int nl = tile_nl[t];
       const uint32_t bank = (uint32_t)(t & 1) << 9;
 #if NPU_W_PREFETCH
       if (t + 1 < tiles) run(t + 1);      // waits for RUN(t) to finish
@@ -288,106 +294,32 @@ static bool npu_gemm_impl(const int8_t* W, int N, const int8_t* X, int M, int K,
         npu(NPU_VEC, 2, 0);   // drain QSTART + AXI WB while RUN(t+1) / LOAD_W(t+2) run
         continue;
       }
-      // Tile t writes 16 bytes of each row. Rows are N (512 / 2048) bytes
-      // apart, so the 125 rows of a tile fall into few cache sets and a half
-      // written line is usually evicted before the next tile writes the other
-      // half (then read back from DDR). Instead: when this tile starts a
-      // 32-byte line and the next tile ends it, keep this tile's 16 bytes per
-      // row in a small buffer and let the next tile write the whole line once
-      // (cbo.zero, 8 stores).
-      if (pairable) {
-        const uintptr_t a0 = (uintptr_t)at(m0, n0);
-        const bool first = nl == kLanes && (a0 & 31) == 0 && n0 % oD + 2 * kLanes <= oD;
-        const bool second = nl == kLanes && (a0 & 31) == 16 && pending_half;
-        if (first) {
-          npu(NPU_READ_Q, (uintptr_t)mc | bank, 4u);   // QSTART
-          if (cs) {
-            uint32_t e0 = 0, e1 = 0, e2 = 0, e3 = 0, o0 = 0, o1 = 0, o2 = 0, o3 = 0;
-            for (int m = 0; m < mc; ++m) {
-              uint32_t* h = half_buf + 4 * m;
-              h[0] = npu(NPU_VEC, 1, 0); colsum_add(h[0], e0, o0);
-              h[1] = npu(NPU_VEC, 1, 0); colsum_add(h[1], e1, o1);
-              h[2] = npu(NPU_VEC, 1, 0); colsum_add(h[2], e2, o2);
-              h[3] = npu(NPU_VEC, 1, 0); colsum_add(h[3], e3, o3);
-            }
-            const int w0 = n0 / 4;
-            cs->ev[w0] += e0; cs->ev[w0 + 1] += e1; cs->ev[w0 + 2] += e2; cs->ev[w0 + 3] += e3;
-            cs->od[w0] += o0; cs->od[w0 + 1] += o1; cs->od[w0 + 2] += o2; cs->od[w0 + 3] += o3;
-          } else
-          for (int m = 0; m < mc; ++m) {
-            uint32_t* h = half_buf + 4 * m;
-            h[0] = npu(NPU_VEC, 1, 0);
-            h[1] = npu(NPU_VEC, 1, 0);
-            h[2] = npu(NPU_VEC, 1, 0);
-            h[3] = npu(NPU_VEC, 1, 0);
-          }
-          npu(NPU_VEC, 2, 0);   // STOP
-          pending_half = true;
-          continue;
-        }
-        if (second) {
-          npu(NPU_READ_Q, (uintptr_t)mc | bank, 4u);   // QSTART
-          uint32_t* o = reinterpret_cast<uint32_t*>(at(m0, n0) - kLanes);
-          const int stride = ors / 4;
-          if (cs) {
-            uint32_t e0 = 0, e1 = 0, e2 = 0, e3 = 0, o0 = 0, o1 = 0, o2 = 0, o3 = 0;
-            for (int m = 0; m < mc; ++m, o += stride) {
-              const uint32_t* h = half_buf + 4 * m;
-              npu_hw::cbo_zero_line(o);
-              o[0] = h[0];
-              o[1] = h[1];
-              o[2] = h[2];
-              o[3] = h[3];
-              const uint32_t r4 = npu(NPU_VEC, 1, 0); o[4] = r4; colsum_add(r4, e0, o0);
-              const uint32_t r5 = npu(NPU_VEC, 1, 0); o[5] = r5; colsum_add(r5, e1, o1);
-              const uint32_t r6 = npu(NPU_VEC, 1, 0); o[6] = r6; colsum_add(r6, e2, o2);
-              const uint32_t r7 = npu(NPU_VEC, 1, 0); o[7] = r7; colsum_add(r7, e3, o3);
-            }
-            const int w0 = n0 / 4;
-            cs->ev[w0] += e0; cs->ev[w0 + 1] += e1; cs->ev[w0 + 2] += e2; cs->ev[w0 + 3] += e3;
-            cs->od[w0] += o0; cs->od[w0 + 1] += o1; cs->od[w0 + 2] += o2; cs->od[w0 + 3] += o3;
-          } else
-          for (int m = 0; m < mc; ++m, o += stride) {
-            const uint32_t* h = half_buf + 4 * m;
-            npu_hw::cbo_zero_line(o);
-            o[0] = h[0];
-            o[1] = h[1];
-            o[2] = h[2];
-            o[3] = h[3];
-            o[4] = npu(NPU_VEC, 1, 0);
-            o[5] = npu(NPU_VEC, 1, 0);
-            o[6] = npu(NPU_VEC, 1, 0);
-            o[7] = npu(NPU_VEC, 1, 0);
-          }
-          npu(NPU_VEC, 2, 0);   // STOP
-          pending_half = false;
-          continue;
-        }
-      }
-      pending_half = false;
       npu(NPU_READ_Q, (uintptr_t)mc | bank, (uintptr_t)groups);   // QSTART
-      if (cs) {   // G2 (full tiles only: N is a multiple of 16)
-        uint32_t e0 = 0, e1 = 0, e2 = 0, e3 = 0, o0 = 0, o1 = 0, o2 = 0, o3 = 0;
+      if (cs) {   // G2: N is a multiple of 4 (nl is also a multiple of 4)
+        uint32_t ev[6] = {0}, od[6] = {0};
         const bool al = (((uintptr_t)(out + (size_t)m0 * N + n0)) & 3) == 0;
         for (int m = 0; m < mc; ++m) {
           int8_t* o = out + (size_t)(m0 + m) * N + n0;
-          const uint32_t w0 = npu(NPU_VEC, 1, 0), w1 = npu(NPU_VEC, 1, 0);
-          const uint32_t w2 = npu(NPU_VEC, 1, 0), w3 = npu(NPU_VEC, 1, 0);
           if (al) {
             uint32_t* q = reinterpret_cast<uint32_t*>(o);
-            q[0] = w0; q[1] = w1; q[2] = w2; q[3] = w3;
+            for (int g = 0; g < groups; ++g) {
+              const uint32_t w = npu(NPU_VEC, 1, 0);
+              q[g] = w;
+              colsum_add(w, ev[g], od[g]);
+            }
           } else {
-            for (int j = 0; j < 4; ++j) {
-              o[j] = (int8_t)(w0 >> (8 * j)); o[4 + j] = (int8_t)(w1 >> (8 * j));
-              o[8 + j] = (int8_t)(w2 >> (8 * j)); o[12 + j] = (int8_t)(w3 >> (8 * j));
+            for (int g = 0; g < groups; ++g) {
+              const uint32_t w = npu(NPU_VEC, 1, 0);
+              for (int j = 0; j < 4; ++j) o[4 * g + j] = (int8_t)(w >> (8 * j));
+              colsum_add(w, ev[g], od[g]);
             }
           }
-          colsum_add(w0, e0, o0); colsum_add(w1, e1, o1);
-          colsum_add(w2, e2, o2); colsum_add(w3, e3, o3);
         }
         const int wi = n0 / 4;
-        cs->ev[wi] += e0; cs->ev[wi + 1] += e1; cs->ev[wi + 2] += e2; cs->ev[wi + 3] += e3;
-        cs->od[wi] += o0; cs->od[wi + 1] += o1; cs->od[wi + 2] += o2; cs->od[wi + 3] += o3;
+        for (int g = 0; g < groups; ++g) {
+          cs->ev[wi + g] += ev[g];
+          cs->od[wi + g] += od[g];
+        }
         npu(NPU_VEC, 2, 0);   // STOP
         continue;
       }

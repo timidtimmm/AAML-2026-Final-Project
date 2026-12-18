@@ -172,7 +172,7 @@ module NPU (
     assign M_AXI_ARQOS   = 4'b0000;
     assign M_AXI_ARUSER  = 16'h0000;
 
-    localparam LANES = 16;
+    localparam LANES = 24;
 
     localparam F3_LOAD_X = 3'd1;
     localparam F3_LOAD_W = 3'd2;
@@ -226,15 +226,15 @@ module NPU (
     reg [16:0] r_left;        // words still to receive
     reg        r_busy;        // r_left != 0
     reg [1:0]  ld_ost;        // bursts requested but not finished
-    (* keep = "true" *) reg        ww_en_lo, ww_en_hi;
-    (* keep = "true" *) reg        ww_wb_lo, ww_wb_hi;
-    (* keep = "true" *) reg [3:0]  ww_lane_lo, ww_lane_hi;
-    (* keep = "true" *) reg [8:0]  ww_row_lo, ww_row_hi;
-    (* keep = "true" *) reg [31:0] ww_data_lo, ww_data_hi;
+    (* keep = "true" *) reg        ww_en_0, ww_en_1, ww_en_2;
+    (* keep = "true" *) reg        ww_wb_0, ww_wb_1, ww_wb_2;
+    (* keep = "true" *) reg [4:0]  ww_lane_0, ww_lane_1, ww_lane_2;
+    (* keep = "true" *) reg [8:0]  ww_row_0, ww_row_1, ww_row_2;
+    (* keep = "true" *) reg [31:0] ww_data_0, ww_data_1, ww_data_2;
     reg        xw_en;
     reg [15:0] xw_idx;
     reg [31:0] xw_data;
-    wire       ld_busy = (ld_state != LD_IDLE) || r_busy || ww_en_lo || xw_en;
+    wire       ld_busy = (ld_state != LD_IDLE) || r_busy || ww_en_0 || xw_en;
     reg        ld_wb;         // LOAD_W 寫進哪一個 W bank
     reg [9:0]  ld_Kw;         // LOAD_W：每條 lane 幾個 word
     assign M_AXI_RREADY = r_busy;
@@ -242,7 +242,7 @@ module NPU (
     // X 寫入位置
     reg [15:0] x_widx;
     // W 寫入位置：第幾條 lane、第幾格
-    reg [3:0]  w_lane;
+    reg [4:0]  w_lane;
     reg [8:0]  w_row;
     reg [9:0]  Kw_r;          // RUN：每列幾個 word（1..512）
 
@@ -281,7 +281,7 @@ module NPU (
 
     // ===================== ③ READ_C / READ_Q =====================
     reg [8:0]  rc_m;
-    reg [3:0]  rc_lane;
+    reg [4:0]  rc_lane;
     reg        rc_b;          // READ_C / QSTART 讀哪個 C bank
 
     // ---- 指令互鎖：用到忙碌中資源的指令先不收（CPU 本來就停在 EX 等 done，運算元也一直保持著）----
@@ -325,7 +325,7 @@ module NPU (
     reg [8:0]         q_rows, q_m;
     reg [2:0]         q_groups, q_g;
     reg               qv1, qv2, qv3, qv4, qv5, qv6, qv7;
-    reg [1:0]         qg1;
+    reg [2:0]         qg1;
     reg signed [31:0] qsum [0:3];
     reg signed [31:0] qa [0:3];   // qsum << left
     reg signed [63:0] qp [0:3];   // qa * mult
@@ -333,51 +333,54 @@ module NPU (
     reg signed [31:0] qr [0:3];   // RoundingDivideByPOT 之後
     wire [31:0] q_mask = (32'd1 << q_right) - 32'd1;
 
-    // ---- 記憶體 ----
-    // X_mem 共 32K word（128 KiB）：64K 會用掉 64 塊 BRAM，佈線太擠，CPU timing 過不了。
-    // 拆成偶數 word（X_lo）和奇數 word（X_hi）兩塊，各 16K word，BRAM 數量不變：
-    // RUN 一拍讀一對（2 個 word = 8 個 int8），VEC / SMX 一拍用其中一個 word。
-    reg [31:0] X_lo [0:16383];
-    reg [31:0] X_hi [0:16383];
-    reg [31:0] xl1, xh1, xl2, xh2;   // 讀出（2 拍，讓 Vivado 用 BRAM 的 output register）
-    reg [31:0] xla1, xha1, xla2, xha2;   // A port 讀出：RUN 時是 b 列（第 m+1 列），位址 = x_widx
-    reg        xs1;                  // 這個 word 是奇數（VEC / SMX 用）
-    reg [31:0] xr2;                  // VEC / SMX 要的那一個 word
+    // ---- Unified 256 KiB X_mem (64K words across four 16K x 32-bit banks) ----
+    // X0_lo/X0_hi hold words 0..32767 (even/odd); X1_lo/X1_hi hold words 32768..65535.
+    // X1_lo is reused as B_mem[0..16383] during VEC / LayerNorm (mutually exclusive with GEMM).
+    reg [31:0] X0_lo [0:16383];
+    reg [31:0] X0_hi [0:16383];
+    reg [31:0] X1_lo [0:16383];
+    reg [31:0] X1_hi [0:16383];
+    reg [31:0] x0l1, x0h1, x1l1, x1h1, xl2, xh2;
+    reg [31:0] x0la1, x0ha1, x1la1, x1ha1, xla2, xha2;
+    reg        xs1, xb1, xba1;
+    reg [31:0] xr2, br2;
     wire [63:0] x_use  = oa2 ? 64'h0101010101010101 : {xh2, xl2};     // a 列
-    // b 列不存在（M 是奇數的最後一對、或 Kw_r = 1 一次只算一列）時送 0：
-    // 不送 0 結果也對（任何 int8 都不會影響 a 列，見 npu_dsp_pair），但讀到沒初始化的 X_mem 在模擬裡會是 x
     wire [63:0] x_useb = ob2 ? 64'h0101010101010101 : (vb2 ? {xha2, xla2} : 64'd0);   // b 列
-    // 兩列的同一個 k 打包成一個 25 bit 的數：xa * 2^16 + xb（全部 lane 共用，只算一次）
-    // 範圍 [-128*65536-128, 127*65536+127]，放得進 DSP48E1 的 25 bit A port
-    reg signed [24:0] xpk [0:7];
+    // Pack two rows per k as 25-bit signed: xa * 2^16 + xb, replicated across two 12-lane halves.
+    (* keep = "true" *) reg signed [24:0] xpk_a [0:7];
+    (* keep = "true" *) reg signed [24:0] xpk_b [0:7];
     integer pk;
     always @(posedge clk)
-        for (pk = 0; pk < 8; pk = pk + 1)
-            xpk[pk] <= ($signed(x_use[pk*8 +: 8]) * 25'sd65536) + $signed(x_useb[pk*8 +: 8]);
+        for (pk = 0; pk < 8; pk = pk + 1) begin
+            xpk_a[pk] <= ($signed(x_use[pk*8 +: 8]) * 25'sd65536) + $signed(x_useb[pk*8 +: 8]);
+            xpk_b[pk] <= ($signed(x_use[pk*8 +: 8]) * 25'sd65536) + $signed(x_useb[pk*8 +: 8]);
+        end
 
     wire x_we = M_AXI_RVALID && M_AXI_RREADY && to_X && !to_B;
     wire b_we = M_AXI_RVALID && M_AXI_RREADY && to_X && to_B;
     wire w_we = M_AXI_RVALID && M_AXI_RREADY && !to_X;
 
-    // Register AXI R writes by 1 cycle with lo/hi W-bank copies to ease long interconnect routing.
+    // Register AXI R writes by 1 cycle across 3 lane-bank groups to ease long routing.
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
-            ww_en_lo <= 1'b0;
-            ww_en_hi <= 1'b0;
-            xw_en    <= 1'b0;
+            ww_en_0 <= 1'b0;
+            ww_en_1 <= 1'b0;
+            ww_en_2 <= 1'b0;
+            xw_en   <= 1'b0;
         end else begin
-            ww_en_lo <= w_we;
-            ww_en_hi <= w_we;
-            xw_en    <= x_we;
+            ww_en_0 <= w_we;
+            ww_en_1 <= w_we;
+            ww_en_2 <= w_we;
+            xw_en   <= x_we;
         end
     end
     always @(posedge clk) begin
-        ww_wb_lo   <= ld_wb;       ww_wb_hi   <= ld_wb;
-        ww_lane_lo <= w_lane;      ww_lane_hi <= w_lane;
-        ww_row_lo  <= w_row;       ww_row_hi  <= w_row;
-        ww_data_lo <= M_AXI_RDATA; ww_data_hi <= M_AXI_RDATA;
-        xw_idx     <= x_widx;
-        xw_data    <= M_AXI_RDATA;
+        ww_wb_0   <= ld_wb;       ww_wb_1   <= ld_wb;       ww_wb_2   <= ld_wb;
+        ww_lane_0 <= w_lane;      ww_lane_1 <= w_lane;      ww_lane_2 <= w_lane;
+        ww_row_0  <= w_row;       ww_row_1  <= w_row;       ww_row_2  <= w_row;
+        ww_data_0 <= M_AXI_RDATA; ww_data_1 <= M_AXI_RDATA; ww_data_2 <= M_AXI_RDATA;
+        xw_idx    <= x_widx;
+        xw_data   <= M_AXI_RDATA;
     end
 
     // ===================== ④ VEC：逐元素運算 =====================
@@ -421,8 +424,6 @@ module NPU (
 
     reg signed [31:0] vt1 [0:255], vt1_b [0:255];      // a lookup tables (two read copies)
     reg signed [31:0] vt2 [0:255], vt2_b [0:255];      // b lookup tables (two read copies)
-    reg [31:0] B_mem [0:16383];
-    reg [31:0] br1, br2;
 
     // Pipeline tags: 1 issue -> 2 data -> 3 LUT -> 4 combine -> 5 s -> 6 lshift -> 7 mul -> 8 pipe -> 9 RDBP -> 10 clamp
     reg        vv1, vv2, vv3, vv4, vv5, vv6, vv7, vv8, vv9;
@@ -432,10 +433,8 @@ module NPU (
     reg [1:0]  vj1, vj2, vj3, vj4, vj5, vj6, vj7, vj8, vj9;
     reg [1:0]  vsa1, vsa2, vsb1, vsb2;  // byte lane of element 0
     reg [1:0]  vsa1_1, vsa2_1, vsb1_1, vsb2_1; // byte lane of element 1 (dual issue)
-    reg signed [31:0] vta, vtb, vd, vpm, vs, va2, vr;
-    reg signed [63:0] vp, vp2;
-    reg signed [31:0] vta1, vtb1, vd1, vpm1, vs1, va2_1, vr_1;
-    reg signed [63:0] vp_1, vp2_1;
+    reg signed [31:0] vta, vtb, vta_d, vtb_d, vd, vs, va2, vr;
+    reg signed [31:0] vta1, vtb1, vta1_d, vtb1_d, vd1, vs1, va2_1, vr_1;
     reg [31:0] vres;
 
     // X_mem read address is always the registered run_xa (shared by RUN and VEC) to avoid DRC REQP-1962.
@@ -472,28 +471,51 @@ module NPU (
                            (v_rlen == 17'd0 || !v_rlen[0]) &&
                            va_can2 && vb_can2;
 
-    // Port A: pipelined loader write (X_lo/X_hi) or RUN row-b read when idle.
-    wire [13:0] xa_addr = xw_en ? xw_idx[14:1] : x_widx[14:1];
+    // B_mem write controls (declared before Port A X1_lo muxing)
+    reg        bw_en;
+    reg [13:0] bw_addr;
+    reg [31:0] bw_data;
+
+    // Port A: loader / keep writes or RUN row-b read when idle.
+    wire [13:0] x0a_addr = xw_en ? xw_idx[14:1] : x_widx[14:1];
+    wire [13:0] x1a_addr = bw_en ? bw_addr : (xw_en ? xw_idx[14:1] : x_widx[14:1]);
+    wire        x0_lo_we = xw_en && !xw_idx[15] && !xw_idx[0];
+    wire        x0_hi_we = xw_en && !xw_idx[15] &&  xw_idx[0];
+    wire        x1_lo_we = bw_en || (xw_en && xw_idx[15] && !xw_idx[0]);
+    wire        x1_hi_we = xw_en &&  xw_idx[15] &&  xw_idx[0];
+    wire [31:0] x1_lo_wd = bw_en ? bw_data : xw_data;
     always @(posedge clk) begin
-        if (xw_en && !xw_idx[0]) X_lo[xa_addr] <= xw_data;
-        xla1 <= X_lo[xa_addr];
+        if (x0_lo_we) X0_lo[x0a_addr] <= xw_data;
+        x0la1 <= X0_lo[x0a_addr];
     end
     always @(posedge clk) begin
-        if (xw_en &&  xw_idx[0]) X_hi[xa_addr] <= xw_data;
-        xha1 <= X_hi[xa_addr];
+        if (x0_hi_we) X0_hi[x0a_addr] <= xw_data;
+        x0ha1 <= X0_hi[x0a_addr];
     end
-    // B port：只讀（RUN 的 a 列、VEC、SMX）
     always @(posedge clk) begin
-        xla2 <= xla1;
-        xha2 <= xha1;
-        xl1 <= X_lo[run_xa[14:1]];
-        xh1 <= X_hi[run_xa[14:1]];
-        xs1 <= run_xa[0];
-        xl2 <= xl1;
-        xh2 <= xh1;
-        xr2 <= xs1 ? xh1 : xl1;
-        br1 <= B_mem[v_pb[15:2]];
-        br2 <= br1;
+        if (x1_lo_we) X1_lo[x1a_addr] <= x1_lo_wd;
+        x1la1 <= X1_lo[x1a_addr];
+    end
+    always @(posedge clk) begin
+        if (x1_hi_we) X1_hi[x1a_addr] <= xw_data;
+        x1ha1 <= X1_hi[x1a_addr];
+    end
+    // Port B: RUN row-a read, VEC / SMX stream A (X0), and VEC stream B (X1_lo).
+    wire [13:0] x1b_addr = (rs_state == RS_RUN) ? run_xa[14:1] : v_pb[15:2];
+    always @(posedge clk) begin
+        xba1 <= x_widx[15];
+        xla2 <= xba1 ? x1la1 : x0la1;
+        xha2 <= xba1 ? x1ha1 : x0ha1;
+        x0l1 <= X0_lo[run_xa[14:1]];
+        x0h1 <= X0_hi[run_xa[14:1]];
+        x1l1 <= X1_lo[x1b_addr];
+        x1h1 <= X1_hi[run_xa[14:1]];
+        xs1  <= run_xa[0];
+        xb1  <= run_xa[15];
+        xl2  <= xb1 ? x1l1 : x0l1;
+        xh2  <= xb1 ? x1h1 : x0h1;
+        xr2  <= xs1 ? x0h1 : x0l1;
+        br2  <= x1l1;
     end
 
     // Final stage: add output offset, clamp, and pack 1 or 2 bytes per cycle.
@@ -534,15 +556,11 @@ module NPU (
     end
     always @(posedge clk) q_word_r <= q_word;
     always @(posedge clk) if (v_push) vfifo[vf_wr] <= q_push ? q_word_r : s_push ? s_word : v_word_out;
-    // B_mem write: loader (LOAD_X rs2[31]) or VEC results in keep mode; address / data / enable are registered first
-    reg        bw_en;
-    reg [13:0] bw_addr;
-    reg [31:0] bw_data;
+    // Register B_mem write enable/addr/data for X1_lo Port A.
     always @(posedge clk) begin
         bw_en   <= b_we || (v_wdone && v_keep);
         bw_addr <= b_we ? x_widx[13:0] : v_kw;
         bw_data <= b_we ? M_AXI_RDATA : v_word_out;
-        if (bw_en) B_mem[bw_addr] <= bw_data;
     end
 
     wire signed [7:0] v_a  = xr2[{vsa2, 3'b000} +: 8];
@@ -570,29 +588,29 @@ module NPU (
         vtb  <= vt2[(v_ln ? ln_b21 : v_b) + 8'd128];
         vta1 <= vt1_b[v_a1 + 8'd128];
         vtb1 <= vt2_b[v_b1 + 8'd128];
-        // 4: combine
-        vd   <= (v_kind == 3'd0 || v_kind == 3'd4) ? vta + vtb : vta - vtb;
-        vpm  <= vta * vtb;
-        vd1  <= (v_kind == 3'd0) ? vta1 + vtb1 : vta1 - vtb1;
-        vpm1 <= vta1 * vtb1;
+        // 4: combine (delay inputs 1 cycle so MUL and SQDIFF share one multiplier per lane in stage 5)
+        vd     <= (v_kind == 3'd0 || v_kind == 3'd4) ? vta + vtb : vta - vtb;
+        vd1    <= (v_kind == 3'd0) ? vta1 + vtb1 : vta1 - vtb1;
+        vta_d  <= vta;   vtb_d  <= vtb;
+        vta1_d <= vta1;  vtb1_d <= vtb1;
         // 5: s
-        vs   <= (v_kind == 3'd2) ? vpm : (v_kind == 3'd3) ? vd * vd : vd;
-        vs1  <= (v_kind == 3'd2) ? vpm1 : (v_kind == 3'd3) ? vd1 * vd1 : vd1;
-        // 6..9: MBQM
+        vs  <= (v_kind == 3'd2 || v_kind == 3'd3)
+               ? (((v_kind == 3'd2) ? vta_d  : vd)  * ((v_kind == 3'd2) ? vtb_d  : vd))
+               : vd;
+        vs1 <= (v_kind == 3'd2 || v_kind == 3'd3)
+               ? (((v_kind == 3'd2) ? vta1_d : vd1) * ((v_kind == 3'd2) ? vtb1_d : vd1))
+               : vd1;
+        // 6..9: MBQM (32x32 multipliers shared with QSTART qp[0..1]/qp2[0..1])
         va2   <= vs <<< q_left;
-        vp    <= va2 * q_mult;
-        vp2   <= vp;
         va2_1 <= vs1 <<< q_left;
-        vp_1  <= va2_1 * q_mult;
-        vp2_1 <= vp_1;
         begin : vrdbp
             reg signed [63:0] t, t1;
             reg signed [31:0] h, h1;
-            t  = vp2 + 64'sd1073741824;
+            t  = qp2[0] + 64'sd1073741824;
             h  = t[62:31];
             vr <= (h >>> q_right) +
                   (((h & q_mask) > ((q_mask >> 1) + {31'd0, h[31]})) ? 32'sd1 : 32'sd0);
-            t1 = vp2_1 + 64'sd1073741824;
+            t1 = qp2[1] + 64'sd1073741824;
             h1 = t1[62:31];
             vr_1 <= (h1 >>> q_right) +
                     (((h1 & q_mask) > ((q_mask >> 1) + {31'd0, h1[31]})) ? 32'sd1 : 32'sd0);
@@ -741,7 +759,6 @@ module NPU (
     reg [30:0] sb_sc3, sb_sc4;
     reg [4:0]  sb_ex3, sb_ex4, sb_ex5, sb_ex6;
     reg [31:0] sb_e;
-    reg [62:0] sb_p, sb_p2;
     reg [31:0] sb_r;
     reg [23:0] sres;
 
@@ -822,16 +839,14 @@ module NPU (
         sb_e   <= sm_expT[sb_d];
         sb_sc4 <= sb_sc3;
         sb_ex4 <= sb_ex3;
-        // 4、5：乘法（兩級，給 DSP 的管線暫存器用；兩個數都 ≥ 0）
-        sb_p   <= sb_e[30:0] * sb_sc4;
+        // 4, 5: multiply uses shared qp[2]/qp2[2]; track exponent alongside.
         sb_ex5 <= sb_ex4;
-        sb_p2  <= sb_p;
         sb_ex6 <= sb_ex5;
         // 6：h = (p + 2^30) >> 31；RoundingDivideByPOT(h, exponent)（h ≥ 0）
         begin : smx_rdbp
             reg [62:0] t;
             reg [31:0] h, msk;
-            t   = sb_p2 + 63'd1073741824;
+            t   = qp2[2][62:0] + 63'd1073741824;
             h   = {1'b0, t[61:31]};
             msk = (32'd1 << sb_ex6) - 32'd1;
             sb_r <= (h >> sb_ex6) + (((h & msk) > (msk >> 1)) ? 32'd1 : 32'd0);
@@ -848,8 +863,34 @@ module NPU (
                     (sbj7 == 2'd1) ? {16'd0, s_o, sres[7:0]} :
                     (sbj7 == 2'd2) ? {8'd0, s_o, sres[15:0]} : {s_o, sres[23:0]};
 
+    // Shared 32x32 pipelined multipliers (no reset so Vivado absorbs qp/qp2 into DSP48E1 MREG/PREG).
+    // Mutually exclusive across QSTART (qv3), VEC (vv6), and SMX (sbv4).
+    wire signed [31:0] sh_a0 = qv3  ? qa[0] : va2;
+    wire signed [31:0] sh_a1 = qv3  ? qa[1] : va2_1;
+    wire signed [31:0] sh_a2 = sbv4 ? {1'b0, sb_e[30:0]} : qa[2];
+    wire signed [31:0] sh_b2 = sbv4 ? {1'b0, sb_sc4}     : q_mult;
+    always @(posedge clk) begin
+        qp[0]  <= sh_a0 * q_mult;
+        qp[1]  <= sh_a1 * q_mult;
+        qp[2]  <= sh_a2 * sh_b2;
+        qp[3]  <= qa[3] * q_mult;
+        qp2[0] <= qp[0];
+        qp2[1] <= qp[1];
+        qp2[2] <= qp[2];
+        qp2[3] <= qp[3];
+    end
+
     // 每條 lane 自己的 W_mem、乘法、累加、C_mem
-    wire [31:0] c_rd [0:LANES-1];
+    wire [31:0]        c_rd     [0:LANES-1];
+    wire [31:0]        c_rd_ext [0:31];
+    wire signed [31:0] chan_ext [0:31];
+    genvar ge;
+    generate
+        for (ge = 0; ge < 32; ge = ge + 1) begin : g_ext
+            assign c_rd_ext[ge] = (ge < LANES) ? c_rd[ge] : 32'd0;
+            assign chan_ext[ge] = (ge < LANES) ? chan[ge] : 32'sd0;
+        end
+    endgenerate
 
     genvar g;
     generate
@@ -875,16 +916,16 @@ module NPU (
             for (j = 0; j < 4; j = j + 1) begin : dp
                 npu_dsp_pair u (
                     .clk(clk),
-                    .a0(xpk[j]),     .b0(w_use[j*8 +: 8]),
-                    .a1(xpk[j + 4]), .b1(w_use[(j+4)*8 +: 8]),
+                    .a0((g < 12) ? xpk_a[j]     : xpk_b[j]),     .b0(w_use[j*8 +: 8]),
+                    .a1((g < 12) ? xpk_a[j + 4] : xpk_b[j + 4]), .b1(w_use[(j+4)*8 +: 8]),
                     .p(pp[j]));
             end
 
-            wire        w_en_g   = (g < 8) ? ww_en_lo   : ww_en_hi;
-            wire        w_wb_g   = (g < 8) ? ww_wb_lo   : ww_wb_hi;
-            wire [3:0]  w_lane_g = (g < 8) ? ww_lane_lo : ww_lane_hi;
-            wire [8:0]  w_row_g  = (g < 8) ? ww_row_lo  : ww_row_hi;
-            wire [31:0] w_data_g = (g < 8) ? ww_data_lo : ww_data_hi;
+            wire        w_en_g   = (g < 8) ? ww_en_0   : (g < 16) ? ww_en_1   : ww_en_2;
+            wire        w_wb_g   = (g < 8) ? ww_wb_0   : (g < 16) ? ww_wb_1   : ww_wb_2;
+            wire [4:0]  w_lane_g = (g < 8) ? ww_lane_0 : (g < 16) ? ww_lane_1 : ww_lane_2;
+            wire [8:0]  w_row_g  = (g < 8) ? ww_row_0  : (g < 16) ? ww_row_1  : ww_row_2;
+            wire [31:0] w_data_g = (g < 8) ? ww_data_0 : (g < 16) ? ww_data_1 : ww_data_2;
 
             always @(posedge clk) begin
                 if (w_en_g && w_lane_g == g && !w_row_g[0]) W_lo[{w_wb_g, w_row_g[8:1]}] <= w_data_g;
@@ -972,7 +1013,7 @@ module NPU (
             vsa1 <= 2'd0; vsa2 <= 2'd0; vsb1 <= 2'd0; vsb2 <= 2'd0;
             vsa1_1 <= 2'd0; vsa2_1 <= 2'd0; vsb1_1 <= 2'd0; vsb2_1 <= 2'd0;
             vres <= 32'd0;
-            x_widx <= 16'd0;  w_lane <= 4'd0;  w_row <= 9'd0;  Kw_r <= 10'd1;
+            x_widx <= 16'd0;  w_lane <= 5'd0;  w_row <= 9'd0;  Kw_r <= 10'd1;
             ld_state <= LD_IDLE;  ld_wb <= 1'b0;  ld_Kw <= 10'd1;
             r_left <= 17'd0;  r_busy <= 1'b0;  ld_ost <= 2'd0;
             rs_state <= RS_IDLE;  run_pend <= 1'b0;  run_wb <= 1'b0;  run_cb <= 1'b0;
@@ -981,9 +1022,9 @@ module NPU (
             v1 <= 1'b0; v2 <= 1'b0; v3 <= 1'b0; v4 <= 1'b0; v5 <= 1'b0;
             v6 <= 1'b0; v7 <= 1'b0; v8 <= 1'b0; v9 <= 1'b0;
             drain_cnt <= 4'd0;
-            rc_m <= 9'd0;  rc_lane <= 4'd0;
+            rc_m <= 9'd0;  rc_lane <= 5'd0;
             q_active <= 1'b0;  q_rows <= 9'd0;  q_m <= 9'd0;  q_groups <= 3'd0;  q_g <= 3'd0;
-            qv1 <= 1'b0;  qv2 <= 1'b0;  qv3 <= 1'b0;  qv4 <= 1'b0;  qv5 <= 1'b0;  qv6 <= 1'b0;  qv7 <= 1'b0;  qg1 <= 2'd0;
+            qv1 <= 1'b0;  qv2 <= 1'b0;  qv3 <= 1'b0;  qv4 <= 1'b0;  qv5 <= 1'b0;  qv6 <= 1'b0;  qv7 <= 1'b0;  qg1 <= 3'd0;
             q_mult <= 32'sd0;  q_left <= 5'd0;  q_right <= 5'd0;
             q_off <= 32'sd0;  q_min <= -32'sd128;  q_max <= 32'sd127;  row_en <= 1'b0;
             sa_active <= 1'b0;  sb_active <= 1'b0;  sm_pad4 <= 1'b0;  sm_L <= 9'd1;  sm_rows <= 11'd0;
@@ -997,7 +1038,7 @@ module NPU (
             sbj1 <= 2'd0; sbl1 <= 1'b0; sb_rj1 <= 2'd0; sb_rj2 <= 2'd0;
             for (qi = 0; qi < LANES; qi = qi + 1) chan[qi] <= 32'sd0;
             for (qi = 0; qi < 4; qi = qi + 1) begin
-                qsum[qi] <= 32'sd0;  qa[qi] <= 32'sd0;  qp[qi] <= 64'sd0;  qp2[qi] <= 64'sd0;  qr[qi] <= 32'sd0;
+                qsum[qi] <= 32'sd0;  qa[qi] <= 32'sd0;  qr[qi] <= 32'sd0;
             end
         end else begin
             npu_done_r <= 1'b0;
@@ -1068,17 +1109,14 @@ module NPU (
                     q_g  <= q_g + 1'b1;
                 end
             end
-            qv1 <= q_go;  qg1 <= q_g[1:0];
+            qv1 <= q_go;  qg1 <= q_g;
             qv2 <= qv1;  qv3 <= qv2;  qv4 <= qv3;  qv5 <= qv4;  qv6 <= qv5;  qv7 <= qv6;
             // 2a: sum C + chan + row; 2b: shift left (split to ease BRAM-to-shift timing).
             for (qi = 0; qi < 4; qi = qi + 1)
-                qsum[qi] <= $signed(c_rd[{qg1, qi[1:0]}]) + chan[{qg1, qi[1:0]}] +
+                qsum[qi] <= $signed(c_rd_ext[{qg1, qi[1:0]}]) + chan_ext[{qg1, qi[1:0]}] +
                             (row_en ? row_q : 32'sd0);
             for (qi = 0; qi < 4; qi = qi + 1)
                 qa[qi] <= qsum[qi] <<< q_left;
-            // 3、4：乘法（兩級，讓 Vivado 用 DSP 的管線暫存器）
-            for (qi = 0; qi < 4; qi = qi + 1) qp[qi]  <= qa[qi] * q_mult;
-            for (qi = 0; qi < 4; qi = qi + 1) qp2[qi] <= qp[qi];
             // 5：SaturatingRoundingDoublingHighMul = (a*m + 2^30) >> 31；RoundingDivideByPOT
             for (qi = 0; qi < 4; qi = qi + 1) begin : rdbp
                 reg signed [63:0] t;
@@ -1225,7 +1263,7 @@ module NPU (
 
             // Dedicated SET decode bypasses cmd_ok to decouple register CEs.
             if (set_cmd) begin
-                if (set_chan_en) chan[rs1_i[3:0]] <= rs2_i;
+                if (set_chan_en && rs1_i[4:0] < LANES) chan[rs1_i[4:0]] <= rs2_i;
                 if (rs1_i[15:12] == 4'd2) begin
                     case (rs1_i[2:0])
                         3'd0: q_mult <= rs2_i;
@@ -1335,7 +1373,7 @@ module NPU (
                             r_left       <= {2'd0, load_w_words};
                             r_busy       <= (rs2_i[9:0] != 10'd0 && rs2_i[20:16] != 5'd0);
                             to_X         <= 1'b0;
-                            w_lane       <= 4'd0;
+                            w_lane       <= 5'd0;
                             w_row        <= 9'd0;
                             if (rs2_i[9:0] != 10'd0 && rs2_i[20:16] != 5'd0) ld_state <= LD_PREP;
                             npu_done_r   <= 1'b1;
@@ -1353,7 +1391,7 @@ module NPU (
                         F3_READ_C: begin
                             rc_m         <= rs1_i[8:0];
                             rc_b         <= rs1_i[9];
-                            rc_lane      <= rs2_i[3:0];
+                            rc_lane      <= rs2_i[4:0];
                             state        <= S_RC1;
                         end
                         F3_READ_Q: begin   // QSTART
@@ -1461,7 +1499,7 @@ module NPU (
                 S_RC1: state <= S_RC2;
 
                 S_RC2: begin
-                    npu_out_r  <= c_rd[rc_lane];
+                    npu_out_r  <= c_rd_ext[rc_lane];
                     npu_done_r <= 1'b1;
                     state      <= S_IDLE;
                 end

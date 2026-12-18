@@ -33,8 +33,8 @@ module tb_npu;
         .M_AXI_RVALID(rvalid), .M_AXI_RREADY(rready)
     );
 
-    // ---- DDR 模型：byte 陣列，256KB ----
-    localparam MEMB = 262144;
+    // ---- DDR 模型：byte 陣列，512KB ----
+    localparam MEMB = 524288;
     reg [7:0] mem [0:MEMB-1];
 
     // AXI read slave: accepts up to 3 burst addresses, returns their data in
@@ -147,10 +147,10 @@ module tb_npu;
     integer t, M, K, Kw, N, lanes, n0, l, m, k, xa, wa, ones;
     // ---- requant reference (gemmlowp form: sign-dependent nudge, truncating divide) ----
     reg signed [31:0] q_mult, q_shift, q_off, q_min, q_max;
-    reg signed [31:0] chanv [0:15];
+    reg signed [31:0] chanv [0:23];
     reg signed [31:0] rowv [0:511];
     reg               q_rowen;
-    integer           g, j, sumc [0:15][0:511];
+    integer           g, j, sumc [0:23][0:511];
     function automatic signed [7:0] ref_q(input signed [31:0] v);
         reg signed [31:0] a, h, res, o;
         reg signed [63:0] ab, nudge;
@@ -241,8 +241,8 @@ module tb_npu;
             for (s = 0; s < N * K; s = s + 1) mem[wa + s] = pat(pmode, 1);
 
             npu_op(1, xa, M * Kw, r);
-            for (n0 = 0; n0 < N; n0 = n0 + 16) begin
-                lanes = (N - n0 < 16) ? N - n0 : 16;
+            for (n0 = 0; n0 < N; n0 = n0 + 24) begin
+                lanes = (N - n0 < 24) ? N - n0 : 24;
                 npu_op(2, wa + n0 * K, (lanes << 16) | Kw, r);
                 npu_op(3, M | (ones << 16), Kw, r);
                 npu_op(4, 0, 0, r);  run_cycles = cyc;   // 第一個 READ_C 要等 RUN 做完：量 RUN 的時間
@@ -281,7 +281,7 @@ module tb_npu;
                 npu_op(6, 32'h2003, q_min, r);
                 npu_op(6, 32'h2004, q_max, r);
                 npu_op(6, 32'h2005, q_rowen, r);
-                for (l = 0; l < 16; l = l + 1) begin
+                for (l = 0; l < 24; l = l + 1) begin
                     chanv[l] = $random % (1 << 22);
                     npu_op(6, l, chanv[l], r);
                 end
@@ -291,7 +291,7 @@ module tb_npu;
                 end
                 npu_op(5, M, (lanes + 3) / 4, r);            // QSTART
                 for (m = 0; m < M; m = m + 1)
-                    for (g = 0; g < 4; g = g + 1)
+                    for (g = 0; g < 6; g = g + 1)
                         if (4 * g < lanes) begin
                             if (t % 2) repeat ($random & 31) @(negedge clk);   // 有時候讀得很慢，讓 FIFO 塞滿
                             npu_op(7, 1, 0, r);                 // 從 FIFO 拿下一格
@@ -310,7 +310,7 @@ module tb_npu;
             for (m = 0; m < M; m = m + 1) begin
                 sum = 0;
                 for (k = 0; k < K; k = k + 1) sum = sum + $signed(mem[xa + m * K + k]);
-                npu_op(4, m, m % 16, r);
+                npu_op(4, m, m % 24, r);
                 if ($signed(r) !== sum) begin
                     if (errors < 10) $display("ERROR rowsum t=%0d m=%0d got %0d exp %0d", t, m, $signed(r), sum);
                     errors = errors + 1;
@@ -324,12 +324,13 @@ module tb_npu;
         begin : async_tests
             integer at, T, tt, bk, nl2, lanes2, achk, nt, use_wb, oa;
             achk = 0;
-            for (at = 0; at < 12; at = at + 1) begin
+            for (at = 0; at < 13; at = at + 1) begin
                 case (at)
                     0: begin M = 125; Kw = 128; N = 64;  end   // QKV / out-proj 的形狀（縮小 N）
                     1: begin M = 125; Kw = 16;  N = 125; end   // attention：K = 64
                     2: begin M = 63;  Kw = 512; N = 20;  end   // FFN2：K = 2048
                     3: begin M = 1;   Kw = 2;   N = 33;  end
+                    12: begin M = 125; Kw = 512; N = 24; end   // full 256KB X_mem FC2 test (64000 words)
                     default: begin M = 1 + ($random & 32'h7fffffff) % 130; Kw = 2 * (1 + ($random & 32'h7fffffff) % 32);
                                    N = 1 + ($random & 32'h7fffffff) % 70; end
                 endcase
@@ -338,13 +339,13 @@ module tb_npu;
                 ones = (at % 3) != 1;
                 xa = 4096;
                 wa = xa + M * K + 256;
-                oa = (at == 2) ? (196608 + 992) : 196608;   // test unaligned-to-1KB boundary at at=2
-                if (wa + N * K >= MEMB) begin N = (MEMB - wa) / K - 1; end
+                oa = (at == 2) ? (409600 + 992) : 409600;   // test unaligned-to-1KB boundary at at=2
+                if (wa + N * K >= oa - 256) begin N = (oa - 256 - wa) / K - 1; end
                 use_wb = (at % 2 == 0) && (N % 4 == 0);
-                pmode = (at >= 4) ? (at % 4) : 0;
+                pmode = (at >= 4 && at != 12) ? (at % 4) : 0;
                 for (s = 0; s < M * K; s = s + 1) mem[xa + s] = pat(pmode, 0);
                 for (s = 0; s < N * K; s = s + 1) mem[wa + s] = pat(pmode, 1);
-                T = (N + 15) / 16;
+                T = (N + 23) / 24;
                 npu_op(1, xa, M * Kw, r);
                 // 這次的 requant 參數（每個 tile 都一樣）
                 q_mult  = 32'sh40000000 + ($random & 32'h3fffffff);
@@ -354,16 +355,16 @@ module tb_npu;
                 npu_op(6, 32'h2002, q_off, r);   npu_op(6, 32'h2003, q_min, r);
                 npu_op(6, 32'h2004, q_max, r);   npu_op(6, 32'h2005, 0, r);
                 // prologue：tile 0 → bank 0
-                lanes2 = (N < 16) ? N : 16;
+                lanes2 = (N < 24) ? N : 24;
                 npu_op(2, wa, (lanes2 << 16) | Kw, r);
                 npu_op(3, M | (ones << 16), Kw, r);
                 for (tt = 0; tt < T; tt = tt + 1) begin
                     bk = tt & 1;
-                    lanes2 = (N - tt * 16 < 16) ? N - tt * 16 : 16;
+                    lanes2 = (N - tt * 24 < 24) ? N - tt * 24 : 24;
                     if (tt + 1 < T) begin
-                        nt = (N - (tt + 1) * 16 < 16) ? N - (tt + 1) * 16 : 16;
+                        nt = (N - (tt + 1) * 24 < 24) ? N - (tt + 1) * 24 : 24;
                         if (at % 2) repeat ($random & 255) @(negedge clk);
-                        npu_op(2, wa + (tt + 1) * 16 * K, (nt << 16) | Kw | ((bk ^ 1) << 24), r);
+                        npu_op(2, wa + (tt + 1) * 24 * K, (nt << 16) | Kw | ((bk ^ 1) << 24), r);
                         npu_op(3, M | (ones << 16) | ((bk ^ 1) << 18) | ((bk ^ 1) << 19), Kw, r);
                     end
                     // tile tt 的結果（bank bk），RUN(tt+1) 同時在跑
@@ -371,37 +372,37 @@ module tb_npu;
                         for (m = 0; m < M; m = m + 1) begin
                             sum = 0;
                             for (k = 0; k < K; k = k + 1)
-                                sum = sum + $signed(mem[xa + m * K + k]) * $signed(mem[wa + (tt * 16 + l) * K + k]);
+                                sum = sum + $signed(mem[xa + m * K + k]) * $signed(mem[wa + (tt * 24 + l) * K + k]);
                             sumc[l][m] = sum;
                             if ((m % 7) == (l % 7)) begin   // 抽查 READ_C（全部都由 QSTART 檢查）
                                 npu_op(4, m | (bk << 9), l, r);
                                 achk = achk + 1;
                                 if ($signed(r) !== sum) begin
                                     if (errors < 10) $display("ERROR async t=%0d tile=%0d n=%0d m=%0d: got %0d exp %0d",
-                                                              at, tt, tt * 16 + l, m, $signed(r), sum);
+                                                              at, tt, tt * 24 + l, m, $signed(r), sum);
                                     errors = errors + 1;
                                 end
                             end
                         end
                         if (ones) begin
                             sumw = 0;
-                            for (k = 0; k < K; k = k + 1) sumw = sumw + $signed(mem[wa + (tt * 16 + l) * K + k]);
+                            for (k = 0; k < K; k = k + 1) sumw = sumw + $signed(mem[wa + (tt * 24 + l) * K + k]);
                             npu_op(4, M | (bk << 9), l, r);
                             achk = achk + 1;
                             if ($signed(r) !== sumw) begin
                                 if (errors < 10) $display("ERROR async ones t=%0d tile=%0d n=%0d: got %0d exp %0d",
-                                                          at, tt, tt * 16 + l, $signed(r), sumw);
+                                                          at, tt, tt * 24 + l, $signed(r), sumw);
                                 errors = errors + 1;
                             end
                         end
                     end
-                    for (l = 0; l < 16; l = l + 1) begin
+                    for (l = 0; l < 24; l = l + 1) begin
                         chanv[l] = $random % (1 << 22);
                         npu_op(6, l, chanv[l], r);
                     end
                     if (use_wb) begin
                         wr_ok = 1;
-                        npu_op(6, 32'hA000, oa + tt * 16, r);           // addr
+                        npu_op(6, 32'hA000, oa + tt * 24, r);           // addr
                         npu_op(6, 32'hA001, N, r);                      // stride
                         npu_op(6, 32'hA002, (lanes2 + 3) / 4, r);       // row_words
                         npu_op(6, 32'hA003, M, r);                      // rows
@@ -411,16 +412,16 @@ module tb_npu;
                         for (m = 0; m < M; m = m + 1)
                             for (j = 0; j < lanes2; j = j + 1) begin
                                 achk = achk + 1;
-                                if ($signed(mem[oa + m * N + tt * 16 + j]) !== ref_q(sumc[j][m] + chanv[j])) begin
+                                if ($signed(mem[oa + m * N + tt * 24 + j]) !== ref_q(sumc[j][m] + chanv[j])) begin
                                     if (errors < 10) $display("ERROR WB gemm t=%0d tile=%0d m=%0d lane=%0d got %0d exp %0d",
-                                        at, tt, m, j, $signed(mem[oa + m * N + tt * 16 + j]), ref_q(sumc[j][m] + chanv[j]));
+                                        at, tt, m, j, $signed(mem[oa + m * N + tt * 24 + j]), ref_q(sumc[j][m] + chanv[j]));
                                     errors = errors + 1;
                                 end
                             end
                     end else begin
                     npu_op(5, M | (bk << 9), (lanes2 + 3) / 4, r);      // QSTART（bank bk）
                     for (m = 0; m < M; m = m + 1)
-                        for (g = 0; g < 4; g = g + 1)
+                        for (g = 0; g < 6; g = g + 1)
                             if (4 * g < lanes2) begin
                                 if (at % 4 == 3) repeat ($random & 15) @(negedge clk);
                                 npu_op(7, 1, 0, r);
