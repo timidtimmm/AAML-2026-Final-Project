@@ -529,8 +529,10 @@ module dcache_pro(
     
     // instance construction //
     wire data_sel_mem = (cs == RMEND) | (cs == ZFILL);
-    (* keep = "true", max_fanout = 64 *) wire [8:0] cache_idx_w0  = cs_is_idle ? idx_i : (cs_is_cl ? walk_idx : hold_idx_i);
-    (* keep = "true", max_fanout = 64 *) wire [8:0] cache_idx_w1  = cs_is_idle ? idx_i : (cs_is_cl ? walk_idx : hold_idx_i);
+    (* DONT_TOUCH = "true" *) wire [8:0] cache_idx_w0  = cs_is_idle ? idx_i : (cs_is_cl ? walk_idx : hold_idx_i);
+    (* DONT_TOUCH = "true" *) wire [8:0] cache_idx_w1  = cs_is_idle ? idx_i : (cs_is_cl ? walk_idx : hold_idx_i);
+    (* DONT_TOUCH = "true" *) wire [8:0] cache_idx_d0  = cs_is_idle ? idx_i : (cs_is_cl ? walk_idx : hold_idx_i);
+    (* DONT_TOUCH = "true" *) wire [8:0] cache_idx_d1  = cs_is_idle ? idx_i : (cs_is_cl ? walk_idx : hold_idx_i);
     wire [8:0] cache_idx_lru = cs_is_idle ? idx_i : (cs_is_cl ? walk_idx : hold_idx_i);
 
     lru_1b lru_arr(clk, do_lru, cache_idx_lru, lru);
@@ -546,6 +548,7 @@ module dcache_pro(
         .mask(cache_mask),
         .tag_i(cache_tag_i),
         .index(cache_idx_w0),
+        .data_index(cache_idx_d0),
         .word_offset(cache_ofs_i),
         .data_sel_mem(data_sel_mem),
         .cpu_data_i(cache_cpu_data_i),
@@ -568,6 +571,7 @@ module dcache_pro(
         .mask(cache_mask),
         .tag_i(cache_tag_i),
         .index(cache_idx_w1),
+        .data_index(cache_idx_d1),
         .word_offset(cache_ofs_i),
         .data_sel_mem(data_sel_mem),
         .cpu_data_i(cache_cpu_data_i),

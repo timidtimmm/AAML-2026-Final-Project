@@ -36,9 +36,22 @@ module MUL_DIV_top (
         else if (MUL_DIV_start) sel_div <= is_DIV;
     end
 
-    assign MUL_DIV_out = sel_div ? DIV_out : MUL_out;
+    // Register DIV_out and DIV_done by 1 cycle to break the SRTDivider path to EX/MEM.
+    reg [31:0] DIV_out_r;
+    reg        DIV_done_r;
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            DIV_out_r  <= 32'd0;
+            DIV_done_r <= 1'b0;
+        end else begin
+            DIV_done_r <= DIV_done;
+            if (DIV_done) DIV_out_r <= DIV_out;
+        end
+    end
+
+    assign MUL_DIV_out = sel_div ? DIV_out_r : MUL_out;
     assign MUL_done_o  = MUL_done;
-    assign DIV_done_o  = DIV_done;
+    assign DIV_done_o  = DIV_done_r;
 
     DSP_Multiplier m_DSP_Multiplier(
         .clk(clk),

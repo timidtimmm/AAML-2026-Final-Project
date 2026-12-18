@@ -323,6 +323,9 @@ PipelineRegister #(.WIDTH(1)) m_EX_pred_taken (
     .data_i(ID_pred_taken_out), .data_o(EX_pred_taken_out)
 );
 
+// Dedicated WB rd copy for ForwardUnit to avoid sharing m_Register's 66-fanout net.
+(* DONT_TOUCH = "true" *) reg [4:0] WB_fwd_rd_r;
+
 Exec m_EX(
     .clk              (clk), .rst_n            (rst_n), .en               (EX_en), .clear            (EX_clear),
     .is_impl_i        (is_impl), .pc_valid_i       (ID_pc_valid_out), .inst_i           (ID_inst_out),
@@ -338,7 +341,7 @@ Exec m_EX(
     .MUL_DIV_ctrl_i   (MUL_DIV_ctrl), .csr_addr_i       (decode_csr_addr), .is_csr_i         (is_csr),
     .is_npu_i         (is_npu), .bypass_sel_i     (bypass_sel), .fetch_invalid_i  (fetch_invalid),
     .MEM_rd_i         (MEM_rd), .MEM_reg_wr_en_i  (MEM_reg_wr_en), .MEM_fwd_data_i   (MEM_result),
-    .WB_rd_i          (WB_rd_out), .WB_reg_wr_en_i   (WB_reg_wr_en_out), .wb_data_i        (wb_data_in),
+    .WB_rd_i          (WB_fwd_rd_r), .WB_reg_wr_en_i   (WB_reg_wr_en_out), .wb_data_i        (wb_data_in),
 
     .is_impl_o        (EX_is_impl_out), .pc_valid_o       (EX_pc_valid_out), .inst_o           (EX_inst_out),
     .pc_o             (EX_pc_out), .pc_p4_o          (EX_pc_p4_out), .reg_fwd_data1_o  (EX_fwd_data1), .reg_fwd_data2_o  (EX_fwd_data2),
@@ -665,6 +668,11 @@ wire [31:0] wb_pc_p4      = MEM_pc_p4;
 wire [4:0]  wb_rd         = MEM_rd;
 wire        wb_reg_wr_en  = (mem_writeback_valid ? MEM_mem_rd_en : MEM_reg_wr_en) & (wb_rd != 5'd0);
 wire [31:0] wb_result     = mem_writeback_valid ? mem_writeback_value : MEM_result;
+
+always @(posedge clk or negedge rst_n) begin
+    if (!rst_n) WB_fwd_rd_r <= 5'd0;
+    else        WB_fwd_rd_r <= wb_rd;
+end
 
 dcache_pro m_dcache (
     .clk               (clk), .rst_n             (rst_n), .cpu_daddr_i       (mem_dcache_daddr),
