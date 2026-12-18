@@ -485,12 +485,18 @@ inline bool Vec(int kind, const int32_t* t1, const int32_t* t2, int32_t mult,
   tflite::NdArrayDescsForElementwiseBroadcast(s1, s2, &d1, &d2);
   const tflite::RuntimeShape eo = tflite::RuntimeShape::ExtendedShape(N, so);
   const int n = eo.FlatSize();
-  if (n < 4096) return false;   // small ops: setup would cost more than it saves
+  if (n < 256) return false;   // small ops: setup would cost more than it saves
   int Ha, Pa, Hb, Pb;
   if (!VecPattern(d1, eo, &Ha, &Pa) || !VecPattern(d2, eo, &Hb, &Pb)) return false;
-  if (Pa > 131072 || Pb > 65536 || Ha > 131071 || Hb > 131071) return false;
   VecState& vs = VecSt();
   const int mode = vs.mode;
+  if (mode == kVecNormal && kind != 1 && Pb > 65536 && Pa <= 65536) {
+    const int8_t* tp = a; a = b; b = tp;
+    const int32_t* tt = t1; t1 = t2; t2 = tt;
+    int ti = Ha; Ha = Hb; Hb = ti;
+    ti = Pa; Pa = Pb; Pb = ti;
+  }
+  if (Pa > 131072 || Pb > 65536 || Ha > 131071 || Hb > 131071) return false;
   vs.ran = false;
   if (mode == kVecUseB) {
     // b must be the tensor kept in B_mem (operands swapped for symmetric kinds)
@@ -921,7 +927,7 @@ inline bool LnTailOk(const LnTailArgs& a) {
   }
   if (a.sb->output_shift > 0) return false;   // SUB: MultiplyByQuantizedMultiplierSmallerThanOneExp
   const int n = a.rows * a.C;
-  return a.C >= 4 && a.C <= 512 && (a.C & 3) == 0 && a.rows >= 1 && a.rows <= 256 && n >= 4096 &&
+  return a.C >= 4 && a.C <= 512 && (a.C & 3) == 0 && a.rows >= 1 && a.rows <= 256 && n >= 256 &&
          n <= 65536 && ((uintptr_t)a.out & 3) == 0;
 }
 inline void LnTail(const LnTailArgs& a) {

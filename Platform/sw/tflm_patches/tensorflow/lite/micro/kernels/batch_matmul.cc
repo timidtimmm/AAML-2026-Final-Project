@@ -726,36 +726,61 @@ template <int kD, int kKp>
 void PadTransposeV(const int8_t* v, int8_t* pw, int H, int K, int D_, int Kp_) {
   const int D = kD ? kD : D_, Kp = kKp ? kKp : Kp_;
   const int K4 = K & ~3;
+  const bool zero_ok = NPU_CBO_ZERO && (Kp & 31) == 0 && (((uintptr_t)pw & 31) == 0);
   for (int h = 0; h < H; ++h) {
     const int8_t* vh = v + (size_t)h * K * D;
     int8_t* ph = pw + (size_t)h * D * Kp;
-    for (int k0 = 0; k0 < K4; k0 += 4) {
-      const int8_t* s = vh + (size_t)k0 * D;
-      int8_t* o = ph + k0;
-      for (int d0 = 0; d0 < D; d0 += 4, s += 4, o += 4 * Kp) {
-        uint32_t c0, c1, c2, c3;
-        Transpose4x4(*(const uint32_t*)s, *(const uint32_t*)(s + D),
-                     *(const uint32_t*)(s + 2 * D), *(const uint32_t*)(s + 3 * D),
-                     &c0, &c1, &c2, &c3);
-        *(uint32_t*)o = c0;
-        *(uint32_t*)(o + Kp) = c1;
-        *(uint32_t*)(o + 2 * Kp) = c2;
-        *(uint32_t*)(o + 3 * Kp) = c3;
-      }
-    }
-    for (int k0 = K4; k0 < Kp; k0 += 4) {   // last rows and the zero padding
-      const int rows = K - k0;
-      for (int d0 = 0; d0 < D; d0 += 4) {
+    for (int d0 = 0; d0 < D; d0 += 4) {
+      int8_t* o_row = ph + (size_t)d0 * Kp;
+      int k0 = 0;
+      for (; k0 + 32 <= K4; k0 += 32) {
+        if (zero_ok) {
+          npu_hw::cbo_zero_line(o_row + k0);
+          npu_hw::cbo_zero_line(o_row + Kp + k0);
+          npu_hw::cbo_zero_line(o_row + 2 * Kp + k0);
+          npu_hw::cbo_zero_line(o_row + 3 * Kp + k0);
+        }
         const int8_t* s = vh + (size_t)k0 * D + d0;
-        uint32_t w[4] = {0, 0, 0, 0};
-        for (int r = 0; r < 4 && r < rows; ++r) w[r] = *(const uint32_t*)(s + r * D);
-        uint32_t c0, c1, c2, c3;
-        Transpose4x4(w[0], w[1], w[2], w[3], &c0, &c1, &c2, &c3);
-        int8_t* o = ph + (size_t)d0 * Kp + k0;
-        *(uint32_t*)o = c0;
-        *(uint32_t*)(o + Kp) = c1;
-        *(uint32_t*)(o + 2 * Kp) = c2;
-        *(uint32_t*)(o + 3 * Kp) = c3;
+        int8_t* o = o_row + k0;
+        for (int j = 0; j < 8; ++j, s += 4 * D, o += 4) {
+          uint32_t c0, c1, c2, c3;
+          Transpose4x4(*(const uint32_t*)s, *(const uint32_t*)(s + D),
+                       *(const uint32_t*)(s + 2 * D), *(const uint32_t*)(s + 3 * D),
+                       &c0, &c1, &c2, &c3);
+          *(uint32_t*)o = c0;
+          *(uint32_t*)(o + Kp) = c1;
+          *(uint32_t*)(o + 2 * Kp) = c2;
+          *(uint32_t*)(o + 3 * Kp) = c3;
+        }
+      }
+      for (; k0 < Kp; k0 += 32) {
+        const int kend = k0 + 32 < Kp ? k0 + 32 : Kp;
+        if (zero_ok && k0 + 32 <= Kp) {
+          npu_hw::cbo_zero_line(o_row + k0);
+          npu_hw::cbo_zero_line(o_row + Kp + k0);
+          npu_hw::cbo_zero_line(o_row + 2 * Kp + k0);
+          npu_hw::cbo_zero_line(o_row + 3 * Kp + k0);
+        }
+        for (int k = k0; k < kend; k += 4) {
+          uint32_t c0, c1, c2, c3;
+          if (k < K4) {
+            const int8_t* s = vh + (size_t)k * D + d0;
+            Transpose4x4(*(const uint32_t*)s, *(const uint32_t*)(s + D),
+                         *(const uint32_t*)(s + 2 * D), *(const uint32_t*)(s + 3 * D),
+                         &c0, &c1, &c2, &c3);
+          } else {
+            const int rows = K - k;
+            const int8_t* s = vh + (size_t)k * D + d0;
+            uint32_t w[4] = {0, 0, 0, 0};
+            for (int r = 0; r < 4 && r < rows; ++r) w[r] = *(const uint32_t*)(s + r * D);
+            Transpose4x4(w[0], w[1], w[2], w[3], &c0, &c1, &c2, &c3);
+          }
+          int8_t* o = o_row + k;
+          *(uint32_t*)o = c0;
+          *(uint32_t*)(o + Kp) = c1;
+          *(uint32_t*)(o + 2 * Kp) = c2;
+          *(uint32_t*)(o + 3 * Kp) = c3;
+        }
       }
     }
   }

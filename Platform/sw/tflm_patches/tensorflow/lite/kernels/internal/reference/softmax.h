@@ -121,10 +121,14 @@ inline bool SoftmaxInt8Fast(const SoftmaxParams& params,
     // the NPU multiplies 31-bit unsigned values: every table entry must be >= 0
     for (int d = 0; ok && d < n_valid; ++d) ok = exp_raw[d] >= 0 && acc_raw[d] >= 0;
     if (ok) {
-      for (int d = 0; d < 256; ++d) {
-        op(NPU_SMX, NPU_SMX_SETTAB | (uint32_t)d, d < n_valid ? (uint32_t)exp_raw[d] : 0u);
-        op(NPU_SMX, NPU_SMX_SETTAB | 0x100u | (uint32_t)d,
-           d < n_valid ? (uint32_t)acc_raw[d] : 0u);
+      static const fastops::ExpTables* last_tb = nullptr;
+      if (last_tb != &tb) {
+        for (int d = 0; d < 256; ++d) {
+          op(NPU_SMX, NPU_SMX_SETTAB | (uint32_t)d, d < n_valid ? (uint32_t)exp_raw[d] : 0u);
+          op(NPU_SMX, NPU_SMX_SETTAB | 0x100u | (uint32_t)d,
+             d < n_valid ? (uint32_t)acc_raw[d] : 0u);
+        }
+        last_tb = &tb;
       }
       clean_range(input_data, (size_t)total);
       op(NPU_LOAD_X, after_mem_idle(input_data, (uintptr_t)input_data),
