@@ -168,15 +168,47 @@ inline void inval_for_wb(void* p, size_t bytes) {
   const uintptr_t end = start + bytes;
   const uintptr_t first = start & ~(kLine - 1);
   const uintptr_t last = (end - 1) & ~(kLine - 1);
-  for (uintptr_t a = first;; a += kLine) {
-    if (a >= start && (end - a) >= kLine) {
-      cbo_invalidate(reinterpret_cast<const volatile void*>(a));
+  if (first == last) {
+    if (start == first && bytes == kLine) {
+      cbo_invalidate(reinterpret_cast<const volatile void*>(first));
     } else {
-      cbo_flush_line(reinterpret_cast<const volatile void*>(a));
+      cbo_flush_line(reinterpret_cast<const volatile void*>(first));
     }
-    if (a == last) break;
+    return;
+  }
+  uintptr_t a = first;
+  if (start != first) {
+    cbo_flush_line(reinterpret_cast<const volatile void*>(a));
+    a += kLine;
+  }
+  const bool tail_partial = (end & (kLine - 1)) != 0;
+  const uintptr_t end_inval = tail_partial ? last : (last + kLine);
+  for (; a + 4 * kLine <= end_inval; a += 4 * kLine) {
+    cbo_invalidate(reinterpret_cast<const volatile void*>(a));
+    cbo_invalidate(reinterpret_cast<const volatile void*>(a + kLine));
+    cbo_invalidate(reinterpret_cast<const volatile void*>(a + 2 * kLine));
+    cbo_invalidate(reinterpret_cast<const volatile void*>(a + 3 * kLine));
+  }
+  for (; a < end_inval; a += kLine) {
+    cbo_invalidate(reinterpret_cast<const volatile void*>(a));
+  }
+  if (tail_partial) {
+    cbo_flush_line(reinterpret_cast<const volatile void*>(last));
   }
 }
+
+// Tracks the resident X_mem slice so back-to-back GEMMs sharing X (e.g. Q -> K)
+// can skip clean_range + NPU_LOAD_X.
+struct XmemCache {
+  const void* ptr;
+  int words;
+  bool valid;
+};
+inline XmemCache& xmem_cache() {
+  static XmemCache c = {nullptr, 0, false};
+  return c;
+}
+inline void xmem_invalidate() { xmem_cache().valid = false; }
 
 // Wait for preceding CBOs/stores to drain without reading (and reallocating)
 // the invalidated output buffer.

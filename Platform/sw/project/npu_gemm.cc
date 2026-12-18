@@ -92,7 +92,7 @@ inline uint32_t npu(uint32_t f3, uintptr_t a, uintptr_t b) { return npu_hw::op(f
 }  // namespace
 
 GemmColSums& gemm_colsums() {
-  static GemmColSums c = {-1, -1, 0, 0, nullptr, {0}, {0}, 0, 0};
+  static GemmColSums c = {-1, -1, 0, 0, nullptr, {0}, {0}, {0}, false, 0, 0};
   return c;
 }
 
@@ -110,7 +110,8 @@ inline void colsum_add(uint32_t w, uint32_t& e, uint32_t& o) {
 static bool npu_gemm_impl(const int8_t* W, int N, const int8_t* X, int M, int K,
                           int32_t w_off, int32_t x_off, const int32_t* bias,
                           int32_t mult, int shift, int32_t out_off,
-                          int32_t act_min, int32_t act_max, int8_t* out) {
+                          int32_t act_min, int32_t act_max, int8_t* out,
+                          bool allow_chain = true) {
   fastops::LazyFlush();   // (FullyConnected has already taken its input)
   if (M <= 0 || N <= 0 || K <= 0) return false;
   const int Kp = (K + 7) & ~7;   // row length in bytes as the NPU sees it (RUN reads word pairs)
@@ -132,12 +133,16 @@ static bool npu_gemm_impl(const int8_t* W, int N, const int8_t* X, int M, int K,
 
   const int8_t* Xp = x_ok ? X : pack_rows(X, M, K, Kp, x_pack);
   const int8_t* Wp = w_ok ? W : pack_rows(W, N, K, Kp, w_pack);
-  clean_range(Xp, (size_t)M * Kp);
   // Weights inside the model flatbuffer are never written by the CPU, so the
   // D-cache can hold no dirty copy of them: no need to clean (FC weights).
   const bool w_const = w_ok && g_model != nullptr &&
                        (const uint8_t*)W >= g_model &&
                        (const uint8_t*)W + (size_t)N * Kp <= g_model + g_model_len;
+  const int x_words = M * Kw;
+  npu_hw::XmemCache& xc = npu_hw::xmem_cache();
+  const bool x_reuse = x_ok && (w_off == 0) && (M <= m_step) && w_const &&
+                       xc.valid && xc.ptr == Xp && xc.words == x_words;
+  if (!x_reuse) clean_range(Xp, (size_t)M * Kp);
   if (!w_const) clean_range(Wp, (size_t)N * Kp);
 
 #if !NPU_HW_ROWSUM
@@ -156,7 +161,9 @@ static bool npu_gemm_impl(const int8_t* W, int N, const int8_t* X, int M, int K,
     if (cons >= 0) {
       cs = &gemm_colsums();
       cs->op = -1;   // valid only once complete
+      cs->direct = false;
       for (int w = 0; w < N / 4; ++w) cs->ev[w] = cs->od[w] = 0;
+      for (int w = 0; w < N; ++w) cs->sum[w] = 0;
       cs->buf = out;
       cs->rows = M;
       cs->n = N;
@@ -169,7 +176,8 @@ static bool npu_gemm_impl(const int8_t* W, int N, const int8_t* X, int M, int K,
   //   BATCH_MATMUL head -> TRANSPOSE: into the BMM's own output, token-major
   int8_t* obase = out;
   int oD = N, ohs = 0, ors = N;
-  bool fused = false, fused_bmm = false;   // (obase may even equal out)
+  bool fused = false, fused_bmm = false, fused_chain = false;   // (obase may even equal out)
+  const uint8_t* qlut = nullptr;
   if (!cs) {
     int D, hs, rs;
     if (int8_t* d = bertplan::FcWritesTransposed(out, M, N, &D, &hs)) {
@@ -181,6 +189,18 @@ static bool npu_gemm_impl(const int8_t* W, int N, const int8_t* X, int M, int K,
       obase = d2;
       ors = rs;
       fused_bmm = true;
+    } else if (allow_chain) {
+      int crs = 0;
+      if (int8_t* d3 = bertplan::BmmFusesChain(out, M, N, &crs, &qlut)) {
+#if FASTOPS_VERIFY
+        if (!npu_gemm_impl(W, N, X, M, K, w_off, x_off, bias, mult, shift, out_off,
+                           act_min, act_max, out, false))
+          return false;
+#endif
+        obase = d3;
+        ors = crs;
+        fused_chain = true;
+      }
     }
   }
   auto at = [&](int m, int n) {
@@ -188,9 +208,19 @@ static bool npu_gemm_impl(const int8_t* W, int N, const int8_t* X, int M, int K,
   };
   const int32_t kxw = K * w_off * x_off;
   const uint32_t ones = (x_off != 0) ? 1u : 0u;   // need sum_k W[n][k]
-  const bool use_wb = NPU_AXI_WB && !cs && (N % 4 == 0) && (ors % 4 == 0) &&
-                      (ohs % 4 == 0) && (oD % 4 == 0) &&
+  const bool use_wb = NPU_AXI_WB && (fused_chain || (N % 4 == 0)) && (ors % 4 == 0) &&
+                      (ohs % 4 == 0) && (fused_chain || (oD % 4 == 0)) &&
                       (((uintptr_t)obase & 3) == 0);
+  if (x_ok && (w_off == 0) && (M <= m_step) && w_const) {
+    const size_t obytes = fused ? ((size_t)(N / oD - 1) * ohs + (size_t)M * oD)
+                                : ((size_t)(M - 1) * ors + N);
+    const bool ov = (uintptr_t)obase < (uintptr_t)Xp + (size_t)M * Kp &&
+                    (uintptr_t)Xp < (uintptr_t)obase + obytes;
+    if (ov) { xc.valid = false; }
+    else { xc.ptr = Xp; xc.words = x_words; xc.valid = true; }
+  } else {
+    xc.valid = false;
+  }
 
   // Precompute output-channel tiles (up to kLanes=24; fused QKV splits at head boundary oD=64).
   int tile_n0[256], tile_nl[256];
@@ -211,11 +241,23 @@ static bool npu_gemm_impl(const int8_t* W, int N, const int8_t* X, int M, int K,
   npu(NPU_SET, 0x2003, (uint32_t)act_min);
   npu(NPU_SET, 0x2004, (uint32_t)act_max);
   npu(NPU_SET, 0x2005, w_off != 0 ? 1u : 0u);
+  static const uint8_t* last_qlut = nullptr;
+  if (fused_chain) {
+    if (last_qlut != qlut) {
+      for (int v = 0; v < 256; ++v) npu(NPU_SET, 0xB000u | (uint32_t)v, qlut[v]);
+      last_qlut = qlut;
+    }
+    npu(NPU_SET, 0x2006, 1u);
+  } else {
+    npu(NPU_SET, 0x2006, 0u);
+  }
 
   for (int m0 = 0; m0 < M; m0 += m_step) {
     const int mc = (M - m0 < m_step) ? M - m0 : m_step;
-    npu(NPU_LOAD_X, after_mem_idle(Xp, (uintptr_t)(Xp + (size_t)m0 * Kp)),
-        (uintptr_t)(mc * Kw));
+    if (!x_reuse) {
+      npu(NPU_LOAD_X, after_mem_idle(Xp, (uintptr_t)(Xp + (size_t)m0 * Kp)),
+          (uintptr_t)(mc * Kw));
+    }
     if (w_off != 0) {   // per-row term w_off * sum_k X[m][k]
 #if NPU_HW_ROWSUM
       npu(NPU_RUN, (uintptr_t)mc | (1u << 17), Kw);   // W = all ones: C[.][m] = sum_k X[m][k]
@@ -256,7 +298,7 @@ static bool npu_gemm_impl(const int8_t* W, int N, const int8_t* X, int M, int K,
 #endif
     if (m0 == 0 && use_wb) {
       if (!fused && !fused_bmm) {
-        npu_hw::inval_for_wb(obase, (size_t)M * N);
+        npu_hw::inval_for_wb(obase, (size_t)M * ors);
       } else if (fused) {
         for (int h = 0; h < N / oD; ++h)
           npu_hw::inval_for_wb(obase + (size_t)h * ohs, (size_t)M * oD);
@@ -292,6 +334,11 @@ static bool npu_gemm_impl(const int8_t* W, int N, const int8_t* X, int M, int K,
         npu_hw::wb_setup(at(m0, n0), (uint32_t)ors, (uint32_t)groups, (uint32_t)mc);
         npu(NPU_READ_Q, (uintptr_t)mc | bank, (uintptr_t)groups);
         npu(NPU_VEC, 2, 0);   // drain QSTART + AXI WB while RUN(t+1) / LOAD_W(t+2) run
+        if (cs) {
+          cs->direct = true;
+          for (int l = 0; l < nl; ++l)
+            cs->sum[n0 + l] += (int32_t)npu(NPU_READ_C, 1u << 10, (uintptr_t)l);
+        }
         continue;
       }
       npu(NPU_READ_Q, (uintptr_t)mc | bank, (uintptr_t)groups);   // QSTART
@@ -357,6 +404,7 @@ static bool npu_gemm_impl(const int8_t* W, int N, const int8_t* X, int M, int K,
 #endif
     bertplan::BmmTransposedHead();
   }
+  if (fused_chain) bertplan::BmmChainHead();
   if (cs && cs->buf == out) {
     cs->op = bertplan::OutputIsGemvRhsVia(out);
     cs->inf = bertplan::GetStats().inferences;

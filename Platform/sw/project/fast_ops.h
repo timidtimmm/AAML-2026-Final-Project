@@ -498,6 +498,7 @@ inline bool Vec(int kind, const int32_t* t1, const int32_t* t2, int32_t mult,
   }
   if (Pa > 131072 || Pb > 65536 || Ha > 131071 || Hb > 131071) return false;
   vs.ran = false;
+  npu_hw::xmem_invalidate();
   if (mode == kVecUseB) {
     // b must be the tensor kept in B_mem (operands swapped for symmetric kinds)
     if (a == vs.kept && b != vs.kept && kind != 1) {
@@ -550,6 +551,7 @@ inline bool Vec(int kind, const int32_t* t1, const int32_t* t2, int32_t mult,
   op(NPU_SET, 0x5005, want_rows ? (uint32_t)rlen : 0u);
   op(NPU_SET, 0x5006, mode == kVecKeep ? 3u : (mode == kVecUseB ? 1u : 0u));
   op(NPU_SET, 0x5007, (uint32_t)n);
+  npu_hw::xmem_invalidate();
   if (mode == kVecUseB) {
     op(NPU_LOAD_X, after_mem_idle(pa, (uintptr_t)pa), (uintptr_t)((Pa + 3) / 4));
   } else {
@@ -982,6 +984,7 @@ inline void LnTail(const LnTailArgs& a) {
     op(NPU_SET, 0x9000u | (uint32_t)r, ((uint32_t)(uint8_t)a.rs[r] << 8) | (uint8_t)a.mean[r]);
   const bool use_wb = NPU_AXI_WB && (((uintptr_t)a.out & 3) == 0) && ((n & 3) == 0);
   if (use_wb) inval_for_wb(a.out, (size_t)n);
+  npu_hw::xmem_invalidate();
   op(NPU_SET, 0x5000, 4);
   op(NPU_SET, 0x5001, 1);
   op(NPU_SET, 0x5002, (uint32_t)a.C);
@@ -1121,6 +1124,7 @@ inline bool SumLastAxis(const In* in, const int* in_dims, int num_dims,
     int step = 32768 / kw;   // X_mem words
     if (step > 255) step = 255;
     clean_range(in, (size_t)rows * inner);
+    npu_hw::xmem_invalidate();
     for (int r0 = 0; r0 < rows; r0 += step) {
       const int rc = rows - r0 < step ? rows - r0 : step;
       const In* p = in + (size_t)r0 * inner;

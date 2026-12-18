@@ -116,10 +116,13 @@ inline bool SoftmaxInt8Fast(const SoftmaxParams& params,
   {
     using namespace npu_hw;
     const int total = outer_size * depth;
+    const int in_pad4_total = outer_size * ((depth + 3) & ~3);
     bool ok = depth >= 1 && depth <= 511 && outer_size >= 1 && outer_size <= 1024 &&
-              total >= 4096 && total <= 131072 && ((uintptr_t)input_data & 3) == 0;
+              total >= 4096 && in_pad4_total <= 131072;
     // the NPU multiplies 31-bit unsigned values: every table entry must be >= 0
     for (int d = 0; ok && d < n_valid; ++d) ok = exp_raw[d] >= 0 && acc_raw[d] >= 0;
+    const int8_t* pin = ok ? bertplan::SoftmaxPaddedIn(input_data, outer_size, depth) : nullptr;
+    if (!pin && (total > 131072 || (((uintptr_t)input_data & 3) != 0))) ok = false;
     if (ok) {
       static const fastops::ExpTables* last_tb = nullptr;
       if (last_tb != &tb) {
@@ -130,10 +133,17 @@ inline bool SoftmaxInt8Fast(const SoftmaxParams& params,
         }
         last_tb = &tb;
       }
-      clean_range(input_data, (size_t)total);
-      op(NPU_LOAD_X, after_mem_idle(input_data, (uintptr_t)input_data),
-         (uintptr_t)((total + 3) / 4) | (NPU_VEC_STREAM ? 0x40000000u : 0u));
-      op(NPU_SMX, NPU_SMX_START_A | (uint32_t)depth, (uintptr_t)outer_size);
+      const int8_t* in_ptr = pin ? pin : input_data;
+      const int in_total = pin ? in_pad4_total : total;
+      if (!pin || !NPU_AXI_WB) clean_range(in_ptr, (size_t)in_total);
+      xmem_invalidate();
+      const uintptr_t load_addr = (!pin || !NPU_AXI_WB)
+                                      ? after_mem_idle(in_ptr, (uintptr_t)in_ptr)
+                                      : mem_idle_barrier(reinterpret_cast<uintptr_t>(in_ptr));
+      op(NPU_LOAD_X, load_addr,
+         (uintptr_t)((in_total + 3) / 4) | (NPU_VEC_STREAM ? 0x40000000u : 0u));
+      op(NPU_SMX, NPU_SMX_START_A | (pin ? (1u << 24) : 0u) | (uint32_t)depth,
+         (uintptr_t)outer_size);
       for (int i = 0; ok && i < outer_size; ++i) {
         const int32_t sum = (int32_t)op(NPU_SMX, NPU_SMX_READSUM, (uintptr_t)i);
         int num_bits_over_unit;

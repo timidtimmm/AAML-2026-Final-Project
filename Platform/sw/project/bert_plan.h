@@ -121,6 +121,20 @@ const int8_t* PvPaddedP(const void* p, int rows, int depth);
 // Buffer for the transposed V in padded rows (rows x Kp).
 int8_t* PvPaddedW(int rows, int depth);
 
+// Q*K^T -> chain(MUL/ADD) -> SOFTMAX fusion: Q*K^T applies the chain via
+// QSTART's 256-entry output LUT and writes 4-byte-padded rows directly to a
+// contiguous buffer for SOFTMAX (sm_in_pad4 = 1).
+#ifndef NPU_QKT_CHAIN
+#define NPU_QKT_CHAIN 1
+#endif
+int8_t* BmmFusesChain(const void* out, int M, int N, int* row_stride, const uint8_t** lut);
+void BmmChainHead();
+const int8_t* SoftmaxPaddedIn(const void* in, int rows, int depth);
+
+// Precomputed int32 bias + x_off * sum_k W[n][k] built once in Prepare/StaticInit.
+const int32_t* FoldedBias(const int8_t* filter, const int32_t* bias, int N, int K,
+                          int32_t x_off, int32_t w_off);
+
 }  // namespace bertplan
 
 #endif  // PLATFORM_SW_PROJECT_BERT_PLAN_H_

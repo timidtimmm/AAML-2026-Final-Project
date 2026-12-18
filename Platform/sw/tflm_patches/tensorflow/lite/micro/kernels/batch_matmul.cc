@@ -590,9 +590,12 @@ bool GemvRowInt8(const OpData& data, const RuntimeShape& lhs_s, const int8_t* lh
                         cs.inf == bertplan::GetStats().inferences && cs.buf == fastops::LazyT().orig &&
                         cs.rows == K && cs.n == rrow;
       cs.op = -1;   // one use
-      if (have) {
+      const bool direct = have && cs.direct;
+      if (have && !direct) {
         ++cs.used;
         for (int w = 0; w < nw; ++w) { ev[w] = cs.ev[w]; od[w] = cs.od[w]; }
+      } else if (direct) {
+        ++cs.used;
       } else
       // 4-word column strips: the 8 lane sums stay in registers while the K
       // rows are walked (a strip's K lines also serve the next strip)
@@ -619,9 +622,14 @@ bool GemvRowInt8(const OpData& data, const RuntimeShape& lhs_s, const int8_t* lh
         const int32_t zp = zr * (K * pk);   // zr * sum_k (P[k] - zl)
         int8_t* op = out_final + h * N;
         for (int c = 0; c < N; ++c) {
-          const int w = (h * N + c) >> 2, j = c & 3;
-          const uint32_t s = (j & 1) ? od[w] : ev[w];
-          const int32_t colsum = (int32_t)((j & 2) ? (s >> 16) : (s & 0xffff)) - bias;
+          int32_t colsum;
+          if (direct) {
+            colsum = cs.sum[h * N + c];
+          } else {
+            const int w = (h * N + c) >> 2, j = c & 3;
+            const uint32_t s = (j & 1) ? od[w] : ev[w];
+            colsum = (int32_t)((j & 2) ? (s >> 16) : (s & 0xffff)) - bias;
+          }
           int32_t v = MultiplyByQuantizedMultiplier(pk * colsum - zp, q.output_multiplier,
                                                     q.output_shift) + q.output_zero_point;
           if (v < q.output_activation_min) v = q.output_activation_min;

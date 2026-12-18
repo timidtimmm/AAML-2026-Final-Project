@@ -24,6 +24,7 @@ limitations under the License.
 #include "tensorflow/lite/kernels/internal/types.h"
 #include "npu_gemm.h"  // AAML final project: NPU GEMM driver
 #include "fast_ops.h"  // AAML final project: deferred RESHAPE input (LazyTake)
+#include "bert_plan.h"
 
 namespace tflite {
 namespace reference_ops {
@@ -339,9 +340,13 @@ inline bool FullyConnectedInt8Npu(
   const size_t in_bytes = (size_t)batches * accum_depth;
   const int8_t* x = fastops::LazyTake(input_data, in_bytes, output_data,
                                       (size_t)batches * output_depth);
+  const int32_t* fb = bertplan::FoldedBias(filter_data, bias_data, output_depth, accum_depth,
+                                         params.input_offset, params.weights_offset);
+  const int32_t x_off = fb ? 0 : params.input_offset;
+  const int32_t* bptr = fb ? fb : bias_data;
   const bool ok =
       npu_gemm_s8(filter_data, output_depth, x, batches, accum_depth,
-                  params.weights_offset, params.input_offset, bias_data,
+                  params.weights_offset, x_off, bptr,
                   params.output_multiplier, params.output_shift,
                   params.output_offset, params.quantized_activation_min,
                   params.quantized_activation_max, output_data);

@@ -322,8 +322,12 @@ module tb_npu;
         // ================= 非同步 GEMM：W / C 雙緩衝 =================
         // 和新的 npu_gemm.cc 一樣的順序：LOAD_W(t+1) 和 RUN(t+1) 在背景跑，同時讀 tile t 的結果
         begin : async_tests
-            integer at, T, tt, bk, nl2, lanes2, achk, nt, use_wb, oa;
+            integer at, T, tt, bk, nl2, lanes2, achk, nt, use_wb, oa, qlut_on;
+            integer qcs_exp [0:23];
+            reg signed [7:0] qlut [0:255];
+            reg signed [7:0] qv_exp;
             achk = 0;
+            for (s = 0; s < 256; s = s + 1) qlut[s] = ((s - 128) ^ 8'h5a);
             for (at = 0; at < 13; at = at + 1) begin
                 case (at)
                     0: begin M = 125; Kw = 128; N = 64;  end   // QKV / out-proj 的形狀（縮小 N）
@@ -401,6 +405,12 @@ module tb_npu;
                         npu_op(6, l, chanv[l], r);
                     end
                     if (use_wb) begin
+                        qlut_on = (at == 2) ? 1 : 0;
+                        if (qlut_on) begin
+                            for (s = 0; s < 256; s = s + 1) npu_op(6, 32'hB000 | s, qlut[s], r);
+                        end
+                        npu_op(6, 32'h2006, qlut_on, r);
+                        for (l = 0; l < 24; l = l + 1) qcs_exp[l] = 0;
                         wr_ok = 1;
                         npu_op(6, 32'hA000, oa + tt * 24, r);           // addr
                         npu_op(6, 32'hA001, N, r);                      // stride
@@ -411,13 +421,26 @@ module tb_npu;
                         wr_ok = 0;
                         for (m = 0; m < M; m = m + 1)
                             for (j = 0; j < lanes2; j = j + 1) begin
+                                qv_exp = ref_q(sumc[j][m] + chanv[j]);
+                                if (qlut_on) qv_exp = qlut[qv_exp + 128];
+                                qcs_exp[j] = qcs_exp[j] + qv_exp;
                                 achk = achk + 1;
-                                if ($signed(mem[oa + m * N + tt * 24 + j]) !== ref_q(sumc[j][m] + chanv[j])) begin
+                                if ($signed(mem[oa + m * N + tt * 24 + j]) !== qv_exp) begin
                                     if (errors < 10) $display("ERROR WB gemm t=%0d tile=%0d m=%0d lane=%0d got %0d exp %0d",
-                                        at, tt, m, j, $signed(mem[oa + m * N + tt * 24 + j]), ref_q(sumc[j][m] + chanv[j]));
+                                        at, tt, m, j, $signed(mem[oa + m * N + tt * 24 + j]), qv_exp);
                                     errors = errors + 1;
                                 end
                             end
+                        for (j = 0; j < lanes2; j = j + 1) begin
+                            npu_op(4, (1 << 10), j, r);                 // READ_C q_csum
+                            achk = achk + 1;
+                            if ($signed(r) !== qcs_exp[j]) begin
+                                if (errors < 10) $display("ERROR q_csum t=%0d tile=%0d lane=%0d got %0d exp %0d",
+                                    at, tt, j, $signed(r), qcs_exp[j]);
+                                errors = errors + 1;
+                            end
+                        end
+                        if (qlut_on) npu_op(6, 32'h2006, 0, r);
                     end else begin
                     npu_op(5, M | (bk << 9), (lanes2 + 3) / 4, r);      // QSTART（bank bk）
                     for (m = 0; m < M; m = m + 1)
@@ -701,7 +724,7 @@ module tb_npu;
         end
         // ================= SMX：int8 softmax =================
         begin : smx_tests
-            integer st, L, R, n, e, rr, c, xa2, sum_ref, nw, schk, dd;
+            integer st, L, R, n, e, rr, c, xa2, sum_ref, nw, schk, dd, in_rkp, sm_in_pad4_on;
             reg [31:0] expT [0:255];
             reg [31:0] accT [0:255];
             reg [7:0]  mxv  [0:1023];
@@ -711,7 +734,7 @@ module tb_npu;
             reg [63:0] p;
             reg [31:0] h, msk, rres, o, expo;
             schk = 0;
-            for (st = 0; st < 11; st = st + 1) begin
+            for (st = 0; st < 12; st = st + 1) begin
                 case (st)
                     0: begin L = 125; R = 8;    end   // 一個 head 的幾列
                     1: begin L = 1;   R = 5;    end
@@ -719,13 +742,17 @@ module tb_npu;
                     3: begin L = 125; R = 1024; end   // 整個 attention 張量（8 head × 125 列）
                     4: begin L = 7;   R = 3;    end
                     10: begin L = 125; R = 8;   end   // sm_pad4 = 1 test (Kp = 128)
+                    11: begin L = 125; R = 8;   end   // sm_in_pad4 = 1 + sm_pad4 = 1 test
                     default: begin L = 1 + ($random & 32'h7fffffff) % 200; R = 1 + ($random & 32'h7fffffff) % 60; end
                 endcase
+                sm_in_pad4_on = (st == 11) ? 1 : 0;
+                in_rkp = sm_in_pad4_on ? ((L + 3) & ~3) : L;
                 n = L * R;
                 xa2 = 4096;
-                for (e = 0; e < n; e = e + 1) begin
-                    // 有時候值域很窄（很多重複的 d），有時候很寬
-                    if (st % 3 == 0) mem[xa2 + e] = ($random % 20) - 30;
+                for (e = 0; e < R * in_rkp; e = e + 1) begin
+                    // Put extreme padding values (127) in padding tail on st=11 to prove ignored!
+                    if (sm_in_pad4_on && (e % in_rkp) >= L) mem[xa2 + e] = 8'sd127;
+                    else if (st % 3 == 0) mem[xa2 + e] = ($random % 20) - 30;
                     else mem[xa2 + e] = $random;
                 end
                 // 表格：expT 單調遞減、超過有效範圍填 0；accT 在 2^19 以內
@@ -736,18 +763,18 @@ module tb_npu;
                     npu_op(0, 32'h50000000 | e, expT[e], r);
                     npu_op(0, 32'h50000100 | e, accT[e], r);
                 end
-                npu_op(1, xa2, (n + 3) / 4, r);                       // 資料 → X_mem
-                npu_op(0, 32'h10000000 | L, R, r);                  // START_A
+                npu_op(1, xa2, ((R * in_rkp) + 3) / 4, r);             // 資料 → X_mem
+                npu_op(0, (sm_in_pad4_on ? 32'h11000000 : 32'h10000000) | L, R, r);  // START_A
                 for (rr = 0; rr < R; rr = rr + 1) begin
                     mxr = -128;
                     for (c = 0; c < L; c = c + 1) begin
-                        xv = mem[xa2 + rr * L + c];
+                        xv = mem[xa2 + rr * in_rkp + c];
                         if (xv > mxr) mxr = xv;
                     end
                     mxv[rr] = mxr;
                     sum_ref = 0;
                     for (c = 0; c < L; c = c + 1) begin
-                        xv = mem[xa2 + rr * L + c];
+                        xv = mem[xa2 + rr * in_rkp + c];
                         sum_ref = sum_ref + accT[(mxr - xv) & 8'hff];
                     end
                     if (st % 2) repeat ($random & 63) @(negedge clk);
@@ -761,23 +788,23 @@ module tb_npu;
                     exv[rr] = 20 + ($random & 32'h7fffffff) % 12;
                     npu_op(0, 32'h30000000 | (exv[rr] << 16) | rr, scv[rr], r);   // SET_ROW
                 end
-                if (st == 10 || ((n % 4 == 0) && (st % 2 == 0))) begin : smx_wb_blk
+                if (st >= 10 || ((n % 4 == 0) && (st % 2 == 0))) begin : smx_wb_blk
                     integer sw_words, rkp, col;
-                    rkp = (st == 10) ? ((L + 3) & ~3) : 0;
-                    sw_words = (st == 10) ? (R * (rkp / 4)) : (n / 4);
+                    rkp = (st >= 10) ? ((L + 3) & ~3) : 0;
+                    sw_words = (st >= 10) ? (R * (rkp / 4)) : (n / 4);
                     mem[133120 + sw_words * 4] = 8'h5a;
                     wr_ok = 1;
                     npu_op(6, 32'hA000, 133120, r);  npu_op(6, 32'hA001, 0, r);
                     npu_op(6, 32'hA002, sw_words, r);  npu_op(6, 32'hA003, 1, r);
-                    npu_op(0, (st == 10) ? 32'h40000001 : 32'h40000000, 0, r);   // START_B
+                    npu_op(0, (st >= 10) ? 32'h40000001 : 32'h40000000, 0, r);   // START_B
                     npu_op(7, 2, 0, r);                                          // STOP
                     wr_ok = 0;
-                    if (st == 10) begin
+                    if (st >= 10) begin
                         for (rr = 0; rr < R; rr = rr + 1) begin
                             for (c = 0; c < rkp; c = c + 1) begin
                                 schk = schk + 1;
                                 if (c < L) begin
-                                    xv = mem[xa2 + rr * L + c];
+                                    xv = mem[xa2 + rr * in_rkp + c];
                                     mxr = mxv[rr];
                                     expo = expT[(mxr - xv) & 8'hff];
                                     p = expo * scv[rr] + 64'd1073741824;

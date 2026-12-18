@@ -29,6 +29,7 @@
 #include "tensorflow/lite/schema/schema_utils.h"
 
 #include "fast_ops.h"
+#include "npu_hw.h"
 
 extern "C" const uint8_t g_model[] __attribute__((weak));
 
@@ -77,7 +78,7 @@ struct OInfo {
 };
 // One attention block: BMM(Q,K) -> chain of elementwise ops -> SOFTMAX -> BMM(P,V)
 struct Blk {
-  int16_t smx, pv;
+  int16_t smx, pv, qkt;
   int16_t chain[4];      // forward order; chain[0] consumes the Q*K^T output
   int8_t xslot[4];       // which input of chain[k] is the data
   int8_t n;
@@ -86,6 +87,9 @@ struct Blk {
   bool c_valid;          // cache of the C proof for (c_mv, c_mp)
   int16_t c_mv, c_mp;
   bool c_ok;
+  bool lut_valid;
+  int8_t lut_mv;
+  uint8_t lut[256];
 };
 
 // ---- static (once) ----
@@ -111,6 +115,25 @@ int8_t g_f2_shadow[1 << 16];   // host check: the fused layout goes here, the no
 int8_t g_fuse_keep[1 << 16];   // host check: what the FC wrote (its normal output may overlap it)
 size_t g_fuse_n;
 #endif
+
+// Folded bias: bias[n] + x_off * sum_k W[n][k] precomputed in StaticInit
+constexpr int kMaxFoldedBias = 45056;
+struct FoldedEntry {
+  const int8_t* filter;
+  const int32_t* bias;
+  int N, K;
+  int32_t x_off;
+  const int32_t* folded;
+};
+int32_t g_fb_pool[kMaxFoldedBias];
+int g_fb_used;
+FoldedEntry g_fb[kMaxOps];
+int16_t g_fb_op[kMaxOps];   // op index -> index in g_fb, or -1
+int g_nfb;
+
+// Q*K^T -> chain -> SOFTMAX fusion state
+alignas(32) int8_t g_qkt_pad[8 * 128 * 128];
+int g_qkt_inf = -1, g_qkt_blk = -1, g_qkt_h = 0, g_qkt_heads = 0, g_qkt_M = 0, g_qkt_N = 0, g_qkt_smx = -1;
 
 // ---- per inference ----
 int16_t N[kMaxT][kR];
@@ -267,10 +290,12 @@ bool StaticInit(TfLiteContext* ctx) {
     Blk& b = Bk[g_nblk];
     b.smx = (int16_t)s;
     b.pv = -1;
+    b.qkt = -1;
     b.n = 0;
     b.mask_t = -1;
     b.const_first = false;
     b.c_valid = false;
+    b.lut_valid = false;
     const int L = T[O[s].out].D[T[O[s].out].rank - 1];
     int16_t rev[4];
     int8_t revx[4];
@@ -321,6 +346,20 @@ bool StaticInit(TfLiteContext* ctx) {
         b.chain[k] = rev[n - 1 - k];
         b.xslot[k] = revx[n - 1 - k];
       }
+      const int qp = (t >= 0) ? T[t].producer : -1;
+      if (qp >= 0 && O[qp].code == BuiltinOperator_BATCH_MATMUL && T[t].int8 && T[t].rank == 4 &&
+          g_cons1[t] == b.chain[0] && g_last[t] == b.chain[0]) {
+        bool cok = true;
+        for (int k = 0; k < n && cok; ++k) {
+          const int cop = b.chain[k];
+          const int next_op = (k + 1 < n) ? b.chain[k + 1] : s;
+          const int cout = O[cop].out;
+          if (!O[cop].wrapped || T[cout].is_const || !T[cout].int8 || T[cout].rank != 4 ||
+              g_cons1[cout] != next_op || g_last[cout] != next_op || !g_nodes[cop].node.user_data)
+            cok = false;
+        }
+        if (cok) b.qkt = (int16_t)qp;
+      }
       // A: does chain[0] give one value whatever its data input is?
       const int c0 = b.chain[0];
       bool sc = true;
@@ -339,6 +378,73 @@ bool StaticInit(TfLiteContext* ctx) {
     if (!g_seq) g_seq = L;
     ++g_nblk;
   }
+
+  // Fold x_off * sum_k W[n][k] into FC int32 bias once during StaticInit (Prepare).
+  g_fb_used = 0;
+  g_nfb = 0;
+  for (int i = 0; i < g_nops; ++i) g_fb_op[i] = -1;
+  for (int i = 0; i < g_nops; ++i) {
+    if (O[i].code != BuiltinOperator_FULLY_CONNECTED || O[i].nin < 2) continue;
+    const int in0 = O[i].in[0], w = O[i].in[1], b = (O[i].nin >= 3) ? O[i].in[2] : -1;
+    if (in0 < 0 || w < 0 || !T[in0].int8 || !T[w].is_const || !T[w].int8 || T[w].rank != 2) continue;
+    const tflite::Tensor* fw = sg->tensors()->Get(w);
+    const tflite::Tensor* fi = sg->tensors()->Get(in0);
+    if (fw->quantization() && fw->quantization()->zero_point() &&
+        fw->quantization()->zero_point()->size() > 0 &&
+        fw->quantization()->zero_point()->Get(0) != 0)
+      continue;
+    if (!fi->quantization() || !fi->quantization()->zero_point() ||
+        fi->quantization()->zero_point()->size() < 1)
+      continue;
+    const int32_t x_off = -fi->quantization()->zero_point()->Get(0);
+    if (x_off == 0) continue;
+    const int8_t* w_ptr = static_cast<const int8_t*>(g_evals[w].data.data);
+    const int32_t* bias_ptr = (b >= 0) ? ConstI32(b) : nullptr;
+    if (!w_ptr || (b >= 0 && !bias_ptr)) continue;
+    const int N = T[w].D[0], K = T[w].D[1];
+    if (g_fb_used + N > kMaxFoldedBias) break;
+    int32_t* dst = g_fb_pool + g_fb_used;
+    const bool use_npu_sum = T[w].is_const && (((uintptr_t)w_ptr & 3) == 0) &&
+                             (K & 7) == 0 && K >= 8 && K / 4 <= 512 && N >= 24 &&
+                             (!g_model || reinterpret_cast<const uint8_t*>(w_ptr) >= g_model);
+    if (use_npu_sum) {
+      const int kw = K / 4;
+      const int tiles = (N + 23) / 24;
+      for (int t = 0; t < tiles; ++t) {
+        const int n0 = t * 24;
+        const int nl = (N - n0 < 24) ? (N - n0) : 24;
+        const uint32_t b = (uint32_t)(t & 1);
+        if (t == 0) {
+          npu_hw::op(NPU_LOAD_W, (uintptr_t)w_ptr, ((uintptr_t)nl << 16) | (uint32_t)kw);
+          npu_hw::op(NPU_RUN, (1u << 16), (uint32_t)kw);
+        }
+        if (t + 1 < tiles) {
+          const int n1 = (t + 1) * 24;
+          const int nl1 = (N - n1 < 24) ? (N - n1) : 24;
+          const uint32_t b1 = (uint32_t)((t + 1) & 1);
+          npu_hw::op(NPU_LOAD_W, (uintptr_t)(w_ptr + (size_t)n1 * K),
+                     ((uintptr_t)nl1 << 16) | (uint32_t)kw | (b1 << 24));
+          npu_hw::op(NPU_RUN, (1u << 16) | (b1 << 18) | (b1 << 19), (uint32_t)kw);
+        }
+        const uint32_t cbank = b << 9;
+        for (int l = 0; l < nl; ++l) {
+          const int32_t sw = (int32_t)npu_hw::op(NPU_READ_C, cbank, (uintptr_t)l);
+          dst[n0 + l] = (bias_ptr ? bias_ptr[n0 + l] : 0) + x_off * sw;
+        }
+      }
+    } else {
+      for (int n = 0; n < N; ++n) {
+        const int8_t* wr = w_ptr + (size_t)n * K;
+        int32_t sw = 0;
+        for (int k = 0; k < K; ++k) sw += wr[k];
+        dst[n] = (bias_ptr ? bias_ptr[n] : 0) + x_off * sw;
+      }
+    }
+    g_fb_op[i] = (int16_t)g_nfb;
+    g_fb[g_nfb++] = {w_ptr, bias_ptr, N, K, x_off, dst};
+    g_fb_used += N;
+  }
+
   g_stats.init = 1;
   return true;
 }
@@ -936,6 +1042,7 @@ int Enter(TfLiteContext* ctx, TfLiteNode* node) {
   if (i <= g_last_idx) {   // a new inference
     g_finalized = false;
     g_active = false;
+    npu_hw::xmem_invalidate();
   }
   g_last_idx = i;
   if (!g_finalized && i > g_fin) {
@@ -1142,6 +1249,7 @@ bool LnStep(int i, TfLiteContext* ctx, TfLiteNode* node, TfLiteStatus* st) {
 #if FASTOPS_VERIFY
       // ops a+6..a+9 ran for real and used B_mem: put x back (the board skips them).
       // x's tensor may be reused by then, so load the copy taken at op a.
+      npu_hw::xmem_invalidate();
       npu_hw::op(NPU_LOAD_X, (uintptr_t)g_ln_x, (uintptr_t)(vs.kept_n / 4) | 0x80000000u);
       vs.kept_valid = true;
       alignas(4) static int8_t fused[65536];
@@ -1237,12 +1345,38 @@ TfLiteStatus WrappedImpl(TfLiteContext* ctx, TfLiteNode* node) {
     l.pending = true;
     return s;
   }
+  if (i >= 0 && g_qkt_inf == g_stats.inferences && g_qkt_heads == g_qkt_h && g_qkt_blk >= 0) {
+    const Blk& b = Bk[g_qkt_blk];
+    for (int c = 0; c < b.n; ++c) {
+      if (b.chain[c] != i) continue;
+#if FASTOPS_VERIFY
+      const TfLiteStatus s = RunOp<K>(i, ctx, node);
+      if (c == b.n - 1) {
+        const int8_t* ref = static_cast<const int8_t*>(g_evals[O[i].out].data.data);
+        const int rows = g_qkt_h * g_qkt_M;
+        const int stride = (g_qkt_N + 3) & ~3;
+        for (int r = 0; r < rows; ++r) {
+          if (memcmp(ref + (size_t)r * g_qkt_N, g_qkt_pad + (size_t)r * stride, g_qkt_N) != 0) {
+            fprintf(stderr, "Q*K^T chain LUT fusion mismatch at op %d row %d\n", i, r);
+            abort();
+          }
+        }
+        ++fastops::VerifiedCalls();
+      }
+      return s;
+#else
+      return kTfLiteOk;
+#endif
+    }
+  }
   if (i >= 0 && NPU_LN_FUSE) {
     TfLiteStatus st;
     if (LnStep<K>(i, ctx, node, &st)) return st;
   }
   return RunOp<K>(i, ctx, node);
 }
+
+size_t Bytes(int t);
 
 template <int K>
 TfLiteStatus RunOp(int i, TfLiteContext* ctx, TfLiteNode* node) {
@@ -1271,6 +1405,16 @@ TfLiteStatus RunOp(int i, TfLiteContext* ctx, TfLiteNode* node) {
     idx[j] = (int16_t)t;
   }
   const TfLiteStatus s = g_orig[K](ctx, node);
+  if (op.out >= 0 && !T[op.out].is_const) {
+    npu_hw::XmemCache& xc = npu_hw::xmem_cache();
+    if (xc.valid) {
+      const uintptr_t xa = reinterpret_cast<uintptr_t>(xc.ptr);
+      const uintptr_t xb = xa + (size_t)xc.words * 4;
+      const uintptr_t oa = reinterpret_cast<uintptr_t>(g_evals[op.out].data.data);
+      const uintptr_t ob = oa + Bytes(op.out);
+      if (oa < xb && xa < ob) xc.valid = false;
+    }
+  }
   for (int j = kSlots; j >= 0; --j)
     if (idx[j] >= 0) g_evals[idx[j]].dims = saved[j];
   return s;
@@ -1638,6 +1782,104 @@ const int8_t* PvPaddedP(const void* p, int rows, int depth) {
 int8_t* PvPaddedW(int rows, int depth) {
   const int Kp = (depth + 7) & ~7;
   return (size_t)rows * Kp <= sizeof(g_pv_w) ? g_pv_w : nullptr;
+}
+
+int8_t* BmmFusesChain(const void* out, int M, int N, int* row_stride, const uint8_t** lut) {
+  if (!NPU_QKT_CHAIN || !g_active || !NPU_AXI_WB || M <= 0 || N <= 0) return nullptr;
+  const int i = g_last_idx;
+  if (i < g_fin_at || O[i].code != BuiltinOperator_BATCH_MATMUL) return nullptr;
+  int blk_idx = -1;
+  for (int k = 0; k < g_nblk; ++k) {
+    if (Bk[k].qkt == i) { blk_idx = k; break; }
+  }
+  if (blk_idx < 0) return nullptr;
+  Blk& b = Bk[blk_idx];
+  if (b.n <= 0 || b.const_first || dead[b.smx] || b.mask_t < 0) return nullptr;
+  for (int c = 0; c < b.n; ++c)
+    if (dead[b.chain[c]]) return nullptr;
+  const int t0 = O[i].out;
+  int din[4];
+  for (int a = 0; a < 4; ++a) din[a] = has_view[i] ? V[i][kSlots].data[a] : T[t0].D[a];
+  if (has_view[i] && V[i][kSlots].size != 4) return nullptr;
+  if (din[0] != 1 || din[2] != M || din[3] != N) return nullptr;
+  const int H = din[1];
+  const int outer = H * M;
+  const int N_pad4 = (N + 3) & ~3;
+  // SoftmaxInt8Fast preconditions (total >= 4096, N in 1..511, outer in 1..1024, fits X_mem 0)
+  if (N > 511 || outer < 1 || outer > 1024 || (size_t)outer * N < 4096 ||
+      (size_t)outer * N_pad4 > sizeof(g_qkt_pad))
+    return nullptr;
+  const int8_t* base = static_cast<const int8_t*>(g_evals[t0].data.data);
+  const ptrdiff_t off = static_cast<const int8_t*>(out) - base;
+  const ptrdiff_t head = (ptrdiff_t)M * N;
+  if (off < 0 || off % head != 0 || off / head >= H) return nullptr;
+  const int h = (int)(off / head);
+  if (T[b.mask_t].D[T[b.mask_t].rank - 1] < N) return nullptr;
+  const int8_t* mask = static_cast<const int8_t*>(g_evals[b.mask_t].data.data);
+  const int8_t mv = mask[0];
+  for (int c = 1; c < N; ++c)
+    if (mask[c] != mv) return nullptr;
+  if (!b.lut_valid || b.lut_mv != mv) {
+    for (int x = -128; x <= 127; ++x) {
+      int8_t v = (int8_t)x;
+      for (int c = 0; c < b.n; ++c) {
+        const int cop = b.chain[c], xs = b.xslot[c], ot = O[cop].in[1 - xs];
+        int8_t y;
+        if (ot == b.mask_t) y = mv;
+        else {
+          bool sc = true;
+          y = ConstScalarI8(ot, &sc);
+          if (!sc) return nullptr;
+        }
+        v = EvalBin(cop, xs, v, y);
+      }
+      b.lut[x + 128] = (uint8_t)v;
+    }
+    b.lut_mv = mv;
+    b.lut_valid = true;
+  }
+  if (h == 0) {
+    g_qkt_inf = g_stats.inferences;
+    g_qkt_blk = blk_idx;
+    g_qkt_h = H;
+    g_qkt_heads = 0;
+    g_qkt_M = M;
+    g_qkt_N = N;
+    g_qkt_smx = b.smx;
+  } else if (g_qkt_inf != g_stats.inferences || g_qkt_blk != blk_idx ||
+             g_qkt_M != M || g_qkt_N != N) {
+    return nullptr;
+  }
+  *row_stride = N_pad4;
+  *lut = b.lut;
+  return g_qkt_pad + (size_t)h * M * N_pad4;
+}
+
+void BmmChainHead() { ++g_qkt_heads; }
+
+const int8_t* SoftmaxPaddedIn(const void* in, int rows, int depth) {
+  if (!NPU_QKT_CHAIN || !g_active || g_qkt_inf != g_stats.inferences ||
+      g_last_idx != g_qkt_smx || g_qkt_heads != g_qkt_h)
+    return nullptr;
+  if (in != g_evals[O[g_qkt_smx].in[0]].data.data ||
+      rows != g_qkt_h * g_qkt_M || depth != g_qkt_N)
+    return nullptr;
+  g_qkt_inf = -1;
+  return g_qkt_pad;
+}
+
+const int32_t* FoldedBias(const int8_t* filter, const int32_t* bias, int N, int K,
+                          int32_t x_off, int32_t w_off) {
+  if (!g_static_ok || w_off != 0 || x_off == 0) return nullptr;
+  if (g_last_idx >= 0 && g_last_idx < g_nops) {
+    const int idx = g_fb_op[g_last_idx];
+    if (idx >= 0) {
+      const FoldedEntry& e = g_fb[idx];
+      if (e.filter == filter && e.bias == bias && e.N == N && e.K == K && e.x_off == x_off)
+        return e.folded;
+    }
+  }
+  return nullptr;
 }
 
 #if FASTOPS_VERIFY

@@ -41,11 +41,15 @@ uint32_t next_word();
 uint32_t q_rows, q_groups, q_m, q_g, q_bank;
 uintptr_t wb_addr = 0;
 uint32_t wb_stride = 0, wb_row_words = 0, wb_rows = 0;
-bool wb_en = false, sm_pad4 = false;
+bool wb_en = false, sm_pad4 = false, sm_in_pad4 = false, q_lut_en = false;
+uint8_t qlut[256];
+int32_t q_csum[24];
 
 int8_t smx_elem(int e) {
-  const int r = e / sm_L;
-  const int8_t x = (int8_t)(X_mem[e >> 2] >> (8 * (e & 3)));
+  const int r = e / sm_L, c = e % sm_L;
+  const int rstep = sm_in_pad4 ? ((sm_L + 3) & ~3) : sm_L;
+  const int idx = r * rstep + c;
+  const int8_t x = (int8_t)(X_mem[idx >> 2] >> (8 * (idx & 3)));
   const uint64_t p = (uint64_t)sm_expT[(uint8_t)(sm_max[r] - x)] * sm_scale[r] + (1ull << 30);
   const uint32_t h = (uint32_t)(p >> 31);
   const uint32_t msk = (uint32_t)((1ull << sm_exp[r]) - 1);
@@ -67,7 +71,10 @@ uint32_t requant_word(uint32_t m, uint32_t g) {
     int32_t o = tflite::MultiplyByQuantizedMultiplier(v, q_mult, q_shift) + q_off;
     if (o < q_min) o = q_min;
     if (o > q_max) o = q_max;
-    w |= (uint32_t)(uint8_t)o << (8 * j);
+    uint8_t ob = (uint8_t)o;
+    if (q_lut_en) ob = qlut[(uint8_t)(ob + 128)];
+    q_csum[l] += (int8_t)ob;
+    w |= (uint32_t)ob << (8 * j);
   }
   return w;
 }
@@ -88,13 +95,17 @@ uint32_t software_cfu_raw(uint32_t funct3, uint32_t funct7, CfuWord rs1, CfuWord
       auto xb = [](int e) { return (int8_t)(X_mem[e >> 2] >> (8 * (e & 3))); };
       if (sub == 5) { ((rs1 & 0x100) ? sm_accT : sm_expT)[rs1 & 255] = (uint32_t)rs2; return 0; }
       if (sub == 1) {   // START_A: pass A done right away
-        sm_L = rs1 & 0x1ff; sm_rows = rs2 & 0x7ff;
+        sm_L = rs1 & 0x1ff; sm_in_pad4 = (rs1 & (1u << 24)) != 0; sm_rows = rs2 & 0x7ff;
+        const int rstep = sm_in_pad4 ? ((sm_L + 3) & ~3) : sm_L;
         if (sm_L * sm_rows > 131072 || sm_rows > 1024) die("SMX too big");
         for (int r = 0; r < sm_rows; ++r) {
           int8_t mx = -128;
-          for (int c = 0; c < sm_L; ++c) if (xb(r * sm_L + c) > mx) mx = xb(r * sm_L + c);
+          for (int c = 0; c < sm_L; ++c) {
+            const int8_t x = xb(r * rstep + c);
+            if (x > mx) mx = x;
+          }
           uint32_t sum = 0;
-          for (int c = 0; c < sm_L; ++c) sum += sm_accT[(uint8_t)(mx - xb(r * sm_L + c))];
+          for (int c = 0; c < sm_L; ++c) sum += sm_accT[(uint8_t)(mx - xb(r * rstep + c))];
           sm_max[r] = mx; sm_sum[r] = sum;
         }
         return 0;
@@ -165,9 +176,11 @@ uint32_t software_cfu_raw(uint32_t funct3, uint32_t funct7, CfuWord rs1, CfuWord
     }
     case 4:  // READ_C
       if ((rs2 & 31) >= 24) die("READ_C lane");
+      if (rs1 & (1u << 10)) return (uint32_t)q_csum[rs2 & 31];
       return (uint32_t)C_mem[(rs1 >> 9) & 1][rs2 & 31][rs1 & 0x1ff];
     case 5:  // QSTART
       q_rows = rs1 & 0x1ff; q_bank = (rs1 >> 9) & 1; q_groups = rs2 & 7; q_m = q_g = 0; q_mode = true;
+      memset(q_csum, 0, sizeof(q_csum));
       if (wb_en && q_rows > 0 && q_groups > 0) {
         for (uint32_t m = 0; m < q_rows; ++m)
           for (uint32_t g = 0; g < q_groups; ++g)
@@ -205,6 +218,7 @@ uint32_t software_cfu_raw(uint32_t funct3, uint32_t funct7, CfuWord rs1, CfuWord
           default: wb_rows = (uint32_t)rs2 & 0x3ffu; wb_en = (wb_rows != 0); break;
         }
       }
+      else if ((sel >> 12 & 15) == 11) { qlut[sel & 255] = (uint8_t)rs2; }
       else if ((sel >> 12 & 15) == 2) {
         switch (sel & 7) {
           case 0: q_mult = (int32_t)rs2; break;
@@ -212,7 +226,9 @@ uint32_t software_cfu_raw(uint32_t funct3, uint32_t funct7, CfuWord rs1, CfuWord
           case 2: q_off = (int32_t)rs2; break;
           case 3: q_min = (int32_t)rs2; break;
           case 4: q_max = (int32_t)rs2; break;
-          default: row_en = rs2 & 1; break;
+          case 5: row_en = rs2 & 1; break;
+          case 6: q_lut_en = rs2 & 1; break;
+          default: break;
         }
       }
       return 0;
@@ -253,8 +269,10 @@ uint32_t next_word() {
       if (sm_mode) {
         uint32_t w = 0;
         for (int j = 0; j < 4 && sm_e < sm_L * sm_rows; ++j, ++sm_e) {
-          const int r = sm_e / sm_L;
-          const int8_t x = (int8_t)(X_mem[sm_e >> 2] >> (8 * (sm_e & 3)));
+          const int r = sm_e / sm_L, c = sm_e % sm_L;
+          const int rstep = sm_in_pad4 ? ((sm_L + 3) & ~3) : sm_L;
+          const int idx = r * rstep + c;
+          const int8_t x = (int8_t)(X_mem[idx >> 2] >> (8 * (idx & 3)));
           const uint64_t p = (uint64_t)sm_expT[(uint8_t)(sm_max[r] - x)] * sm_scale[r] + (1ull << 30);
           const uint32_t h = (uint32_t)(p >> 31);
           const uint32_t msk = (uint32_t)((1ull << sm_exp[r]) - 1);

@@ -50,6 +50,8 @@ struct GemmColSums {
   int op, inf, rows, n;
   const int8_t* buf;
   uint32_t ev[128], od[128];
+  int32_t sum[512];
+  bool direct;
   long captured, used;   // statistics (host prints them)
 };
 GemmColSums& gemm_colsums();
