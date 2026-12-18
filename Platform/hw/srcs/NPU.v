@@ -305,9 +305,10 @@ module NPU (
     reg               q_active;
     reg [8:0]         q_rows, q_m;
     reg [2:0]         q_groups, q_g;
-    reg               qv1, qv2, qv3, qv4, qv5;
+    reg               qv1, qv2, qv3, qv4, qv5, qv6;
     reg [1:0]         qg1;
-    reg signed [31:0] qa [0:3];   // v << left
+    reg signed [31:0] qsum [0:3];
+    reg signed [31:0] qa [0:3];   // qsum << left
     reg signed [63:0] qp [0:3];   // qa * mult
     reg signed [63:0] qp2 [0:3];
     reg signed [31:0] qr [0:3];   // RoundingDivideByPOT 之後
@@ -382,8 +383,8 @@ module NPU (
     wire       a_ldg  = ld_busy && to_X && !to_B;
     wire       v_go   = v_active && (v_nof || (vf_cnt < (v_ln ? 6'd22 : 6'd24))) &&
                         (!a_ldg || ({1'b0, run_xa} + 17'd2 <= {1'b0, x_widx}));
-    // QSTART: 6 cycles from issue to FIFO -> at most 6 words in flight, issue only below 26 entries (25 + 6 <= 32)
-    wire       q_go   = q_active && (vf_cnt < 6'd26);
+    // QSTART: 7 cycles in flight -> issue only below 25 entries (24 + 7 <= 31 < 32)
+    wire       q_go   = q_active && (vf_cnt < 6'd25);
 
     // 列總和：每 R 個結果（int8）加成一列，存進 rsum_mem（給 MEAN 用，省掉再讀一次輸出）
     reg [16:0] v_rlen;                  // R（0 = 不算）
@@ -481,7 +482,7 @@ module NPU (
     wire signed [31:0] v_o      = (v_o_raw < q_min) ? q_min : ((v_o_raw > q_max) ? q_max : v_o_raw);
     wire signed [31:0] v_o1_raw = vr_1 + q_off;
     wire signed [31:0] v_o1     = (v_o1_raw < q_min) ? q_min : ((v_o1_raw > q_max) ? q_max : v_o1_raw);
-    wire       q_push = qv5;
+    wire       q_push = qv6;
     wire       s_push;            // SMX pass B
     wire [31:0] s_word;
     wire       v_wdone = vv9 && (vd9_p ? (vj9 == 2'd2) : (vj9 == 2'd3));
@@ -947,7 +948,7 @@ module NPU (
             drain_cnt <= 4'd0;
             rc_m <= 9'd0;  rc_lane <= 4'd0;
             q_active <= 1'b0;  q_rows <= 9'd0;  q_m <= 9'd0;  q_groups <= 3'd0;  q_g <= 3'd0;
-            qv1 <= 1'b0;  qv2 <= 1'b0;  qv3 <= 1'b0;  qv4 <= 1'b0;  qv5 <= 1'b0;  qg1 <= 2'd0;
+            qv1 <= 1'b0;  qv2 <= 1'b0;  qv3 <= 1'b0;  qv4 <= 1'b0;  qv5 <= 1'b0;  qv6 <= 1'b0;  qg1 <= 2'd0;
             q_mult <= 32'sd0;  q_left <= 5'd0;  q_right <= 5'd0;
             q_off <= 32'sd0;  q_min <= -32'sd128;  q_max <= 32'sd127;  row_en <= 1'b0;
             sa_active <= 1'b0;  sb_active <= 1'b0;  sm_L <= 9'd1;  sm_rows <= 11'd0;
@@ -960,7 +961,7 @@ module NPU (
             sbj1 <= 2'd0; sbl1 <= 1'b0;
             for (qi = 0; qi < LANES; qi = qi + 1) chan[qi] <= 32'sd0;
             for (qi = 0; qi < 4; qi = qi + 1) begin
-                qa[qi] <= 32'sd0;  qp[qi] <= 64'sd0;  qp2[qi] <= 64'sd0;  qr[qi] <= 32'sd0;
+                qsum[qi] <= 32'sd0;  qa[qi] <= 32'sd0;  qp[qi] <= 64'sd0;  qp2[qi] <= 64'sd0;  qr[qi] <= 32'sd0;
             end
         end else begin
             npu_done_r <= 1'b0;
@@ -1032,11 +1033,13 @@ module NPU (
                 end
             end
             qv1 <= q_go;  qg1 <= q_g[1:0];
-            qv2 <= qv1;  qv3 <= qv2;  qv4 <= qv3;  qv5 <= qv4;
-            // 2：v = C + chan + row，左移（c_q、row_q 在 qv1 這拍有效）
+            qv2 <= qv1;  qv3 <= qv2;  qv4 <= qv3;  qv5 <= qv4;  qv6 <= qv5;
+            // 2a: sum C + chan + row; 2b: shift left (split to ease BRAM-to-shift timing).
             for (qi = 0; qi < 4; qi = qi + 1)
-                qa[qi] <= ($signed(c_rd[{qg1, qi[1:0]}]) + chan[{qg1, qi[1:0]}] +
-                           (row_en ? row_q : 32'sd0)) <<< q_left;
+                qsum[qi] <= $signed(c_rd[{qg1, qi[1:0]}]) + chan[{qg1, qi[1:0]}] +
+                            (row_en ? row_q : 32'sd0);
+            for (qi = 0; qi < 4; qi = qi + 1)
+                qa[qi] <= qsum[qi] <<< q_left;
             // 3、4：乘法（兩級，讓 Vivado 用 DSP 的管線暫存器）
             for (qi = 0; qi < 4; qi = qi + 1) qp[qi]  <= qa[qi] * q_mult;
             for (qi = 0; qi < 4; qi = qi + 1) qp2[qi] <= qp[qi];
@@ -1349,7 +1352,7 @@ module NPU (
                 // ===== VEC STOP：等管線裡的元素都走完 =====
                 S_VDRAIN: begin
                     if (!v_active && !(vv1 | vv2 | vv3 | vv4 | vv5 | vv6 | vv7 | vv8 | vv9 | vv10 | (|lnv) |
-                          qv1 | qv2 | qv3 | qv4 | qv5 |
+                          qv1 | qv2 | qv3 | qv4 | qv5 | qv6 |
                           sav1 | sav2 | sav3 | sav4 | sav5 |
                           sbv1 | sbv2 | sbv3 | sbv4 | sbv5 | sbv6 | sbv7)) state <= S_DONE;
                 end

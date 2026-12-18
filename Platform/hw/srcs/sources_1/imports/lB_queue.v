@@ -38,7 +38,7 @@ reg [CNT_WIDTH-1:0] count;
 
 wire empty = (count == 0);
 wire full  = (count == DEPTH);
-wire accept = ~full | pop_i;
+wire accept = ~full;
 wire valid  = ~empty;
 
 assign data_o = ram_q[rd_ptr];

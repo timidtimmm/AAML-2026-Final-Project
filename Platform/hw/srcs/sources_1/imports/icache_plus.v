@@ -41,14 +41,18 @@ module icache_plus(
     reg invld_s, flush_s;
     assign flush_status_o = flush_s;
     
-    parameter IDLE = 0, RM = 1, UPDATE = 2, RECOMP = 3;
-    reg [1:0] cs;
-    
-    assign icache_rdy_o = (cs == IDLE) && (!fetch_vld || hit || invalidate_i);
-    
-    assign cache_tag = (cs == IDLE) ? tag_i : mem_addr[31:13]; 
-    assign cache_idx = (cs == IDLE) ? idx_i : mem_addr[12:5];
-    assign cache_ofs = (cs == IDLE) ? ofs_i : mem_addr[4:0];
+    // Explicit one-hot encoding keeps flush_i to a single final LUT into cs.
+    localparam [3:0] IDLE = 4'b0001, RM = 4'b0010, UPDATE = 4'b0100, RECOMP = 4'b1000;
+    (* fsm_encoding = "none" *) reg [3:0] cs;
+    wire idle_miss_nf = cs[0] & fetch_vld & sram_ready & ~hit & ~invalidate_i;
+    wire start_rm     = idle_miss_nf & ~flush_i;
+    wire idle_hit_ok  = cs[0] & fetch_vld & sram_ready & hit & ~invalidate_i & ~flush_i;
+
+    assign icache_rdy_o = cs[0] && (!fetch_vld || hit || invalidate_i);
+
+    assign cache_tag = cs[0] ? tag_i : mem_addr[31:13];
+    assign cache_idx = cs[0] ? idx_i : mem_addr[12:5];
+    assign cache_ofs = cs[0] ? ofs_i : mem_addr[4:0];
     
     reg wr_vld0, wr_vld1, vld_i;
     
@@ -64,16 +68,12 @@ module icache_plus(
                     vld_i <= 0; i_exception <= 0; fifo_en <= 0;
                     invld_s <= 0; flush_s <= 0; mem_addr <= {tag_i, idx_i, ofs_i};
                     cpu_inst_o <= match1 ? cpu_inst_1 : cpu_inst_0;
-                    if(invalidate_i | flush_i) begin
-                        cs <= IDLE; vld_out_inst <= 0; {wr_vld1, wr_vld0} <= 2'b00; icache_vld_o <= 0;
-                    end else if (!sram_ready && fetch_vld) begin 
-                        {wr_vld1, wr_vld0} <= 2'b00; icache_vld_o <= 0;
-                    end else if(hit && fetch_vld) begin
-                        cs <= IDLE; {wr_vld1, wr_vld0} <= 2'b00; vld_out_inst <= {match1, match0}; icache_vld_o <= 1;
-                    end else if(fetch_vld) begin
-                        cs <= RM; {wr_vld1, wr_vld0} <= 2'b00; vld_out_inst <= 0; req_rm <= 1; icache_vld_o <= 0;
-                    end else begin
-                        {wr_vld1, wr_vld0} <= 2'b00; icache_vld_o <= 0;
+                    {wr_vld1, wr_vld0} <= 2'b00;
+                    icache_vld_o <= idle_hit_ok;
+                    vld_out_inst <= idle_hit_ok ? {match1, match0} : 2'b00;
+                    if (start_rm) begin
+                        cs <= RM;
+                        req_rm <= 1'b1;
                     end
                 end
                 RM : begin
@@ -101,7 +101,7 @@ module icache_plus(
     
     always @(*) begin
         {wr1, wr0} = 0; mem_data = 0;
-        if(cs == UPDATE && rm_complete && rm_success) begin
+        if(cs[2] && rm_complete && rm_success) begin
             {wr1, wr0} = fifo ? 2'b10 : 2'b01; mem_data = rm_data;
         end
     end

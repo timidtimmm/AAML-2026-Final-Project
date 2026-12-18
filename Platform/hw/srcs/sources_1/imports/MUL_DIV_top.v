@@ -66,14 +66,34 @@ module MUL_DIV_top (
         .MUL_done(MUL_done)
     );
 
+    // Register divider inputs by 1 cycle to decouple forwarding from SRTDivider normalization.
+    reg        div_start_r;
+    reg [31:0] div_data1_r, div_data2_r;
+    reg [2:0]  div_ctrl_r;
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            div_start_r <= 1'b0;
+            div_data1_r <= 32'd0;
+            div_data2_r <= 32'd0;
+            div_ctrl_r  <= 3'd0;
+        end else begin
+            div_start_r <= MUL_DIV_start & is_DIV;
+            if (MUL_DIV_start & is_DIV) begin
+                div_data1_r <= data1;
+                div_data2_r <= data2;
+                div_ctrl_r  <= MUL_DIV_ctrl;
+            end
+        end
+    end
+
     SRTDivider m_SRTDivider(
         .clk(clk),
         .rst_n(rst_n),
-        .start(MUL_DIV_start & is_DIV),
-        .remainder(data1),
-        .divisor(data2),
+        .start(div_start_r),
+        .remainder(div_data1_r),
+        .divisor(div_data2_r),
 
-        .MUL_DIV_ctrl(MUL_DIV_ctrl),
+        .MUL_DIV_ctrl(div_ctrl_r),
 
         .DIV_out(DIV_out),
         .DIV_done(DIV_done)
