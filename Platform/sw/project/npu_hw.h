@@ -51,8 +51,10 @@ inline uint32_t op(uint32_t f3, uintptr_t a, uintptr_t b) {
     case NPU_LOAD_W: return cfu_raw_op(NPU_LOAD_W, 0, a, b);
     case NPU_RUN:    return cfu_raw_op(NPU_RUN, 0, a, b);
     case NPU_READ_Q: return cfu_raw_op(NPU_READ_Q, 0, a, b);
-    case NPU_SET:    return cfu_raw_op(NPU_SET, 0, a, b);
-    case NPU_VEC:    return cfu_raw_op(NPU_VEC, 0, a, b);
+    case NPU_SET:    return cfu_raw_op(NPU_SET, 1, a, b);
+    case NPU_VEC:    return (__builtin_constant_p(a) && a == 1)
+                                ? cfu_raw_op(NPU_VEC, 1, 1, 0)
+                                : cfu_raw_op(NPU_VEC, 0, a, b);
     case NPU_SMX:    return cfu_raw_op(NPU_SMX, 0, a, b);
     default:         return cfu_raw_op(NPU_READ_C, 0, a, b);
   }
@@ -89,14 +91,18 @@ inline void zero_lines(void* p, size_t n) {
 // zeroing each whole line first.
 inline void fifo_to_words(uint32_t* o, int n_words) {
   uint32_t* const end = o + n_words;
+#if NPU_CBO_ZERO
+  while (o < end && (((uintptr_t)o & (kLine - 1)) != 0)) {
+    *o++ = op(NPU_VEC, 1, 0);
+  }
+  while (o + 8 <= end) {
+    cbo_zero_line(o);
+    for (int k = 0; k < 8; ++k) o[k] = op(NPU_VEC, 1, 0);
+    o += 8;
+  }
+#endif
   while (o < end) {
-    if (NPU_CBO_ZERO && ((uintptr_t)o & (kLine - 1)) == 0 && end - o >= 8) {
-      cbo_zero_line(o);
-      for (int k = 0; k < 8; ++k) o[k] = op(NPU_VEC, 1, 0);
-      o += 8;
-    } else {
-      *o++ = op(NPU_VEC, 1, 0);
-    }
+    *o++ = op(NPU_VEC, 1, 0);
   }
 }
 

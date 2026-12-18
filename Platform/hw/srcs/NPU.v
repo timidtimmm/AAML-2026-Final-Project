@@ -78,9 +78,9 @@ module NPU (
     // CPU Interface //
     input      [31:0] rs1_i,
     input      [31:0] rs2_i,
-    output reg [31:0] NPU_out,
+    output     [31:0] NPU_out,
     input             NPU_start,
-    output reg        NPU_done,
+    output            NPU_done,
 
     input [ 3:0] funct3_i,
     input [31:0] funct7_i,
@@ -184,6 +184,8 @@ module NPU (
     localparam S_LDWAIT = 5'd20;  // LOAD_X：等 loader 讀完
 
     reg [4:0]  state;
+    reg [31:0] npu_out_r;
+    reg        npu_done_r;
 
     // ===================== ① AXI burst 讀（LOAD_X / LOAD_W 共用）=====================
     reg        to_X;          // 讀進來的放 X_mem（1）還是 W_mem（0）
@@ -270,7 +272,7 @@ module NPU (
                         (cf3 == F3_RUN)    ? !run_busy :
                         (cf3 == F3_READ_C || cf3 == F3_READ_Q) ? !(run_busy && run_cb == rs1_i[9]) :
                         // VEC START：loader 可以正在把 a 載進 X_mem（非同步 LOAD_X），元素等資料到了才送
-                        (cf3 == F3_VEC)    ? (rs1_i[1:0] != 2'd0 || (!run_busy && (!ld_busy || (to_X && !to_B)))) :
+                        (cf3 == F3_VEC)    ? (funct7_i[0] || rs1_i[1:0] != 2'd0 || (!run_busy && (!ld_busy || (to_X && !to_B)))) :
                         (cf3 == F3_SMX)    ? ((rs1_i[31:28] == 4'd1) ? (!run_busy && (!ld_busy || (to_X && !to_B))) :
                                               (rs1_i[31:28] != 4'd4 || quiet)) :
                         1'b1;
@@ -455,9 +457,16 @@ module NPU (
     wire       v_wdone = vv9 && (vd9_p ? (vj9 == 2'd2) : (vj9 == 2'd3));
     wire [31:0] v_word_out = vd9_p ? {v_o1[7:0], v_o[7:0], vres[15:0]} : {v_o[7:0], vres[23:0]};
     wire       v_push = (v_wdone && !v_nof) || q_push || s_push;
-    // VEC READ: answered at once when the FIFO has a word, else in S_VPOP
-    wire       v_rd_now = npu_cmd && (funct3_i[2:0] == F3_VEC) && (rs1_i[1:0] == 2'd1);
-    wire       v_pop  = ((state == S_VPOP) || v_rd_now) && (vf_cnt != 6'd0);
+    // Single-cycle combinational handshake for VEC READ (funct7[0]=1), S_VPOP, and SET (funct7[0]=1).
+    wire       fast_vread = (state == S_IDLE) && NPU_start && (funct3_i[2:0] == F3_VEC) && funct7_i[0] && (vf_cnt != 6'd0);
+    wire       fast_vpop  = (state == S_VPOP) && (vf_cnt != 6'd0);
+    wire       fast_set   = (state == S_IDLE) && NPU_start && (funct3_i[2:0] == F3_SET) && funct7_i[0];
+    assign     NPU_done   = npu_done_r || fast_vread || fast_vpop || fast_set;
+    assign     NPU_out    = (fast_vread || fast_vpop) ? vfifo[vf_rd] : npu_out_r;
+
+    // VEC READ: answered in the same cycle when funct7[0]=1 and FIFO is non-empty, else registered or in S_VPOP.
+    wire       v_rd_now = npu_cmd && (funct3_i[2:0] == F3_VEC) && (funct7_i[0] || (rs1_i[1:0] == 2'd1));
+    wire       v_pop    = ((state == S_VPOP) || v_rd_now) && (vf_cnt != 6'd0);
     // QSTART 最後一級：+ out_off、clamp、打包 4 個
     reg [31:0] q_word;
     integer qk;
@@ -872,7 +881,7 @@ module NPU (
 
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
-            state <= S_IDLE;  NPU_done <= 1'b0;  NPU_out <= 32'd0;
+            state <= S_IDLE;  npu_done_r <= 1'b0;  npu_out_r <= 32'd0;
             M_AXI_ARADDR <= 32'd0;  M_AXI_ARVALID <= 1'b0;
             M_AXI_AWADDR <= 32'd0;  M_AXI_AWVALID <= 1'b0;
             M_AXI_WDATA  <= 32'd0;  M_AXI_WVALID  <= 1'b0;  M_AXI_WLAST <= 1'b0;
@@ -918,7 +927,7 @@ module NPU (
                 qa[qi] <= 32'sd0;  qp[qi] <= 64'sd0;  qp2[qi] <= 64'sd0;  qr[qi] <= 32'sd0;
             end
         end else begin
-            NPU_done <= 1'b0;
+            npu_done_r <= 1'b0;
 
             // ---- 管線標籤：每拍往下推一格（RUN 狀態機在 RS_RUN 才會送有效的）----
             // 只有 v（有效）接 reset；其他標籤只在 v = 1 時有意義，放在下面沒有 reset 的 always
@@ -1146,7 +1155,7 @@ module NPU (
                             to_B         <= rs2_i[31];
                             x_widx       <= 16'd0;
                             if (rs2_i[16:0] != 17'd0) ld_state <= LD_PREP;
-                            if (rs2_i[16:0] == 17'd0 || rs2_i[30]) NPU_done <= 1'b1;
+                            if (rs2_i[16:0] == 17'd0 || rs2_i[30]) npu_done_r <= 1'b1;
                             else state <= S_LDWAIT;
                         end
                         F3_LOAD_W: begin   // async: load into W bank rs2[24]
@@ -1160,7 +1169,7 @@ module NPU (
                             w_lane       <= 4'd0;
                             w_row        <= 9'd0;
                             if (rs2_i[9:0] != 10'd0 && rs2_i[20:16] != 5'd0) ld_state <= LD_PREP;
-                            NPU_done     <= 1'b1;
+                            npu_done_r   <= 1'b1;
                         end
                         F3_RUN: begin      // async: W bank rs1[18], C bank rs1[19]
                             M_r          <= rs1_i[8:0] + rs1_i[16];
@@ -1170,7 +1179,7 @@ module NPU (
                             run_cb       <= rs1_i[19];
                             Kw_r         <= {1'b0, rs2_i[9:1]};
                             run_pend     <= !(rs2_i[9:1] == 9'd0 || (rs1_i[8:0] + rs1_i[16]) == 9'd0);
-                            NPU_done     <= 1'b1;
+                            npu_done_r   <= 1'b1;
                         end
                         F3_READ_C: begin
                             rc_m         <= rs1_i[8:0];
@@ -1187,7 +1196,7 @@ module NPU (
                             rc_m     <= 9'd0;
                             vf_wr    <= 5'd0;  vf_rd <= 5'd0;  vf_cnt <= 6'd0;
                             q_active <= (rs1_i[8:0] != 9'd0) && (rs2_i[2:0] != 3'd0);
-                            NPU_done <= 1'b1;
+                            npu_done_r <= 1'b1;
                         end
                         F3_SET: begin
                             if (rs1_i[15:12] == 4'd0) chan[rs1_i[3:0]] <= rs2_i;
@@ -1216,10 +1225,19 @@ module NPU (
                                     default: v_n <= rs2_i[16:0];
                                 endcase
                             end
-                            NPU_done <= 1'b1;
+                            if (!funct7_i[0]) npu_done_r <= 1'b1;
                         end
                         F3_VEC: begin
-                            case (rs1_i[1:0])
+                            if (funct7_i[0] || rs1_i[1:0] == 2'd1) begin   // READ
+                                if (vf_cnt != 6'd0) begin
+                                    if (!funct7_i[0]) begin
+                                        npu_out_r  <= vfifo[vf_rd];
+                                        npu_done_r <= 1'b1;
+                                    end
+                                end else begin
+                                    state <= S_VPOP;
+                                end
+                            end else case (rs1_i[1:0])
                                 2'd0: begin   // START
                                     v_ha <= 17'd0;  v_pa <= 18'd0;  v_hb <= 17'd0;  v_pb <= 17'd0;
                                     run_xa <= 16'd0;
@@ -1228,19 +1246,11 @@ module NPU (
                                     v_active <= !(v_nof && v_n == 17'd0);
                                     v_rcnt <= 17'd0;  v_row <= 9'd0;  v_racc <= 32'sd0;
                                     v_ecnt <= 17'd0;  v_kw <= 14'd0;  v_lr <= 8'd0;
-                                    NPU_done <= 1'b1;
-                                end
-                                2'd1: begin              // READ
-                                    if (vf_cnt != 6'd0) begin
-                                        NPU_out  <= vfifo[vf_rd];
-                                        NPU_done <= 1'b1;
-                                    end else begin
-                                        state <= S_VPOP;
-                                    end
+                                    npu_done_r <= 1'b1;
                                 end
                                 2'd3: begin              // READ_RSUM
-                                    NPU_out  <= rsum_mem[rs2_i[7:0]];
-                                    NPU_done <= 1'b1;
+                                    npu_out_r  <= rsum_mem[rs2_i[7:0]];
+                                    npu_done_r <= 1'b1;
                                 end
                                 default: begin           // STOP (no-FIFO: wait until the engine issued N elements)
                                     v_active <= v_active && v_nof;
@@ -1261,7 +1271,7 @@ module NPU (
                                     sm_done   <= 11'd0;
                                     run_xa    <= 16'd0;
                                     sa_active <= (rs1_i[8:0] != 9'd0) && (rs2_i[10:0] != 11'd0);
-                                    NPU_done  <= 1'b1;
+                                    npu_done_r <= 1'b1;
                                 end
                                 4'd2: begin   // READ_SUM
                                     sm_rd_r <= rs2_i[10:0];
@@ -1272,12 +1282,12 @@ module NPU (
                                     run_xa    <= 16'd0;
                                     vf_wr     <= 5'd0;  vf_rd <= 5'd0;  vf_cnt <= 6'd0;
                                     sb_active <= (sm_L != 9'd0) && (sm_rows != 11'd0);
-                                    NPU_done  <= 1'b1;
+                                    npu_done_r <= 1'b1;
                                 end
-                                default: NPU_done <= 1'b1;   // SET_ROW, SET_TAB
+                                default: npu_done_r <= 1'b1;   // SET_ROW, SET_TAB
                             endcase
                         end
-                        default: NPU_done <= 1'b1;
+                        default: npu_done_r <= 1'b1;
                     endcase
                 end
 
@@ -1288,17 +1298,15 @@ module NPU (
                 S_RC1: state <= S_RC2;
 
                 S_RC2: begin
-                    NPU_out  <= c_rd[rc_lane];
-                    NPU_done <= 1'b1;
-                    state    <= S_IDLE;
+                    npu_out_r  <= c_rd[rc_lane];
+                    npu_done_r <= 1'b1;
+                    state      <= S_IDLE;
                 end
 
-                // ===== VEC READ：FIFO 有東西就拿一格 =====
+                // VEC READ waiting for FIFO: fast_vpop answers combinationally when vf_cnt != 0.
                 S_VPOP: begin
                     if (vf_cnt != 6'd0) begin
-                        NPU_out  <= vfifo[vf_rd];
-                        NPU_done <= 1'b1;
-                        state    <= S_IDLE;
+                        state <= S_IDLE;
                     end
                 end
 
@@ -1314,14 +1322,14 @@ module NPU (
                 S_SMRD1: if (sm_done > sm_rd_r) state <= S_SMRD2;
 
                 S_SMRD2: begin
-                    NPU_out  <= sum_q;
-                    NPU_done <= 1'b1;
-                    state    <= S_IDLE;
+                    npu_out_r  <= sum_q;
+                    npu_done_r <= 1'b1;
+                    state      <= S_IDLE;
                 end
 
                 S_DONE: begin
-                    NPU_done <= 1'b1;
-                    state    <= S_IDLE;
+                    npu_done_r <= 1'b1;
+                    state      <= S_IDLE;
                 end
 
                 default: state <= S_IDLE;

@@ -539,44 +539,13 @@ EX_MEM_Reg m_EX_MEM(
     .mem_cacheable_o (MEM_mem_cacheable)
 );
 
-// NPU dispatch is decoupled from NPU_start_raw by one cycle so NPU always
-// samples registered, forward-mux-free operands. Root cause: NPU's own
-// multiply-accumulate is un-pipelined, and its critical path used to run
-// straight from EX's forward mux (WB_Reg/r_rd -> EX forward mux, ~5.8ns)
-// through NPU's DSP+carry-chain accumulate (~9.8ns) in one shared cycle --
-// measured WNS=-2.421ns at 75MHz (Backend_top/m_EX/reg_rs2 ->
-// NPU_0/new_sum_prods_reg[30], 15.612ns/22 logic levels). Registering
-// EX_fwd_data1/2 (+funct3/funct7) here, and delaying NPU_start to match,
-// splits that into two independent register-to-register hops, each within
-// budget on its own, without touching NPU.v. EX_done_o's NPU_done_i term
-// (Exec.v) is unqualified by is_npu_o and EX just keeps stalling until
-// NPU_done_i pulses, so the extra cycle needs no change there -- the
-// existing blocking-stall interlock absorbs it transparently.
-reg [31:0] npu_rs1_r, npu_rs2_r, npu_funct7_r;
-reg [ 3:0] npu_funct3_r;
-reg        npu_start_r;
-always @(posedge clk or negedge rst_n) begin
-    if (!rst_n) begin
-        npu_rs1_r    <= 32'd0;
-        npu_rs2_r    <= 32'd0;
-        npu_funct3_r <= 4'd0;
-        npu_funct7_r <= 32'd0;
-        npu_start_r  <= 1'b0;
-    end else begin
-        if (NPU_start_raw) begin
-            npu_rs1_r    <= EX_fwd_data1;
-            npu_rs2_r    <= EX_fwd_data2;
-            npu_funct3_r <= EX_inst_out[14:12];
-            npu_funct7_r <= EX_inst_out[31:25];
-        end
-        npu_start_r <= NPU_start_raw;
-    end
-end
-assign rs1_o     = npu_rs1_r;
-assign rs2_o     = npu_rs2_r;
-assign funct3_o  = npu_funct3_r;
-assign funct7_o  = npu_funct7_r;
-assign NPU_start = npu_start_r;
+// Direct EX-to-NPU dispatch: the pipelined NPU registers all command operands
+// at the clock edge, so no extra decoupling register stage is needed here.
+assign rs1_o     = EX_fwd_data1;
+assign rs2_o     = EX_fwd_data2;
+assign funct3_o  = {1'b0, EX_inst_out[14:12]};
+assign funct7_o  = {25'd0, EX_inst_out[31:25]};
+assign NPU_start = NPU_start_raw;
 
 MUL_DIV_top m_MUL_DIV_top(
     .clk           (clk), .rst_n         (rst_n), .data1         (EX_fwd_data1),
