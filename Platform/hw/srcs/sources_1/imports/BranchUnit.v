@@ -15,8 +15,7 @@ wire eq      = (u1 == u2);
 wire u_lt    = (u1 < u2);
 wire s_lt    = (u1[31] ^ u2[31]) ? u1[31] : u_lt;
 wire cmp_raw = (cmp_op[2:1] == 2'b00) ? eq : (cmp_op[2] ? u_lt : s_lt);
-wire valid_op = (cmp_op[2:1] != 2'b11);
 
-assign br_taken = valid_op & ((is_br & (cmp_raw ^ cmp_op[0])) | is_j);
+assign br_taken = cmp_raw ^ cmp_op[0];
 
 endmodule

@@ -63,6 +63,10 @@ module icache_plus(
             mem_addr <= 0; icache_vld_o <= 0; invld_s <= 0; flush_s <= 0;
             cpu_inst_o <= 32'h00000013; // NOP
         end else begin
+            cs[0] <= (cs[0] & ~start_rm) | (cs[2] & rm_complete & ~rm_success) | cs[3];
+            cs[1] <= (cs[0] &  start_rm) | (cs[1] & ~rm_rdy);
+            cs[2] <= (cs[1] &  rm_rdy)   | (cs[2] & ~rm_complete);
+            cs[3] <= (cs[2] &  rm_complete & rm_success);
             case(cs)
                 IDLE : begin
                     vld_i <= 0; i_exception <= 0; fifo_en <= 0;
@@ -72,26 +76,25 @@ module icache_plus(
                     icache_vld_o <= idle_hit_ok;
                     vld_out_inst <= idle_hit_ok ? {match1, match0} : 2'b00;
                     if (start_rm) begin
-                        cs <= RM;
                         req_rm <= 1'b1;
                     end
                 end
                 RM : begin
                     invld_s <= invld_s | invalidate_i; flush_s <= flush_s | flush_i;
-                    if(rm_rdy) begin cs <= UPDATE; req_rm <= 0; end
+                    if(rm_rdy) begin req_rm <= 0; end
                 end
                 UPDATE : begin
                     invld_s <= invld_s | invalidate_i; flush_s <= flush_s | flush_i;
                     if(rm_complete & rm_success) begin
-                        cs <= RECOMP; fifo_en <= 1;
+                        fifo_en <= 1;
                         vld_i <= (!invld_s) & (!invalidate_i);
                         {wr_vld1, wr_vld0} <= fifo ? 2'b10 : 2'b01;
                     end else if(rm_complete & ~rm_success) begin
-                        cs <= IDLE; i_exception <= 1;
+                        i_exception <= 1;
                     end
                 end
                 RECOMP : begin 
-                    fifo_en <= 0; cs <= IDLE; {wr_vld1, wr_vld0} <= 2'b00;
+                    fifo_en <= 0; {wr_vld1, wr_vld0} <= 2'b00;
                     icache_vld_o <= 0; 
                     vld_out_inst <= 2'b00;
                 end

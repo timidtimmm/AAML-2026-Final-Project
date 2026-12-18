@@ -177,7 +177,10 @@ assign ras_clear_o       = redirect_flush | ras_stall_clear_o;
 // sitting in ID while otherwise stalled would never actually be squashed --
 // it would just sit frozen and be admitted once the unrelated stall cleared.
 assign pc_en    = ~admit_stall;
-assign ID_en    = (~admit_stall) | redirect_flush;
+wire id_en_no_hit = redirect_flush | (~stall_no_hit & ~mem_wait_hit);
+wire id_en_on_hit = ~stall_no_hit;
+(* max_fanout = 32 *) wire id_en_w = id_en_no_hit | (id_en_on_hit & mem_confirmed_hit_i);
+assign ID_en    = id_en_w;
 assign ID_clear = redirect_flush | ras_redirect_valid_i;
 
 // EX_MEM_Reg is the EX/MEM boundary register for three cases now, not two:
