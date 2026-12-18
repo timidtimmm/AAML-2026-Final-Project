@@ -434,7 +434,7 @@ wire        id_jalr_target_valid = ~id_rs1_hazard & (ID_inst_out[31:20] == 12'd0
 // (ID_is_mem_op keeps a second mem op from ever being admitted while an
 // earlier one is still in flight), so this mask is only load-bearing on the
 // direct path in practice, but is kept identical on both for consistency.
-wire EX_live_reg_wr_en = EX_reg_wr_en_out & EX_pc_valid_out & EX_is_impl_out & ~EX_is_mem_op;
+wire EX_live_reg_wr_en = EX_reg_wr_en_out & EX_pc_valid_out & EX_is_impl_out & ~EX_is_mem_op & (EX_rd_out != 5'd0);
 
 // ---- 1-slot pending buffer ----
 // Lets one independent, non-mem instruction (op2) run ahead of a still-
@@ -663,7 +663,7 @@ wire        wb_is_impl    = MEM_is_impl;
 wire        wb_pc_valid   = MEM_pc_valid;
 wire [31:0] wb_pc_p4      = MEM_pc_p4;
 wire [4:0]  wb_rd         = MEM_rd;
-wire        wb_reg_wr_en  = mem_writeback_valid ? MEM_mem_rd_en : MEM_reg_wr_en;
+wire        wb_reg_wr_en  = (mem_writeback_valid ? MEM_mem_rd_en : MEM_reg_wr_en) & (wb_rd != 5'd0);
 wire [31:0] wb_result     = mem_writeback_valid ? mem_writeback_value : MEM_result;
 
 dcache_pro m_dcache (

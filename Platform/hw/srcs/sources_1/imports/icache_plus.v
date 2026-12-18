@@ -44,7 +44,7 @@ module icache_plus(
     parameter IDLE = 0, RM = 1, UPDATE = 2, RECOMP = 3;
     reg [1:0] cs;
     
-    assign icache_rdy_o = (cs == IDLE) && (!fetch_vld || hit || invalidate_i || flush_i);
+    assign icache_rdy_o = (cs == IDLE) && (!fetch_vld || hit || invalidate_i);
     
     assign cache_tag = (cs == IDLE) ? tag_i : mem_addr[31:13]; 
     assign cache_idx = (cs == IDLE) ? idx_i : mem_addr[12:5];

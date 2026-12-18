@@ -277,17 +277,17 @@ assign reg_fwd_data1_o = started ? held_fwd_data1 : current_fwd_data1;
 assign reg_fwd_data2_o = started ? held_fwd_data2 : current_fwd_data2;
 // ====================================================================
 
-// ALU src
+// ALU src: single-cycle ops always execute at EX_start (started == 0), so bypass held_fwd mux.
 wire [31:0] ALU_src1, ALU_src2;
 Mux2to1 #(.size(32)) m_ALU_SRC1_MUX(
     .sel(ALU_sel1_o),
     .s0(pc_o),
-    .s1(reg_fwd_data1_o),
+    .s1(current_fwd_data1),
     .out(ALU_src1)
 );
 Mux2to1 #(.size(32)) m_ALU_SRC2_MUX(
     .sel(ALU_sel2_o),
-    .s0(reg_fwd_data2_o),
+    .s0(current_fwd_data2),
     .s1(imm_o),
     .out(ALU_src2)
 );
@@ -403,8 +403,8 @@ BranchUnit m_Branch(
     .is_br(is_br_o),
     .is_j(is_j_o),
     .cmp_op(cmp_op_o),
-    .reg_rd_data1(reg_fwd_data1_o),
-    .reg_rd_data2(reg_fwd_data2_o),
+    .reg_rd_data1(current_fwd_data1),
+    .reg_rd_data2(current_fwd_data2),
 
     .br_taken(br_taken_o)
 );

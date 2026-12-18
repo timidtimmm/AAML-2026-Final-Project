@@ -30,12 +30,12 @@ localparam SEL_WB = 2'd0, SEL_REG = 2'd1, SEL_MEM = 2'd2;
 
 always @(*) begin
     EX_fwd_sel1 = SEL_REG;
-    if (MEM_reg_wr_en && (MEM_rd != 5'd0) && (MEM_rd == EX_rs1))     EX_fwd_sel1 = SEL_MEM;
-    else if (WB_reg_wr_en && (WB_rd != 5'd0) && (WB_rd == EX_rs1))   EX_fwd_sel1 = SEL_WB;
+    if (MEM_reg_wr_en && (MEM_rd == EX_rs1))      EX_fwd_sel1 = SEL_MEM;
+    else if (WB_reg_wr_en && (WB_rd == EX_rs1))   EX_fwd_sel1 = SEL_WB;
 
     EX_fwd_sel2 = SEL_REG;
-    if (MEM_reg_wr_en && (MEM_rd != 5'd0) && (MEM_rd == EX_rs2))     EX_fwd_sel2 = SEL_MEM;
-    else if (WB_reg_wr_en && (WB_rd != 5'd0) && (WB_rd == EX_rs2))   EX_fwd_sel2 = SEL_WB;
+    if (MEM_reg_wr_en && (MEM_rd == EX_rs2))      EX_fwd_sel2 = SEL_MEM;
+    else if (WB_reg_wr_en && (WB_rd == EX_rs2))   EX_fwd_sel2 = SEL_WB;
 end
 
 endmodule
