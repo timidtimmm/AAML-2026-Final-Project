@@ -64,7 +64,6 @@ module dcache_pro(
 );  
     
     // cpu valid
-	reg data_vld;
 	
 	// way parameter //
 	wire [17:0] tag_0,tag_1;
@@ -109,7 +108,6 @@ module dcache_pro(
 	
     // replacement related parameter  //
     wire lru;
-	reg do_lru;
     wire is_dty = lru ? dty_1 : dty_0;
 
     // hit_miss & replacement policy //
@@ -250,6 +248,37 @@ module dcache_pro(
     
     // state control //
     reg cs_is_idle, cs_is_cl, cs_is_recomp;
+    wire wb_empty = (wb_cnt == 4'd0);
+    wire cmo_fw   = flush_i | writeback_i;
+    wire cmo_any  = clean_all_i | cmo_fw | zero_i | invalidate_i;
+    wire idle_cmo_ok = ~clean_all_i & wb_empty &
+                       (cmo_fw ? (~(match1 & dty_1) & ~(match0 & dty_0))
+                               : (~zero_i & invalidate_i));
+    wire idle_hit_local = ~cmo_fw & ~zero_i & ~invalidate_i & comp_mode & (match0 | match1);
+
+    reg non_idle_to_idle;
+    always @(*) begin
+        case (cs)
+            WM, RM, CL_SCAN, CL_WM, CL_WMEND: non_idle_to_idle = 1'b0;
+            WMEND:   non_idle_to_idle = wm_complete & (wb_cnt == 4'd1) & ((hold_wb | hold_flush) | ~wm_success);
+            RMEND:   non_idle_to_idle = rm_complete & ~rm_success;
+            CL_DONE: non_idle_to_idle = wb_empty;
+            DRAIN:   non_idle_to_idle = wb_empty;
+            default: non_idle_to_idle = 1'b1;
+        endcase
+    end
+
+    wire ns_is_idle_direct   = cs_is_idle ? (idle_cmo_ok | (~cmo_any & (~comp_mode | match0 | match1))) : non_idle_to_idle;
+    wire ns_is_cl_direct     = (cs_is_idle & clean_all_i) |
+                               ((cs == CL_SCAN) & ((walk_dty0 | walk_dty1) | (walk_idx != 9'd511))) |
+                               (cs == CL_WM) | (cs == CL_WMEND);
+    wire ns_is_recomp_direct = (cs == RMEND) & rm_complete & rm_success;
+
+    wire non_idle_data_vld = ((cs == WMEND) & wm_complete & (wb_cnt == 4'd1) & wm_success & (hold_wb | hold_flush)) |
+                             ((cs == DRAIN) & wb_empty) | (cs == ZFILL) | cs_is_recomp;
+    wire data_vld = cs_is_idle ? (idle_cmo_ok | idle_hit_local) : non_idle_data_vld;
+    wire do_lru   = (cs_is_idle & idle_hit_local) | (cs == ZFILL) | cs_is_recomp;
+
     always@(posedge clk or negedge rst_n)begin //state update
         if(!rst_n) begin
             cs           <= IDLE;
@@ -258,9 +287,9 @@ module dcache_pro(
             cs_is_recomp <= 1'b0;
         end else begin
             cs           <= ns;
-            cs_is_idle   <= (ns == IDLE);
-            cs_is_cl     <= (ns == CL_SCAN) || (ns == CL_WM) || (ns == CL_WMEND);
-            cs_is_recomp <= (ns == RECOMP);
+            cs_is_idle   <= ns_is_idle_direct;
+            cs_is_cl     <= ns_is_cl_direct;
+            cs_is_recomp <= ns_is_recomp_direct;
         end
     end
 
@@ -341,8 +370,6 @@ module dcache_pro(
 	end
 
     always@(*)begin
-		data_vld = 0;
-        do_lru = 0;
         vld_i = 0;
         wr_vld = 2'b00;
         dty_i = 0;
@@ -352,22 +379,18 @@ module dcache_pro(
 		case(cs)
 			IDLE :  if(flush_i | writeback_i)begin
 						wr_vld = flush_i ? {match1& ~dty_1,match0& ~dty_0} : 2'b00;
-						data_vld = ns == IDLE;
 					end
 					else if(zero_i) begin
 						// Zero-fill executes in ZFILL on the next cycle to keep mem_wr off the tag-match path.
 					end
 					else if(invalidate_i) begin
                         wr_vld = {match1,match0};
-						data_vld = ns == IDLE;
 					end
 					// else if(writeback_i) begin
 						// ns = (match1 & dty_1 | match0 & dty_0) ? WM : IDLE;
 					// end
 					else if(hit)begin
-						do_lru = 1;
 						dty_i = cpu_req_wr;
-						data_vld = 1;
 					end
 			// posted: the victim's data is with the bridge now, so it is clean
 			WM :    if(wm_rdy & wb_ok & posted)
@@ -376,11 +399,9 @@ module dcache_pro(
 						wr_dty_non_idle = (hold_wb | hold_flush) ? {hold_match1, hold_match0} : {lru, ~lru};//lru ? 2'b10 : 2'b01;
 						wr_vld = {hold_match1 & hold_flush, hold_match0 & hold_flush};
 						//dty_i = 0;
-						data_vld = ns == IDLE;
 					end
 				    else if(wm_complete & (wb_cnt == 1) & ~wm_success)
 				        {exception_saf,exception_laf} = {hold_cpu_wr,~hold_cpu_wr};
-			DRAIN : data_vld = (wb_cnt == 0);
 			RMEND : if(rm_complete & rm_success)begin
 					    mem_wr = {lru, ~lru};//lru ? 2'b10 : 2'b01;
 						wr_dty_non_idle = mem_wr;
@@ -399,15 +420,11 @@ module dcache_pro(
 						vld_i  = 1;
 						wr_dty_non_idle = mem_wr;
 						dty_i  = 1;
-						do_lru = 1;
-						data_vld = 1;
 					end
 			RECOMP: begin
                         //cpu_wr = {(hold_tag_i == tag_1) & hold_cpu_wr, (hold_tag_i == tag_0) & hold_cpu_wr};
-                        do_lru = 1;
                         dty_i  = hold_cpu_wr;
                         wr_dty_non_idle = {recomp_wr1, recomp_wr0};
-						data_vld = 1;
 			        end            
 		endcase
 	end

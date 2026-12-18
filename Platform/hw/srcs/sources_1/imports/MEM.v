@@ -265,7 +265,7 @@ assign mem_confirmed_hit_o = dispatch_is_fast & dcache_hit_i;
 // reg_mem_mask_i/reg_mem_rd_i/reg_mem_wr_i are already held steady by
 // EX_MEM_Reg for the whole window, so no separate latch is needed here the
 // way the old mem_fast_addr_p/mem_fast_mask_p family required.
-(* max_fanout = 32 *) reg mem_fast_hold_r;
+(* max_fanout = 12 *) reg mem_fast_hold_r;
 always @(posedge clk_i or negedge rst_i) begin
     if (~rst_i)
         mem_fast_hold_r <= 1'b0;

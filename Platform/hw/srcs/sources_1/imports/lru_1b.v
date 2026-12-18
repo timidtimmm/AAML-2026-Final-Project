@@ -26,17 +26,36 @@ module lru_1b(
     input [8:0]index,
     output lru
 );
-    wire lru_i = (lru ? 0: 1);
-    
-    DistributedRAM #(
-        .DATA_WIDTH(1),
-        .ADDR_WIDTH(9)
-    ) lru_arr (
-        .a(index),
-        .d(lru_i),
-        .clk(clk),
-        .we(hit),
-        .spo(lru)
-    );
-    
+    (* ram_style = "distributed" *)
+    reg ram [0:511];
+
+    reg       wr_en_r;
+    reg [8:0] wr_idx_r;
+    reg       wr_val_r;
+
+    integer i;
+    initial begin
+        for (i = 0; i < 512; i = i + 1) begin
+            ram[i] = 1'b0;
+        end
+        wr_en_r  = 1'b0;
+        wr_idx_r = 9'd0;
+        wr_val_r = 1'b0;
+    end
+
+    wire ram_rd = ram[index];
+    assign lru  = (wr_en_r && (wr_idx_r == index)) ? wr_val_r : ram_rd;
+
+    // Keep RAM write in its own always block so Vivado infers SDP distributed RAM.
+    always @(posedge clk) begin
+        if (wr_en_r) begin
+            ram[wr_idx_r] <= wr_val_r;
+        end
+    end
+
+    always @(posedge clk) begin
+        wr_en_r  <= hit;
+        wr_idx_r <= index;
+        wr_val_r <= ~lru;
+    end
 endmodule
