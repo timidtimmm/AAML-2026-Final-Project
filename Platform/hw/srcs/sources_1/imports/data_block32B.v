@@ -22,7 +22,10 @@
 
 module data_block32B(
     input clk,
-    input cpu_wr,
+    input idle_wr_en,
+    input recomp_wr,
+    input vld_o,
+    input tag_eq,
     input mem_wr,
     input [3:0]mask,
     input [8:0]index,
@@ -35,35 +38,24 @@ module data_block32B(
     );
     
     // parameter definition //
-    wire [7:0] word_ena = (1 << word_offset);
+    wire [7:0] word_ena = (8'd1 << word_offset);
     wire [31:0] word_o [0:7];
-    reg  [3:0] wea [0:7];
-    reg [31:0] data_i[0:7];
-    
-    // Keep BRAM write data muxed solely by registered data_sel_mem so tag match does not drive DIADI/DIBDI.
-    integer i;
-    always @(*) begin
-        for (i = 0; i < 8; i = i + 1) begin
-            if (mem_wr)
-                wea[i] = 4'hf;
-            else if (cpu_wr & word_ena[i])
-                wea[i] = mask;
-            else
-                wea[i] = 4'b0000;
-            data_i[i] = data_sel_mem ? mem_data_i[i*32 + 31 -: 32] : cpu_data_i;
-        end
-    end
 
+    // Keep tag_eq and BRAM write data selection decoupled for shallow write-enable LUTs.
     genvar j;
     generate
         for (j = 0; j < 8; j = j + 1) begin : ram_bank
+            wire [3:0] non_tag_we  = mem_wr ? 4'hf : ((recomp_wr && word_ena[j]) ? mask : 4'b0000);
+            wire [3:0] idle_we_pre = (idle_wr_en && word_ena[j]) ? mask : 4'b0000;
+            wire [3:0] bank_we     = non_tag_we | (idle_we_pre & {4{vld_o & tag_eq}});
+            wire [31:0] bank_din   = data_sel_mem ? mem_data_i[j*32 + 31 -: 32] : cpu_data_i;
             SDPBRAMD #(
                 .ADDR_WIDTH(9)
             ) b (
                 .clk(clk), 
-                .we(wea[j]), 
+                .we(bank_we), 
                 .waddr(index), 
-                .din(data_i[j]), 
+                .din(bank_din), 
                 .raddr(index), 
                 .dout(word_o[j])
             );

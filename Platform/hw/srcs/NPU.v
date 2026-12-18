@@ -697,11 +697,12 @@ module NPU (
 
     // pass A pipeline: 1 issue -> 2 data (1..4 byte max / 1..2 byte d) -> 3 accT LUT -> 4 accumulate -> 5 write sum_mem
     reg        sav1, sav2, sav3, sav4, sav5;   // stages 3..5 only carry sum phase elements
+    reg        sa_mx_wr;                       // registered max_mem write enable
     reg        sap1, sap2;                     // phase (0 = max, 1 = sum)
     reg        saf1, saf2, saf3, saf4;         // first beat of this phase
     reg        sal1, sal2, sal3, sal4, sal5;   // last beat of this phase
     reg        sad1, sad2, sad3, sad4;         // sum phase dual-element flag
-    reg [2:0]  sac1, sac2;                     // max phase byte count (1..4)
+    reg [3:0]  sa_be1, sa_be2;                 // max phase active byte mask
     reg [1:0]  sas1, sas2;                     // first byte offset in word
     reg [9:0]  sar1, sar2, sar3, sar4, sar5;   // row index
     reg signed [7:0] sm_mx;
@@ -744,11 +745,13 @@ module NPU (
 
     wire signed [7:0] sm_b0  = xr2[{sas2, 3'b000} +: 8];
     wire signed [7:0] sm_b1  = xr2[{(sas2 + 2'd1), 3'b000} +: 8];
-    wire signed [7:0] sm_b2  = xr2[{(sas2 + 2'd2), 3'b000} +: 8];
-    wire signed [7:0] sm_b3  = xr2[{(sas2 + 2'd3), 3'b000} +: 8];
-    wire signed [7:0] mx_01  = (sac2 >= 3'd2 && sm_b1 > sm_b0) ? sm_b1 : sm_b0;
-    wire signed [7:0] mx_23  = (sac2 >= 3'd4 && sm_b3 > sm_b2) ? sm_b3 : sm_b2;
-    wire signed [7:0] mx_w   = (sac2 >= 3'd3 && mx_23 > mx_01) ? mx_23 : mx_01;
+    wire signed [7:0] sm_m0  = sa_be2[0] ? $signed(xr2[7:0])   : 8'sh80;
+    wire signed [7:0] sm_m1  = sa_be2[1] ? $signed(xr2[15:8])  : 8'sh80;
+    wire signed [7:0] sm_m2  = sa_be2[2] ? $signed(xr2[23:16]) : 8'sh80;
+    wire signed [7:0] sm_m3  = sa_be2[3] ? $signed(xr2[31:24]) : 8'sh80;
+    wire signed [7:0] mx_01  = (sm_m1 > sm_m0) ? sm_m1 : sm_m0;
+    wire signed [7:0] mx_23  = (sm_m3 > sm_m2) ? sm_m3 : sm_m2;
+    wire signed [7:0] mx_w   = (mx_23 > mx_01) ? mx_23 : mx_01;
     wire signed [7:0] mx_new = (saf2 || mx_w > sm_mx) ? mx_w : sm_mx;
     wire signed [7:0] sb_b   = xr2[{sbj2, 3'b000} +: 8];
 
@@ -763,13 +766,13 @@ module NPU (
         sum_q <= sum_mem[sm_rd_r[9:0]];
 
         // ---- pass A ----
-        sap2 <= sap1;  saf2 <= saf1;  sal2 <= sal1;  sas2 <= sas1;  sar2 <= sar1;  sac2 <= sac1;  sad2 <= sad1;
+        sap2 <= sap1;  saf2 <= saf1;  sal2 <= sal1;  sas2 <= sas1;  sar2 <= sar1;  sa_be2 <= sa_be1;  sad2 <= sad1;
         saf3 <= saf2;  sal3 <= sal2;  sar3 <= sar2;  sad3 <= sad2;
         saf4 <= saf3;  sal4 <= sal3;  sar4 <= sar3;  sad4 <= sad3;
         sal5 <= sal4;  sar5 <= sar4;
         // 2: max or d = max - x (up to 2 elements in sum phase)
         if (sav2 && !sap2) sm_mx <= mx_new;
-        if (sav2 && !sap2 && sal2) max_mem[sar2] <= mx_new;
+        if (sa_mx_wr) max_mem[sar3] <= sm_mx;
         sa_d  <= sm_mx - sm_b0;
         sa_d1 <= sm_mx - sm_b1;
         // 3, 4: lookup and accumulate
@@ -955,8 +958,9 @@ module NPU (
             sm_ba <= 17'd0;  sm_rs <= 17'd0;  sm_c <= 9'd0;  sm_r <= 11'd0;  sm_ph <= 1'b0;
             sm_done <= 11'd0;  sm_rd_r <= 11'd0;
             sav1 <= 1'b0; sav2 <= 1'b0; sav3 <= 1'b0; sav4 <= 1'b0; sav5 <= 1'b0;
+            sa_mx_wr <= 1'b0;
             sap1 <= 1'b0; saf1 <= 1'b0; sal1 <= 1'b0; sas1 <= 2'd0; sar1 <= 10'd0;
-            sad1 <= 1'b0; sac1 <= 3'd1;
+            sad1 <= 1'b0; sa_be1 <= 4'b0000;
             sbv1 <= 1'b0; sbv2 <= 1'b0; sbv3 <= 1'b0; sbv4 <= 1'b0; sbv5 <= 1'b0; sbv6 <= 1'b0; sbv7 <= 1'b0;
             sbj1 <= 2'd0; sbl1 <= 1'b0;
             for (qi = 0; qi < LANES; qi = qi + 1) chan[qi] <= 32'sd0;
@@ -1132,6 +1136,7 @@ module NPU (
             // ===== SMX: pipeline valid bits and pass A / pass B issue =====
             sav1 <= sa_go;
             sav2 <= sav1;  sav3 <= sav2 && sap2;  sav4 <= sav3;  sav5 <= sav4;
+            sa_mx_wr <= sav2 && !sap2 && sal2;
             sbv1 <= sb_go;
             sbv2 <= sbv1;  sbv3 <= sbv2;  sbv4 <= sbv3;  sbv5 <= sbv4;  sbv6 <= sbv5;  sbv7 <= sbv6;
             if (sav5 && sal5) sm_done <= sm_done + 1'b1;
@@ -1141,7 +1146,10 @@ module NPU (
                 sal1 <= sa_last;
                 sas1 <= sm_ba[1:0];
                 sar1 <= sm_r[9:0];
-                sac1 <= sa_mstep;
+                sa_be1[0] <= (sm_ba[1:0] == 2'd0);
+                sa_be1[1] <= (sm_ba[1:0] <= 2'd1) && ({1'b0, sm_ba[1:0]} + sa_mstep > 3'd1);
+                sa_be1[2] <= (sm_ba[1:0] <= 2'd2) && ({1'b0, sm_ba[1:0]} + sa_mstep > 3'd2);
+                sa_be1[3] <= ({1'b0, sm_ba[1:0]} + sa_mstep == 3'd4);
                 sad1 <= sm_ph && sa_sdual;
                 if (sa_last) begin
                     sm_c <= 9'd0;
@@ -1353,7 +1361,7 @@ module NPU (
                 S_VDRAIN: begin
                     if (!v_active && !(vv1 | vv2 | vv3 | vv4 | vv5 | vv6 | vv7 | vv8 | vv9 | vv10 | (|lnv) |
                           qv1 | qv2 | qv3 | qv4 | qv5 | qv6 |
-                          sav1 | sav2 | sav3 | sav4 | sav5 |
+                          sav1 | sav2 | sav3 | sav4 | sav5 | sa_mx_wr |
                           sbv1 | sbv2 | sbv3 | sbv4 | sbv5 | sbv6 | sbv7)) state <= S_DONE;
                 end
 
