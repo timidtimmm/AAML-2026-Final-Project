@@ -29,27 +29,37 @@ module DSP_Multiplier (
     wire signed [32:0] a = {unsigned_a ? 1'b0 : multiplicand[31], multiplicand};
     wire signed [32:0] b = {unsigned_b ? 1'b0 : multiplier[31],   multiplier};
 
-    // dsp_p IS the EX/MEM pipeline register for multiplies.
-    //
-    // The multiply array now sits in the EX cycle, between the forwarding
-    // muxes and this register, instead of after it. That is what lets Exec.v
-    // report done at start: the product is guaranteed to be in dsp_p on the
-    // next cycle, where Backend_top.v's MEM slot picks it up. Vivado absorbs
-    // this into the DSP48's own P register, so it costs no fabric flops.
+    // Stage 1: register sign/zero-extended operands to decouple EX forwarding
+    // from the 33x33 DSP48 cascade.
+    reg signed [32:0] a_r, b_r;
+    reg               high_r;
+    reg               mul_v1;
+
+    // Stage 2: 33x33 multiply into DSP48 P register.
     (* use_dsp = "yes" *) reg signed [65:0] dsp_p;
     reg high;
 
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
+            a_r      <= 33'sd0;
+            b_r      <= 33'sd0;
+            high_r   <= 1'b0;
+            mul_v1   <= 1'b0;
             dsp_p    <= 66'sd0;
             high     <= 1'b0;
             MUL_done <= 1'b0;
-        end else if (start) begin
-            dsp_p    <= a * b;
-            high     <= (MUL_DIV_ctrl != MUL);
-            MUL_done <= 1'b1;
         end else begin
-            MUL_done <= 1'b0;
+            mul_v1 <= start;
+            if (start) begin
+                a_r    <= a;
+                b_r    <= b;
+                high_r <= (MUL_DIV_ctrl != MUL);
+            end
+            MUL_done <= mul_v1;
+            if (mul_v1) begin
+                dsp_p <= a_r * b_r;
+                high  <= high_r;
+            end
         end
     end
 

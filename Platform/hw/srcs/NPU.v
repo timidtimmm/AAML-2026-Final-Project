@@ -324,7 +324,7 @@ module NPU (
     reg               q_active;
     reg [8:0]         q_rows, q_m;
     reg [2:0]         q_groups, q_g;
-    reg               qv1, qv2, qv3, qv4, qv5, qv6;
+    reg               qv1, qv2, qv3, qv4, qv5, qv6, qv7;
     reg [1:0]         qg1;
     reg signed [31:0] qsum [0:3];
     reg signed [31:0] qa [0:3];   // qsum << left
@@ -402,8 +402,8 @@ module NPU (
     wire       a_ldg  = ld_busy && to_X && !to_B;
     wire       v_go   = v_active && (v_nof || (vf_cnt < (v_ln ? 6'd22 : 6'd24))) &&
                         (!a_ldg || ({1'b0, run_xa} + 17'd2 <= {1'b0, x_widx}));
-    // QSTART: 7 cycles in flight -> issue only below 25 entries (24 + 7 <= 31 < 32)
-    wire       q_go   = q_active && (vf_cnt < 6'd25);
+    // QSTART: 8 cycles in flight -> issue only below 24 entries (23 + 8 <= 31 < 32)
+    wire       q_go   = q_active && (vf_cnt < 6'd24);
 
     // 列總和：每 R 個結果（int8）加成一列，存進 rsum_mem（給 MEAN 用，省掉再讀一次輸出）
     reg [16:0] v_rlen;                  // R（0 = 不算）
@@ -501,7 +501,7 @@ module NPU (
     wire signed [31:0] v_o      = (v_o_raw < q_min) ? q_min : ((v_o_raw > q_max) ? q_max : v_o_raw);
     wire signed [31:0] v_o1_raw = vr_1 + q_off;
     wire signed [31:0] v_o1     = (v_o1_raw < q_min) ? q_min : ((v_o1_raw > q_max) ? q_max : v_o1_raw);
-    wire       q_push = qv6;
+    wire       q_push = qv7;
     wire       s_push;            // SMX pass B
     wire [31:0] s_word;
     wire       v_wdone = vv9 && (vd9_p ? (vj9 == 2'd2) : (vj9 == 2'd3));
@@ -519,8 +519,8 @@ module NPU (
     wire       wb_pop   = (wb_state == WB_AW && M_AXI_AWVALID && M_AXI_AWREADY) ||
                           (wb_state == WB_W  && M_AXI_WVALID  && M_AXI_WREADY && !M_AXI_WLAST);
     wire       v_pop    = (((state == S_VPOP) || v_rd_now) && (vf_cnt != 6'd0)) || wb_pop;
-    // QSTART 最後一級：+ out_off、clamp、打包 4 個
-    reg [31:0] q_word;
+    // QSTART 最後一級：+ out_off、clamp、打包 4 個（再打一拍進 vfifo，切斷 19 級組合路徑）
+    reg [31:0] q_word, q_word_r;
     integer qk;
     always @(*) begin
         q_word = 32'd0;
@@ -532,7 +532,8 @@ module NPU (
             q_word[qk*8 +: 8] = o[7:0];
         end
     end
-    always @(posedge clk) if (v_push) vfifo[vf_wr] <= q_push ? q_word : s_push ? s_word : v_word_out;
+    always @(posedge clk) q_word_r <= q_word;
+    always @(posedge clk) if (v_push) vfifo[vf_wr] <= q_push ? q_word_r : s_push ? s_word : v_word_out;
     // B_mem write: loader (LOAD_X rs2[31]) or VEC results in keep mode; address / data / enable are registered first
     reg        bw_en;
     reg [13:0] bw_addr;
@@ -982,7 +983,7 @@ module NPU (
             drain_cnt <= 4'd0;
             rc_m <= 9'd0;  rc_lane <= 4'd0;
             q_active <= 1'b0;  q_rows <= 9'd0;  q_m <= 9'd0;  q_groups <= 3'd0;  q_g <= 3'd0;
-            qv1 <= 1'b0;  qv2 <= 1'b0;  qv3 <= 1'b0;  qv4 <= 1'b0;  qv5 <= 1'b0;  qv6 <= 1'b0;  qg1 <= 2'd0;
+            qv1 <= 1'b0;  qv2 <= 1'b0;  qv3 <= 1'b0;  qv4 <= 1'b0;  qv5 <= 1'b0;  qv6 <= 1'b0;  qv7 <= 1'b0;  qg1 <= 2'd0;
             q_mult <= 32'sd0;  q_left <= 5'd0;  q_right <= 5'd0;
             q_off <= 32'sd0;  q_min <= -32'sd128;  q_max <= 32'sd127;  row_en <= 1'b0;
             sa_active <= 1'b0;  sb_active <= 1'b0;  sm_pad4 <= 1'b0;  sm_L <= 9'd1;  sm_rows <= 11'd0;
@@ -1068,7 +1069,7 @@ module NPU (
                 end
             end
             qv1 <= q_go;  qg1 <= q_g[1:0];
-            qv2 <= qv1;  qv3 <= qv2;  qv4 <= qv3;  qv5 <= qv4;  qv6 <= qv5;
+            qv2 <= qv1;  qv3 <= qv2;  qv4 <= qv3;  qv5 <= qv4;  qv6 <= qv5;  qv7 <= qv6;
             // 2a: sum C + chan + row; 2b: shift left (split to ease BRAM-to-shift timing).
             for (qi = 0; qi < 4; qi = qi + 1)
                 qsum[qi] <= $signed(c_rd[{qg1, qi[1:0]}]) + chan[{qg1, qi[1:0]}] +
@@ -1476,7 +1477,7 @@ module NPU (
                 S_VDRAIN: begin
                     if (!v_active && !q_active && !sb_active && !wb_busy &&
                           !(vv1 | vv2 | vv3 | vv4 | vv5 | vv6 | vv7 | vv8 | vv9 | vv10 | (|lnv) |
-                            qv1 | qv2 | qv3 | qv4 | qv5 | qv6 |
+                            qv1 | qv2 | qv3 | qv4 | qv5 | qv6 | qv7 |
                             sav1 | sav2 | sav3 | sav4 | sav5 | sa_mx_wr |
                             sbv1 | sbv2 | sbv3 | sbv4 | sbv5 | sbv6 | sbv7)) begin
                         wb_en <= 1'b0;
