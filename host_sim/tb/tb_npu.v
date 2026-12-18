@@ -99,7 +99,7 @@ module tb_npu;
                 if ((awaddr[11:0] + (awlen + 1) * 4) > 4096) begin $display("ERROR: write burst crosses 4KB"); errors = errors + 1; end
                 aw_q_addr[aw_n] = awaddr;  aw_q_len[aw_n] = awlen + 1;  aw_n = aw_n + 1;
                 outst = outst + 1;  if (outst > max_outst) max_outst = outst;
-                if (outst > 2) begin $display("ERROR: more than 2 writes outstanding"); errors = errors + 1; end
+                if (outst > 4) begin $display("ERROR: more than 4 writes outstanding"); errors = errors + 1; end
             end
             awready <= (aw_n < 4) && ($random % 3 != 0);
             // W：寫最舊的 AW
@@ -334,13 +334,13 @@ module tb_npu;
                                    N = 1 + ($random & 32'h7fffffff) % 70; end
                 endcase
                 if (at % 2 == 0) N = ((N + 3) / 4) * 4;   // 偶數的測試：N 是 4 的倍數，結果用 WB 寫回
-                use_wb = 0;   // WB 已移除
                 K = Kw * 4;
                 ones = (at % 3) != 1;
                 xa = 4096;
                 wa = xa + M * K + 256;
-                oa = 196608;   // WB 的輸出（M * N ≤ 130 * 128 < 64 KB）
+                oa = (at == 2) ? (196608 + 992) : 196608;   // test unaligned-to-1KB boundary at at=2
                 if (wa + N * K >= MEMB) begin N = (MEMB - wa) / K - 1; end
+                use_wb = (at % 2 == 0) && (N % 4 == 0);
                 pmode = (at >= 4) ? (at % 4) : 0;
                 for (s = 0; s < M * K; s = s + 1) mem[xa + s] = pat(pmode, 0);
                 for (s = 0; s < N * K; s = s + 1) mem[wa + s] = pat(pmode, 1);
@@ -401,14 +401,12 @@ module tb_npu;
                     end
                     if (use_wb) begin
                         wr_ok = 1;
-                        npu_op(6, 32'h6000, oa + tt * 16, r);           // base
-                        npu_op(6, 32'h6001, N, r);                      // stride
-                        npu_op(6, 32'h6002, lanes2 / 4, r);             // G
-                        npu_op(6, 32'h6003, M, r);                      // rows
-                        npu_op(6, 32'h6004, 4'hf, r);
-                        npu_op(6, 32'h6005, 0, r);                      // start
+                        npu_op(6, 32'hA000, oa + tt * 16, r);           // addr
+                        npu_op(6, 32'hA001, N, r);                      // stride
+                        npu_op(6, 32'hA002, (lanes2 + 3) / 4, r);       // row_words
+                        npu_op(6, 32'hA003, M, r);                      // rows
                         npu_op(5, M | (bk << 9), (lanes2 + 3) / 4, r);  // QSTART
-                        npu_op(7, 3, 0, r);                             // WAIT
+                        npu_op(7, 2, 0, r);                             // STOP (waits for QSTART + WB)
                         wr_ok = 0;
                         for (m = 0; m < M; m = m + 1)
                             for (j = 0; j < lanes2; j = j + 1) begin
@@ -493,18 +491,18 @@ module tb_npu;
                 npu_op(1, aa, (Pa + 3) / 4, r);                 // A → X_mem
                 npu_op(1, bb, ((Pb + 3) / 4) | 32'h80000000, r);  // B → B_mem
                 nw = (n + 3) / 4;
-                vwb = 0;   // WB 已移除
+                vwb = (n % 4 == 0) && (vt % 2 == 1);
                 ob = 163840;
+                npu_op(6, 32'h5006, 0, r);
+                npu_op(6, 32'h5007, n, r);
                 if (vwb) begin
-                    mem[ob + n] = 8'h5a;  mem[ob + n + 1] = 8'h5a;  mem[ob + n + 2] = 8'h5a;   // 後面不能被寫到
+                    mem[ob + n] = 8'h5a;  mem[ob + n + 1] = 8'h5a;  mem[ob + n + 2] = 8'h5a;  mem[ob + n + 3] = 8'h5a;
                     wr_ok = 1;
-                    npu_op(6, 32'h6000, ob, r);  npu_op(6, 32'h6001, 0, r);
-                    npu_op(6, 32'h6002, nw, r);  npu_op(6, 32'h6003, 1, r);
-                    npu_op(6, 32'h6004, (n % 4 == 0) ? 4'hf : ((1 << (n % 4)) - 1), r);
-                    npu_op(6, 32'h6005, 0, r);
+                    npu_op(6, 32'hA000, ob, r);  npu_op(6, 32'hA001, 0, r);
+                    npu_op(6, 32'hA002, nw, r);  npu_op(6, 32'hA003, 1, r);
                 end
                 npu_op(7, 0, 0, r);                             // START
-                if (vwb) begin npu_op(7, 3, 0, r); wr_ok = 0; end   // WAIT
+                if (vwb) begin npu_op(7, 2, 0, r); wr_ok = 0; end   // STOP (waits for VEC + WB)
                 for (e = 0; e < n; e = e + 1) begin
                     if (vwb) r[(e%4)*8 +: 8] = mem[ob + e];
                     else if (e % 4 == 0) begin
@@ -658,13 +656,21 @@ module tb_npu;
                 npu_op(6, 32'h2000, q_mult, r);  npu_op(6, 32'h2001, q_shift, r);  npu_op(6, 32'h2002, q_off, r);
                 npu_op(6, 32'h5000, 4, r);
                 npu_op(6, 32'h5001, 1, r);  npu_op(6, 32'h5002, C, r);  npu_op(6, 32'h5003, 1, r);  npu_op(6, 32'h5004, n, r);
-                npu_op(6, 32'h5005, 0, r);  npu_op(6, 32'h5006, 0, r);
+                npu_op(6, 32'h5005, 0, r);  npu_op(6, 32'h5006, 0, r);  npu_op(6, 32'h5007, n, r);
                 npu_op(1, bb, (n / 4) | 32'h80000000, r);
                 npu_op(1, aa, (C / 4) | 32'h40000000, r);
+                if (lt % 2 == 1) begin
+                    wr_ok = 1;
+                    npu_op(6, 32'hA000, 163840, r);
+                    npu_op(6, 32'hA001, 0, r);
+                    npu_op(6, 32'hA002, n / 4, r);
+                    npu_op(6, 32'hA003, 1, r);
+                end
                 npu_op(7, 0, 0, r);
+                if (lt % 2 == 1) begin npu_op(7, 2, 0, r); wr_ok = 0; end
                 for (e = 0; e < n; e = e + 1) begin
-                    if (e % 4 == 0) begin
-                        if (lt % 2) repeat ($random & 63) @(negedge clk);    // slow reads (the FIFO fills up)
+                    if (lt % 2 == 1) r[(e%4)*8 +: 8] = mem[163840 + e];
+                    else if (e % 4 == 0) begin
                         npu_op(7, 1, 0, r);
                     end
                     c = e % C;  rr = e / C;
@@ -704,13 +710,14 @@ module tb_npu;
             reg [63:0] p;
             reg [31:0] h, msk, rres, o, expo;
             schk = 0;
-            for (st = 0; st < 10; st = st + 1) begin
+            for (st = 0; st < 11; st = st + 1) begin
                 case (st)
                     0: begin L = 125; R = 8;    end   // 一個 head 的幾列
                     1: begin L = 1;   R = 5;    end
                     2: begin L = 511; R = 2;    end
                     3: begin L = 125; R = 1024; end   // 整個 attention 張量（8 head × 125 列）
                     4: begin L = 7;   R = 3;    end
+                    10: begin L = 125; R = 8;   end   // sm_pad4 = 1 test (Kp = 128)
                     default: begin L = 1 + ($random & 32'h7fffffff) % 200; R = 1 + ($random & 32'h7fffffff) % 60; end
                 endcase
                 n = L * R;
@@ -753,21 +760,66 @@ module tb_npu;
                     exv[rr] = 20 + ($random & 32'h7fffffff) % 12;
                     npu_op(0, 32'h30000000 | (exv[rr] << 16) | rr, scv[rr], r);   // SET_ROW
                 end
-                if (0) begin   // WB 已移除
-                    mem[133120 + n] = 8'h5a;
+                if (st == 10 || ((n % 4 == 0) && (st % 2 == 0))) begin : smx_wb_blk
+                    integer sw_words, rkp, col;
+                    rkp = (st == 10) ? ((L + 3) & ~3) : 0;
+                    sw_words = (st == 10) ? (R * (rkp / 4)) : (n / 4);
+                    mem[133120 + sw_words * 4] = 8'h5a;
                     wr_ok = 1;
-                    npu_op(6, 32'h6000, 133120, r);  npu_op(6, 32'h6001, 0, r);
-                    npu_op(6, 32'h6002, (n + 3) / 4, r);  npu_op(6, 32'h6003, 1, r);
-                    npu_op(6, 32'h6004, (n % 4 == 0) ? 4'hf : ((1 << (n % 4)) - 1), r);
-                    npu_op(6, 32'h6005, 0, r);
-                end
-                npu_op(0, 32'h40000000, 0, r);                      // START_B
-                if (0) begin npu_op(7, 3, 0, r); wr_ok = 0; end
-                for (e = 0; e < n; e = e + 1) begin
-                    if (0) r[(e%4)*8 +: 8] = mem[133120 + e];
-                    else if (e % 4 == 0) begin
-                        npu_op(7, 1, 0, r);
+                    npu_op(6, 32'hA000, 133120, r);  npu_op(6, 32'hA001, 0, r);
+                    npu_op(6, 32'hA002, sw_words, r);  npu_op(6, 32'hA003, 1, r);
+                    npu_op(0, (st == 10) ? 32'h40000001 : 32'h40000000, 0, r);   // START_B
+                    npu_op(7, 2, 0, r);                                          // STOP
+                    wr_ok = 0;
+                    if (st == 10) begin
+                        for (rr = 0; rr < R; rr = rr + 1) begin
+                            for (c = 0; c < rkp; c = c + 1) begin
+                                schk = schk + 1;
+                                if (c < L) begin
+                                    xv = mem[xa2 + rr * L + c];
+                                    mxr = mxv[rr];
+                                    expo = expT[(mxr - xv) & 8'hff];
+                                    p = expo * scv[rr] + 64'd1073741824;
+                                    h = p[62:31];
+                                    msk = (32'd1 << exv[rr]) - 1;
+                                    rres = (h >> exv[rr]) + (((h & msk) > (msk >> 1)) ? 1 : 0);
+                                    o = rres - 128;
+                                    if ($signed(o) > 127) o = 127;
+                                end else o = 0;
+                                if (mem[133120 + rr * rkp + c] !== o[7:0]) begin
+                                    if (errors < 10) $display("ERROR SMX pad4 r=%0d c=%0d got %0d exp %0d",
+                                                              rr, c, $signed(mem[133120 + rr * rkp + c]), $signed(o[7:0]));
+                                    errors = errors + 1;
+                                end
+                            end
+                        end
+                    end else begin
+                        for (e = 0; e < n; e = e + 1) begin
+                            rr = e / L;
+                            xv = mem[xa2 + e];
+                            mxr = mxv[rr];
+                            expo = expT[(mxr - xv) & 8'hff];
+                            p = expo * scv[rr] + 64'd1073741824;
+                            h = p[62:31];
+                            msk = (32'd1 << exv[rr]) - 1;
+                            rres = (h >> exv[rr]) + (((h & msk) > (msk >> 1)) ? 1 : 0);
+                            o = rres - 128;
+                            if ($signed(o) > 127) o = 127;
+                            schk = schk + 1;
+                            if (mem[133120 + e] !== o[7:0]) begin
+                                if (errors < 10) $display("ERROR SMX WB st=%0d e=%0d got %0d exp %0d", st, e,
+                                                          $signed(mem[133120 + e]), $signed(o[7:0]));
+                                errors = errors + 1;
+                            end
+                        end
                     end
+                    if (mem[133120 + sw_words * 4] !== 8'h5a) begin
+                        $display("ERROR SMX WB wrote past end st=%0d", st); errors = errors + 1;
+                    end
+                end else begin
+                npu_op(0, 32'h40000000, 0, r);                      // START_B
+                for (e = 0; e < n; e = e + 1) begin
+                    if (e % 4 == 0) npu_op(7, 1, 0, r);
                     rr = e / L;
                     xv = mem[xa2 + e];
                     mxr = mxv[rr];
@@ -785,10 +837,8 @@ module tb_npu;
                         errors = errors + 1;
                     end
                 end
-                if (0 && mem[133120 + n] !== 8'h5a && (n % 4 != 0)) begin
-                    $display("ERROR SMX WB wrote past the end");  errors = errors + 1;
-                end
                 npu_op(7, 2, 0, r);                                 // STOP
+                end
                 $display("smx test %0d: L=%0d rows=%0d valid_d=%0d errors=%0d", st, L, R, dd, errors);
             end
             $display("SMX values checked: %0d", schk);

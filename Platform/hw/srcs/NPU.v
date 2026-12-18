@@ -135,8 +135,25 @@ module NPU (
     input M_AXI_RVALID,
     output M_AXI_RREADY
 );
-    // ---- AXI 固定值：NPU 只讀不寫，AW / W 永遠不發 ----
-    assign M_AXI_AWLEN   = 8'h00;
+    // ---- AXI4 Writeback parameters & fixed signals ----
+    localparam WB_IDLE = 2'd0, WB_AW = 2'd1, WB_W = 2'd2;
+    reg [1:0]  wb_state;
+    reg        wb_en, wb_active;
+    reg [31:0] wb_addr, wb_cur_addr, wb_row_base;
+    reg [15:0] wb_stride;
+    reg [16:0] wb_row_words, wb_rleft;
+    reg [9:0]  wb_rows, wb_rows_left;
+    reg [4:0]  wb_beats, wb_bleft;
+    reg [2:0]  wb_ost;
+
+    wire       wb_busy     = wb_active || (wb_state != WB_IDLE) || (wb_ost != 3'd0);
+    wire [8:0] wb_to_1k    = 9'd256 - {1'b0, wb_cur_addr[9:2]};
+    wire [4:0] wb_cap_1k   = (wb_to_1k > 9'd16) ? 5'd16 : wb_to_1k[4:0];
+    wire [4:0] wb_cap_row  = (wb_rleft > 17'd16) ? 5'd16 : wb_rleft[4:0];
+    wire [4:0] wb_plan     = (wb_cap_row < wb_cap_1k) ? wb_cap_row : wb_cap_1k;
+    wire [4:0] wb_awlen_m1 = wb_beats - 5'd1;
+
+    assign M_AXI_AWLEN   = {4'd0, wb_awlen_m1[3:0]};
     assign M_AXI_AWSIZE  = 3'b010;
     assign M_AXI_AWBURST = 2'b01;
     assign M_AXI_AWLOCK  = 1'b0;
@@ -275,14 +292,15 @@ module NPU (
     reg        cmd_pend;
     wire [2:0] cf3 = funct3_i[2:0];
     wire       quiet = !ld_busy && !run_busy;
-    wire       cmd_ok = (cf3 == F3_LOAD_X) ? quiet :
+    wire       cmd_ok = (cf3 == F3_LOAD_X) ? (quiet && !wb_busy) :
                         (cf3 == F3_LOAD_W) ? (!ld_busy && !(run_busy && run_wb == rs2_i[24])) :
                         (cf3 == F3_RUN)    ? !run_busy :
-                        (cf3 == F3_READ_C || cf3 == F3_READ_Q) ? !(run_busy && run_cb == rs1_i[9]) :
-                        // VEC START：loader 可以正在把 a 載進 X_mem（非同步 LOAD_X），元素等資料到了才送
-                        (cf3 == F3_VEC)    ? (funct7_i[0] || rs1_i[1:0] != 2'd0 || (!run_busy && (!ld_busy || (to_X && !to_B)))) :
-                        (cf3 == F3_SMX)    ? ((rs1_i[31:28] == 4'd1) ? (!run_busy && (!ld_busy || (to_X && !to_B))) :
-                                              (rs1_i[31:28] != 4'd4 || quiet)) :
+                        (cf3 == F3_READ_C) ? !(run_busy && run_cb == rs1_i[9]) :
+                        (cf3 == F3_READ_Q) ? (!(run_busy && run_cb == rs1_i[9]) && !wb_busy) :
+                        // VEC START: loader may be streaming a into X_mem; block if WB is still busy.
+                        (cf3 == F3_VEC)    ? (funct7_i[0] || rs1_i[1:0] != 2'd0 || (!run_busy && !wb_busy && (!ld_busy || (to_X && !to_B)))) :
+                        (cf3 == F3_SMX)    ? ((rs1_i[31:28] == 4'd1) ? (!run_busy && !wb_busy && (!ld_busy || (to_X && !to_B))) :
+                                              (rs1_i[31:28] != 4'd4 || (quiet && !wb_busy))) :
                         1'b1;
     wire       npu_cmd = (state == S_IDLE) && (NPU_start || cmd_pend) && cmd_ok;
     wire       set_cmd = (state == S_IDLE) && (NPU_start || cmd_pend) && (cf3 == F3_SET);
@@ -449,8 +467,8 @@ module NPU (
                            vb_h1 ? ((v_pb + 17'd2 == v_Pb) ? 17'd0 : (v_pb + 17'd2)) :
                            vb_wrap2 ? ((v_pb + 17'd1 == v_Pb) ? 17'd0 : (v_pb + 17'd1)) : v_pb;
 
-    wire        v_dual   = !v_ln && !v_cnt[0] &&
-                           (!v_nof || (v_ecnt + 17'd2 <= v_n)) &&
+    wire       v_dual   = !v_ln && !v_cnt[0] &&
+                           (!(v_nof || wb_active) || (v_ecnt + 17'd2 <= v_n)) &&
                            (v_rlen == 17'd0 || !v_rlen[0]) &&
                            va_can2 && vb_can2;
 
@@ -496,9 +514,11 @@ module NPU (
     assign     NPU_done   = npu_done_r || fast_vread || fast_vpop || fast_set;
     assign     NPU_out    = (fast_vread || fast_vpop) ? vfifo[vf_rd] : npu_out_r;
 
-    // VEC READ: answered in the same cycle when funct7[0]=1 and FIFO is non-empty, else registered or in S_VPOP.
+    // VEC READ / AXI4 WB pop
     wire       v_rd_now = npu_cmd && (funct3_i[2:0] == F3_VEC) && (funct7_i[0] || (rs1_i[1:0] == 2'd1));
-    wire       v_pop    = ((state == S_VPOP) || v_rd_now) && (vf_cnt != 6'd0);
+    wire       wb_pop   = (wb_state == WB_AW && M_AXI_AWVALID && M_AXI_AWREADY) ||
+                          (wb_state == WB_W  && M_AXI_WVALID  && M_AXI_WREADY && !M_AXI_WLAST);
+    wire       v_pop    = (((state == S_VPOP) || v_rd_now) && (vf_cnt != 6'd0)) || wb_pop;
     // QSTART 最後一級：+ out_off、clamp、打包 4 個
     reg [31:0] q_word;
     integer qk;
@@ -711,6 +731,8 @@ module NPU (
     reg [31:0] sa_e, sa_e1, sa_acc;
 
     // pass B 管線：1 送出（讀列參數）→ 2 資料到（d）→ 3 查 expT → 4 乘 → 5 乘法管線 → 6 RDBP → 7 -128、打包
+    reg        sm_pad4;
+    reg [1:0]  sb_rj1, sb_rj2;
     reg        sbv1, sbv2, sbv3, sbv4, sbv5, sbv6, sbv7;
     reg [1:0]  sbj1, sbj2, sbj3, sbj4, sbj5, sbj6, sbj7;   // 輸出在 word 裡的第幾個 byte
     reg        sbl1, sbl2, sbl3, sbl4, sbl5, sbl6, sbl7;   // 最後一個元素
@@ -734,7 +756,7 @@ module NPU (
 
     wire sm_cmd = npu_cmd && (funct3_i[2:0] == F3_SMX);
     wire sa_go  = sa_active && (!a_ldg || ({1'b0, run_xa} + 17'd2 <= {1'b0, x_widx}));
-    wire sb_go  = sb_active && (vf_cnt < 6'd28);   // at most 7 elements in the pipeline + 3 being packed -> at most 3 more words
+    wire sb_go  = sb_active && (vf_cnt < 6'd24);   // keep >= 8 slots headroom for sm_pad4 or long drains
 
     // Pass A step size: 1..4 bytes within the current word for max, 1..2 bytes for sum.
     wire [8:0] sa_rem   = sm_L - sm_c;
@@ -754,7 +776,7 @@ module NPU (
     wire signed [7:0] mx_23  = (sm_m3 > sm_m2) ? sm_m3 : sm_m2;
     wire signed [7:0] mx_w   = (mx_23 > mx_01) ? mx_23 : mx_01;
     wire signed [7:0] mx_new = (saf2 || mx_w > sm_mx) ? mx_w : sm_mx;
-    wire signed [7:0] sb_b   = xr2[{sbj2, 3'b000} +: 8];
+    wire signed [7:0] sb_b   = xr2[{sb_rj2, 3'b000} +: 8];
 
     always @(posedge clk) begin
         // Table and per-row parameter writes
@@ -789,6 +811,7 @@ module NPU (
         pm2_max <= pm1_max;
         pm2_sp  <= pm1_sp;
         sbj2 <= sbj1;  sbj3 <= sbj2;  sbj4 <= sbj3;  sbj5 <= sbj4;  sbj6 <= sbj5;  sbj7 <= sbj6;
+        sb_rj2 <= sb_rj1;
         sbl2 <= sbl1;  sbl3 <= sbl2;  sbl4 <= sbl3;  sbl5 <= sbl4;  sbl6 <= sbl5;  sbl7 <= sbl6;
         // 2
         sb_d   <= pm2_max - sb_b;
@@ -920,12 +943,19 @@ module NPU (
                    l9 <= l8;  vb9 <= vb8;  m9 <= m8;
     end
 
+    (* use_dsp = "no" *) wire [14:0] load_w_words = rs2_i[9:0] * rs2_i[20:16];
+
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             state <= S_IDLE;  npu_done_r <= 1'b0;  npu_out_r <= 32'd0;
             M_AXI_ARADDR <= 32'd0;  M_AXI_ARVALID <= 1'b0;
             M_AXI_AWADDR <= 32'd0;  M_AXI_AWVALID <= 1'b0;
             M_AXI_WDATA  <= 32'd0;  M_AXI_WVALID  <= 1'b0;  M_AXI_WLAST <= 1'b0;
+            wb_state <= WB_IDLE;  wb_en <= 1'b0;  wb_active <= 1'b0;
+            wb_addr <= 32'd0;  wb_cur_addr <= 32'd0;  wb_row_base <= 32'd0;
+            wb_stride <= 16'd0;  wb_row_words <= 17'd0;  wb_rleft <= 17'd0;
+            wb_rows <= 10'd0;  wb_rows_left <= 10'd0;
+            wb_beats <= 5'd0;  wb_bleft <= 5'd0;  wb_ost <= 3'd0;
             to_X <= 1'b0;  to_B <= 1'b0;  rd_left <= 17'd0;  burst_beats <= 9'd0;
             v_kind <= 3'd0;  v_Ha <= 17'd1;  v_Pa <= 17'd1;  v_Hb <= 17'd1;  v_Pb <= 17'd1;
             v_ha <= 17'd0;  v_pa <= 18'd0;  v_hb <= 17'd0;  v_pb <= 17'd0;
@@ -955,7 +985,7 @@ module NPU (
             qv1 <= 1'b0;  qv2 <= 1'b0;  qv3 <= 1'b0;  qv4 <= 1'b0;  qv5 <= 1'b0;  qv6 <= 1'b0;  qg1 <= 2'd0;
             q_mult <= 32'sd0;  q_left <= 5'd0;  q_right <= 5'd0;
             q_off <= 32'sd0;  q_min <= -32'sd128;  q_max <= 32'sd127;  row_en <= 1'b0;
-            sa_active <= 1'b0;  sb_active <= 1'b0;  sm_L <= 9'd1;  sm_rows <= 11'd0;
+            sa_active <= 1'b0;  sb_active <= 1'b0;  sm_pad4 <= 1'b0;  sm_L <= 9'd1;  sm_rows <= 11'd0;
             sm_ba <= 17'd0;  sm_rs <= 17'd0;  sm_c <= 9'd0;  sm_r <= 11'd0;  sm_ph <= 1'b0;
             sm_done <= 11'd0;  sm_rd_r <= 11'd0;
             sav1 <= 1'b0; sav2 <= 1'b0; sav3 <= 1'b0; sav4 <= 1'b0; sav5 <= 1'b0;
@@ -963,7 +993,7 @@ module NPU (
             sap1 <= 1'b0; saf1 <= 1'b0; sal1 <= 1'b0; sas1 <= 2'd0; sar1 <= 10'd0;
             sad1 <= 1'b0; sa_be1 <= 4'b0000;
             sbv1 <= 1'b0; sbv2 <= 1'b0; sbv3 <= 1'b0; sbv4 <= 1'b0; sbv5 <= 1'b0; sbv6 <= 1'b0; sbv7 <= 1'b0;
-            sbj1 <= 2'd0; sbl1 <= 1'b0;
+            sbj1 <= 2'd0; sbl1 <= 1'b0; sb_rj1 <= 2'd0; sb_rj2 <= 2'd0;
             for (qi = 0; qi < LANES; qi = qi + 1) chan[qi] <= 32'sd0;
             for (qi = 0; qi < 4; qi = qi + 1) begin
                 qsum[qi] <= 32'sd0;  qa[qi] <= 32'sd0;  qp[qi] <= 64'sd0;  qp2[qi] <= 64'sd0;  qr[qi] <= 32'sd0;
@@ -1000,7 +1030,7 @@ module NPU (
                 v_pb   <= v_dual ? v_pb_2 : vb_next;
                 v_cnt  <= v_cnt + (v_dual ? 2'd2 : 2'd1);
                 v_ecnt <= v_ecnt + (v_dual ? 17'd2 : 17'd1);
-                if (v_nof && (v_ecnt + (v_dual ? 17'd2 : 17'd1) == v_n)) v_active <= 1'b0;
+                if ((v_nof || wb_active) && (v_ecnt + (v_dual ? 17'd2 : 17'd1) == v_n)) v_active <= 1'b0;
                 if (va_wrap && v_pa + 1'b1 == {1'b0, v_Pa}) v_lr <= v_lr + 1'b1;   // a wrapped = next row (LayerNorm)
             end
             if (vv9) begin
@@ -1173,8 +1203,9 @@ module NPU (
                 end
             end
             if (sb_go) begin
-                sbj1   <= sm_ba[1:0];
-                sbl1   <= (sm_r == sm_rows - 1'b1) && (sm_c == sm_L - 1'b1);
+                sb_rj1 <= sm_ba[1:0];
+                sbj1   <= sm_pad4 ? sm_c[1:0] : sm_ba[1:0];
+                sbl1   <= sm_pad4 ? (sm_c == sm_L - 1'b1) : ((sm_r == sm_rows - 1'b1) && (sm_c == sm_L - 1'b1));
                 sm_ba  <= sm_ba + 1'b1;
                 run_xa <= (sm_ba + 1'b1) >> 2;
                 if (sm_c == sm_L - 1'b1) begin
@@ -1219,8 +1250,66 @@ module NPU (
                         default: v_n <= rs2_i[16:0];
                     endcase
                 end
+                if (rs1_i[15:12] == 4'd10) begin
+                    case (rs1_i[1:0])
+                        2'd0: wb_addr      <= rs2_i;
+                        2'd1: wb_stride    <= rs2_i[15:0];
+                        2'd2: wb_row_words <= rs2_i[16:0];
+                        2'd3: begin
+                            wb_rows <= rs2_i[9:0];
+                            wb_en   <= (rs2_i[9:0] != 10'd0);
+                        end
+                    endcase
+                end
                 if (!funct7_i[0]) npu_done_r <= 1'b1;
             end
+
+            // ===== AXI4 burst writeback engine =====
+            wb_ost <= wb_ost + (M_AXI_AWVALID && M_AXI_AWREADY ? 3'd1 : 3'd0)
+                             - (M_AXI_BVALID  && M_AXI_BREADY  ? 3'd1 : 3'd0);
+            case (wb_state)
+                WB_IDLE: if (wb_active && (wb_rows_left != 10'd0) && (wb_rleft != 17'd0) &&
+                             (vf_cnt >= {1'b0, wb_plan}) && (wb_ost < 3'd4)) begin
+                    M_AXI_AWADDR  <= wb_cur_addr;
+                    wb_beats      <= wb_plan;
+                    wb_bleft      <= wb_plan;
+                    M_AXI_AWVALID <= 1'b1;
+                    wb_state      <= WB_AW;
+                end
+                WB_AW: if (M_AXI_AWVALID && M_AXI_AWREADY) begin
+                    M_AXI_AWVALID <= 1'b0;
+                    M_AXI_WDATA   <= vfifo[vf_rd];
+                    M_AXI_WVALID  <= 1'b1;
+                    M_AXI_WLAST   <= (wb_bleft == 5'd1);
+                    wb_bleft      <= wb_bleft - 1'b1;
+                    wb_state      <= WB_W;
+                end
+                WB_W: if (M_AXI_WVALID && M_AXI_WREADY) begin
+                    if (M_AXI_WLAST) begin
+                        M_AXI_WVALID <= 1'b0;
+                        M_AXI_WLAST  <= 1'b0;
+                        wb_state     <= WB_IDLE;
+                        if (wb_rleft > {12'd0, wb_beats}) begin
+                            wb_rleft    <= wb_rleft - {12'd0, wb_beats};
+                            wb_cur_addr <= wb_cur_addr + {25'd0, wb_beats, 2'b00};
+                        end else if (wb_rows_left == 10'd1) begin
+                            wb_rows_left <= 10'd0;
+                            wb_active    <= 1'b0;
+                            wb_en        <= 1'b0;
+                        end else begin
+                            wb_rows_left <= wb_rows_left - 1'b1;
+                            wb_row_base  <= wb_row_base + {16'd0, wb_stride};
+                            wb_cur_addr  <= wb_row_base + {16'd0, wb_stride};
+                            wb_rleft     <= wb_row_words;
+                        end
+                    end else begin
+                        M_AXI_WDATA <= vfifo[vf_rd];
+                        M_AXI_WLAST <= (wb_bleft == 5'd1);
+                        wb_bleft    <= wb_bleft - 1'b1;
+                    end
+                end
+                default: wb_state <= WB_IDLE;
+            endcase
 
             case (state)
                 S_IDLE: if (npu_cmd) begin
@@ -1241,8 +1330,8 @@ module NPU (
                             M_AXI_ARADDR <= rs1_i;
                             ld_Kw        <= rs2_i[9:0];
                             ld_wb        <= rs2_i[24];
-                            rd_left      <= rs2_i[9:0] * rs2_i[20:16];
-                            r_left       <= rs2_i[9:0] * rs2_i[20:16];
+                            rd_left      <= {2'd0, load_w_words};
+                            r_left       <= {2'd0, load_w_words};
                             r_busy       <= (rs2_i[9:0] != 10'd0 && rs2_i[20:16] != 5'd0);
                             to_X         <= 1'b0;
                             w_lane       <= 4'd0;
@@ -1275,6 +1364,13 @@ module NPU (
                             rc_m     <= 9'd0;
                             vf_wr    <= 5'd0;  vf_rd <= 5'd0;  vf_cnt <= 6'd0;
                             q_active <= (rs1_i[8:0] != 9'd0) && (rs2_i[2:0] != 3'd0);
+                            if (wb_en && (rs1_i[8:0] != 9'd0) && (rs2_i[2:0] != 3'd0)) begin
+                                wb_active    <= 1'b1;
+                                wb_cur_addr  <= wb_addr;
+                                wb_row_base  <= wb_addr;
+                                wb_rleft     <= wb_row_words;
+                                wb_rows_left <= wb_rows;
+                            end
                             npu_done_r <= 1'b1;
                         end
                         F3_SET: ;
@@ -1294,7 +1390,14 @@ module NPU (
                                     run_xa <= 16'd0;
                                     v_cnt  <= 2'd0;
                                     vf_wr  <= 5'd0;  vf_rd <= 5'd0;  vf_cnt <= 6'd0;
-                                    v_active <= !(v_nof && v_n == 17'd0);
+                                    v_active <= !((v_nof || wb_en) && v_n == 17'd0);
+                                    if (wb_en && !v_nof && (v_n != 17'd0)) begin
+                                        wb_active    <= 1'b1;
+                                        wb_cur_addr  <= wb_addr;
+                                        wb_row_base  <= wb_addr;
+                                        wb_rleft     <= wb_row_words;
+                                        wb_rows_left <= wb_rows;
+                                    end
                                     v_rcnt <= 17'd0;  v_row <= 9'd0;  v_racc <= 32'sd0;
                                     v_ecnt <= 17'd0;  v_kw <= 14'd0;  v_lr <= 8'd0;
                                     npu_done_r <= 1'b1;
@@ -1303,12 +1406,12 @@ module NPU (
                                     npu_out_r  <= rsum_mem[rs2_i[7:0]];
                                     npu_done_r <= 1'b1;
                                 end
-                                default: begin           // STOP (no-FIFO: wait until the engine issued N elements)
-                                    v_active <= v_active && v_nof;
-                                    q_active <= 1'b0;
+                                default: begin           // STOP
+                                    v_active  <= v_active && (v_nof || wb_active);
+                                    q_active  <= q_active && wb_active;
                                     sa_active <= 1'b0;
-                                    sb_active <= 1'b0;
-                                    state    <= S_VDRAIN;
+                                    sb_active <= sb_active && wb_active;
+                                    state     <= S_VDRAIN;
                                 end
                             endcase
                         end
@@ -1330,9 +1433,17 @@ module NPU (
                                 end
                                 4'd4: begin   // START_B
                                     sm_ba     <= 17'd0;  sm_c <= 9'd0;  sm_r <= 11'd0;
+                                    sm_pad4   <= rs1_i[0];
                                     run_xa    <= 16'd0;
                                     vf_wr     <= 5'd0;  vf_rd <= 5'd0;  vf_cnt <= 6'd0;
                                     sb_active <= (sm_L != 9'd0) && (sm_rows != 11'd0);
+                                    if (wb_en && (sm_L != 9'd0) && (sm_rows != 11'd0)) begin
+                                        wb_active    <= 1'b1;
+                                        wb_cur_addr  <= wb_addr;
+                                        wb_row_base  <= wb_addr;
+                                        wb_rleft     <= wb_row_words;
+                                        wb_rows_left <= wb_rows;
+                                    end
                                     npu_done_r <= 1'b1;
                                 end
                                 default: npu_done_r <= 1'b1;   // SET_ROW, SET_TAB
@@ -1361,12 +1472,16 @@ module NPU (
                     end
                 end
 
-                // ===== VEC STOP：等管線裡的元素都走完 =====
+                // ===== VEC STOP：等管線與 AXI WB 都走完 =====
                 S_VDRAIN: begin
-                    if (!v_active && !(vv1 | vv2 | vv3 | vv4 | vv5 | vv6 | vv7 | vv8 | vv9 | vv10 | (|lnv) |
-                          qv1 | qv2 | qv3 | qv4 | qv5 | qv6 |
-                          sav1 | sav2 | sav3 | sav4 | sav5 | sa_mx_wr |
-                          sbv1 | sbv2 | sbv3 | sbv4 | sbv5 | sbv6 | sbv7)) state <= S_DONE;
+                    if (!v_active && !q_active && !sb_active && !wb_busy &&
+                          !(vv1 | vv2 | vv3 | vv4 | vv5 | vv6 | vv7 | vv8 | vv9 | vv10 | (|lnv) |
+                            qv1 | qv2 | qv3 | qv4 | qv5 | qv6 |
+                            sav1 | sav2 | sav3 | sav4 | sav5 | sa_mx_wr |
+                            sbv1 | sbv2 | sbv3 | sbv4 | sbv5 | sbv6 | sbv7)) begin
+                        wb_en <= 1'b0;
+                        state <= S_DONE;
+                    end
                 end
 
                 // ===== SMX READ_SUM：等第 r 列的 sum 寫好（sum_q 在下一拍就是新的值）=====

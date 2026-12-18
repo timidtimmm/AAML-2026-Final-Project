@@ -147,48 +147,66 @@ inline bool SoftmaxInt8Fast(const SoftmaxParams& params,
       if (!ok) {
         op(NPU_VEC, 2, 0);   // STOP (the CPU path below runs instead)
       } else {
-        op(NPU_SMX, NPU_SMX_START_B, 0);
         if (int8_t* pp = bertplan::SoftmaxPadsP(output_data, outer_size, depth)) {
           // P for the next P.V BATCH_MATMUL, rows padded to Kp bytes (see
-          // bert_plan.h NPU_PV_PAD); the FIFO delivers the rows back to back.
-          const int Kp = (depth + 7) & ~7, full = depth / 4, rem = depth % 4;
-          const int tail = Kp / 4 - full - (rem ? 1 : 0);
-          uint32_t cw = 0;   // bytes left over from the last FIFO word
-          int cn = 0;        // how many (0..3)
-          uint32_t* d = reinterpret_cast<uint32_t*>(pp);
-          for (int i = 0; i < outer_size; ++i) {
-            if (cn == 0) {
-              for (int w = 0; w < full; ++w) *d++ = op(NPU_VEC, 1, 0);
-            } else {
-              const int sl = 8 * cn, sr = 32 - sl;
-              for (int w = 0; w < full; ++w) {
-                const uint32_t x = op(NPU_VEC, 1, 0);
-                *d++ = cw | (x << sl);
-                cw = x >> sr;
-              }
-            }
-            if (rem) {
-              const uint32_t mask = (1u << (8 * rem)) - 1u;
-              if (cn >= rem) {
-                *d++ = cw & mask;
-                cw >>= 8 * rem;
-                cn -= rem;
+          // bert_plan.h NPU_PV_PAD); sm_pad4 pads each row to a 4-byte multiple.
+          const int Kp = (depth + 7) & ~7;
+          if (NPU_AXI_WB && (((depth + 3) & ~3) == Kp) && (((uintptr_t)pp & 3) == 0)) {
+            inval_for_wb(pp, (size_t)outer_size * Kp);
+            wb_setup(reinterpret_cast<void*>(mem_idle_barrier(reinterpret_cast<uintptr_t>(pp))),
+                     0, static_cast<uint32_t>((size_t)outer_size * (Kp / 4)), 1);
+            op(NPU_SMX, NPU_SMX_START_B | 1u, 0);
+            op(NPU_VEC, 2, 0);   // drain SMX + AXI WB
+          } else {
+            op(NPU_SMX, NPU_SMX_START_B, 0);
+            const int full = depth / 4, rem = depth % 4;
+            const int tail = Kp / 4 - full - (rem ? 1 : 0);
+            uint32_t cw = 0;   // bytes left over from the last FIFO word
+            int cn = 0;        // how many (0..3)
+            uint32_t* d = reinterpret_cast<uint32_t*>(pp);
+            for (int i = 0; i < outer_size; ++i) {
+              if (cn == 0) {
+                for (int w = 0; w < full; ++w) *d++ = op(NPU_VEC, 1, 0);
               } else {
-                const uint32_t x = op(NPU_VEC, 1, 0);
-                *d++ = (cw | (x << (8 * cn))) & mask;
-                cw = x >> (8 * (rem - cn));
-                cn += 4 - rem;
+                const int sl = 8 * cn, sr = 32 - sl;
+                for (int w = 0; w < full; ++w) {
+                  const uint32_t x = op(NPU_VEC, 1, 0);
+                  *d++ = cw | (x << sl);
+                  cw = x >> sr;
+                }
               }
+              if (rem) {
+                const uint32_t mask = (1u << (8 * rem)) - 1u;
+                if (cn >= rem) {
+                  *d++ = cw & mask;
+                  cw >>= 8 * rem;
+                  cn -= rem;
+                } else {
+                  const uint32_t x = op(NPU_VEC, 1, 0);
+                  *d++ = (cw | (x << (8 * cn))) & mask;
+                  cw = x >> (8 * (rem - cn));
+                  cn += 4 - rem;
+                }
+              }
+              for (int w = 0; w < tail; ++w) *d++ = 0;
             }
-            for (int w = 0; w < tail; ++w) *d++ = 0;
+            op(NPU_VEC, 2, 0);   // STOP
           }
-          op(NPU_VEC, 2, 0);   // STOP
 #if FASTOPS_VERIFY
           for (int i = 0; i < outer_size; ++i)   // host check: the real P too
             memcpy(output_data + i * depth, pp + i * Kp, depth);
 #endif
           return true;
         }
+        if (NPU_AXI_WB && (((uintptr_t)output_data & 3) == 0) && ((total & 3) == 0)) {
+          inval_for_wb(output_data, (size_t)total);
+          wb_setup(reinterpret_cast<void*>(mem_idle_barrier(reinterpret_cast<uintptr_t>(output_data))),
+                   0, static_cast<uint32_t>(total / 4), 1);
+          op(NPU_SMX, NPU_SMX_START_B, 0);
+          op(NPU_VEC, 2, 0);
+          return true;
+        }
+        op(NPU_SMX, NPU_SMX_START_B, 0);
         int e = 0;
         if (((uintptr_t)output_data & 3) == 0) {
           fifo_to_words(reinterpret_cast<uint32_t*>(output_data), total / 4);

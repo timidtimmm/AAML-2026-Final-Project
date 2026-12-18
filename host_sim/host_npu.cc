@@ -39,6 +39,25 @@ bool sm_mode;                      // VEC READ pops SMX pass-B results
 int sm_e;
 uint32_t next_word();
 uint32_t q_rows, q_groups, q_m, q_g, q_bank;
+uintptr_t wb_addr = 0;
+uint32_t wb_stride = 0, wb_row_words = 0, wb_rows = 0;
+bool wb_en = false, sm_pad4 = false;
+
+int8_t smx_elem(int e) {
+  const int r = e / sm_L;
+  const int8_t x = (int8_t)(X_mem[e >> 2] >> (8 * (e & 3)));
+  const uint64_t p = (uint64_t)sm_expT[(uint8_t)(sm_max[r] - x)] * sm_scale[r] + (1ull << 30);
+  const uint32_t h = (uint32_t)(p >> 31);
+  const uint32_t msk = (uint32_t)((1ull << sm_exp[r]) - 1);
+  const uint32_t res = (h >> sm_exp[r]) + ((h & msk) > (msk >> 1) ? 1 : 0);
+  int32_t o = (int32_t)res - 128;
+  return (int8_t)(o > 127 ? 127 : o);
+}
+
+void wb_write_word(uint32_t r, uint32_t cw, uint32_t w) {
+  uint32_t* p = reinterpret_cast<uint32_t*>(wb_addr + (size_t)r * wb_stride + (size_t)cw * 4);
+  *p = w;
+}
 
 uint32_t requant_word(uint32_t m, uint32_t g) {
   uint32_t w = 0;
@@ -82,7 +101,27 @@ uint32_t software_cfu_raw(uint32_t funct3, uint32_t funct7, CfuWord rs1, CfuWord
       }
       if (sub == 2) { if ((int)(rs2 & 0x7ff) >= sm_rows) die("SMX READ_SUM row"); return sm_sum[rs2 & 0x3ff]; }
       if (sub == 3) { sm_exp[rs1 & 0x3ff] = (rs1 >> 16) & 31; sm_scale[rs1 & 0x3ff] = (uint32_t)rs2 & 0x7fffffffu; return 0; }
-      if (sub == 4) { sm_mode = true; q_mode = false; sm_e = 0; return 0; }
+      if (sub == 4) {
+        sm_pad4 = (rs1 & 1) != 0;
+        sm_mode = true; q_mode = false; sm_e = 0;
+        if (wb_en && sm_L > 0 && sm_rows > 0) {
+          uint32_t wc = 0;
+          if (sm_pad4) {
+            for (int r = 0; r < sm_rows; ++r) {
+              for (int c = 0; c < sm_L; c += 4) {
+                uint32_t w = 0;
+                for (int j = 0; j < 4 && c + j < sm_L; ++j)
+                  w |= (uint32_t)(uint8_t)smx_elem(r * sm_L + c + j) << (8 * j);
+                wb_write_word(0, wc++, w);
+              }
+            }
+          } else {
+            for (uint32_t w = 0; w < wb_row_words; ++w) wb_write_word(0, w, next_word());
+          }
+          wb_en = false;
+        }
+        return 0;
+      }
       return 0;
     }
     case 1: {  // LOAD_X
@@ -128,6 +167,12 @@ uint32_t software_cfu_raw(uint32_t funct3, uint32_t funct7, CfuWord rs1, CfuWord
       return (uint32_t)C_mem[(rs1 >> 9) & 1][rs2 & 15][rs1 & 0x1ff];
     case 5:  // QSTART
       q_rows = rs1 & 0x1ff; q_bank = (rs1 >> 9) & 1; q_groups = rs2 & 7; q_m = q_g = 0; q_mode = true;
+      if (wb_en && q_rows > 0 && q_groups > 0) {
+        for (uint32_t m = 0; m < q_rows; ++m)
+          for (uint32_t g = 0; g < q_groups; ++g)
+            wb_write_word(m, g, requant_word(m, g));
+        wb_en = false;
+      }
       return 0;
     case 6: {  // SET
       const uint32_t sel = rs1;
@@ -151,6 +196,14 @@ uint32_t software_cfu_raw(uint32_t funct3, uint32_t funct7, CfuWord rs1, CfuWord
       else if ((sel >> 12 & 15) == 7) lnT[sel & 255] = (int32_t)rs2;
       else if ((sel >> 12 & 15) == 8) lnC[sel & 511] = (int32_t)rs2;
       else if ((sel >> 12 & 15) == 9) lnR[sel & 255] = (uint16_t)rs2;
+      else if ((sel >> 12 & 15) == 10) {
+        switch (sel & 3) {
+          case 0: wb_addr = rs2; break;
+          case 1: wb_stride = (uint32_t)rs2 & 0xffffu; break;
+          case 2: wb_row_words = (uint32_t)rs2 & 0x1ffffu; break;
+          default: wb_rows = (uint32_t)rs2 & 0x3ffu; wb_en = (wb_rows != 0); break;
+        }
+      }
       else if ((sel >> 12 & 15) == 2) {
         switch (sel & 7) {
           case 0: q_mult = (int32_t)rs2; break;
@@ -179,6 +232,10 @@ uint32_t software_cfu_raw(uint32_t funct3, uint32_t funct7, CfuWord rs1, CfuWord
             for (uint32_t j = 0; j < (v_n & 3); ++j) vec_last[(v_n & ~3u) + j] = (int8_t)(x >> (8 * j));
           }
         } else if (v_keep) die("VEC keep needs no-FIFO");
+        else if (wb_en && v_n > 0) {
+          for (uint32_t w = 0; w < wb_row_words; ++w) wb_write_word(0, w, next_word());
+          wb_en = false;
+        }
         return 0;
       }
       if ((rs1 & 3) == 3) return (uint32_t)rsum_mem[rs2 & 255];   // READ_RSUM
