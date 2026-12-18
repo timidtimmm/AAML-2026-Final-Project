@@ -285,6 +285,8 @@ module NPU (
                                               (rs1_i[31:28] != 4'd4 || quiet)) :
                         1'b1;
     wire       npu_cmd = (state == S_IDLE) && (NPU_start || cmd_pend) && cmd_ok;
+    wire       set_cmd = (state == S_IDLE) && (NPU_start || cmd_pend) && (cf3 == F3_SET);
+    (* max_fanout = 32 *) wire set_chan_en = set_cmd && (rs1_i[15:12] == 4'd0);
 
     // ---- requant 參數（SET 設定）----
     reg signed [31:0] chan [0:LANES-1];   // 每條 lane 的常數：bias + x_off*ΣW + K*w_off*x_off
@@ -294,8 +296,7 @@ module NPU (
     reg               row_en;
     reg        [31:0] row_mem [0:511];    // 每列的常數：w_off*ΣX[m]
     reg signed [31:0] row_q;
-    wire row_we = npu_cmd && (funct3_i[2:0] == F3_SET) &&
-                  (rs1_i[15:12] == 4'd1);
+    wire row_we = set_cmd && (rs1_i[15:12] == 4'd1);
     always @(posedge clk) begin
         if (row_we) row_mem[rs1_i[8:0]] <= rs2_i;
         row_q <= row_mem[rc_m];
@@ -529,7 +530,7 @@ module NPU (
     wire signed [7:0] v_b1 = br2[{vsb2_1, 3'b000} +: 8];
 
     // Table writes (SET 3 and 4)
-    wire vt_we = npu_cmd && (funct3_i[2:0] == F3_SET);
+    wire vt_we = set_cmd;
     always @(posedge clk) begin
         if (vt_we && rs1_i[15:12] == 4'd3) begin
             vt1[rs1_i[7:0]]   <= rs2_i;
@@ -595,7 +596,7 @@ module NPU (
     reg        [4:0]  lg_r, lx_r, lm_r, lb_l, lb_r;
     reg signed [31:0] lg_off, lg_min, lg_max, lx_off, lx_min, lx_max, lm_off, lm_min, lm_max, lb_off, lb_min, lb_max;
     reg signed [8:0]  lg_oa, lg_ob, lx_oa, lx_ob, lm_oa, lm_ob;
-    wire ln_set = npu_cmd && (funct3_i[2:0] == F3_SET);
+    wire ln_set = set_cmd;
     always @(posedge clk) begin
         if (ln_set && rs1_i[15:12] == 4'd7) lnT[rs1_i[7:0]] <= rs2_i;
         if (ln_set && rs1_i[15:12] == 4'd8) lnC[rs1_i[8:0]] <= rs2_i;
@@ -1190,6 +1191,37 @@ module NPU (
             vf_cnt <= vf_cnt + (v_push ? 6'd1 : 6'd0) - (v_pop ? 6'd1 : 6'd0);
             if (v_wdone && v_keep) v_kw <= v_kw + 1'b1;
 
+            // Dedicated SET decode bypasses cmd_ok to decouple register CEs.
+            if (set_cmd) begin
+                if (set_chan_en) chan[rs1_i[3:0]] <= rs2_i;
+                if (rs1_i[15:12] == 4'd2) begin
+                    case (rs1_i[2:0])
+                        3'd0: q_mult <= rs2_i;
+                        3'd1: begin   // shift: positive = left, negative = right
+                            q_left  <= rs2_i[31] ? 5'd0 : rs2_i[4:0];
+                            q_right <= rs2_i[31] ? (5'd0 - rs2_i[4:0]) : 5'd0;
+                        end
+                        3'd2: q_off  <= rs2_i;
+                        3'd3: q_min  <= rs2_i;
+                        3'd4: q_max  <= rs2_i;
+                        default: row_en <= rs2_i[0];
+                    endcase
+                end
+                if (rs1_i[15:12] == 4'd5) begin
+                    case (rs1_i[2:0])
+                        3'd0: v_kind <= rs2_i[2:0];
+                        3'd1: v_Ha   <= rs2_i[16:0];
+                        3'd2: v_Pa   <= rs2_i[16:0];
+                        3'd3: v_Hb   <= rs2_i[16:0];
+                        3'd4: v_Pb   <= rs2_i[16:0];
+                        3'd5: v_rlen <= rs2_i[16:0];
+                        3'd6: begin v_nof <= rs2_i[0]; v_keep <= rs2_i[1]; end
+                        default: v_n <= rs2_i[16:0];
+                    endcase
+                end
+                if (!funct7_i[0]) npu_done_r <= 1'b1;
+            end
+
             case (state)
                 S_IDLE: if (npu_cmd) begin
                     case (funct3_i[2:0])
@@ -1245,35 +1277,7 @@ module NPU (
                             q_active <= (rs1_i[8:0] != 9'd0) && (rs2_i[2:0] != 3'd0);
                             npu_done_r <= 1'b1;
                         end
-                        F3_SET: begin
-                            if (rs1_i[15:12] == 4'd0) chan[rs1_i[3:0]] <= rs2_i;
-                            if (rs1_i[15:12] == 4'd2) begin
-                                case (rs1_i[2:0])
-                                    3'd0: q_mult <= rs2_i;
-                                    3'd1: begin   // shift: positive = left, negative = right
-                                        q_left  <= rs2_i[31] ? 5'd0 : rs2_i[4:0];
-                                        q_right <= rs2_i[31] ? (5'd0 - rs2_i[4:0]) : 5'd0;
-                                    end
-                                    3'd2: q_off  <= rs2_i;
-                                    3'd3: q_min  <= rs2_i;
-                                    3'd4: q_max  <= rs2_i;
-                                    default: row_en <= rs2_i[0];
-                                endcase
-                            end
-                            if (rs1_i[15:12] == 4'd5) begin
-                                case (rs1_i[2:0])
-                                    3'd0: v_kind <= rs2_i[2:0];
-                                    3'd1: v_Ha   <= rs2_i[16:0];
-                                    3'd2: v_Pa   <= rs2_i[16:0];
-                                    3'd3: v_Hb   <= rs2_i[16:0];
-                                    3'd4: v_Pb   <= rs2_i[16:0];
-                                    3'd5: v_rlen <= rs2_i[16:0];
-                                    3'd6: begin v_nof <= rs2_i[0]; v_keep <= rs2_i[1]; end
-                                    default: v_n <= rs2_i[16:0];
-                                endcase
-                            end
-                            if (!funct7_i[0]) npu_done_r <= 1'b1;
-                        end
+                        F3_SET: ;
                         F3_VEC: begin
                             if (funct7_i[0] || rs1_i[1:0] == 2'd1) begin   // READ
                                 if (vf_cnt != 6'd0) begin

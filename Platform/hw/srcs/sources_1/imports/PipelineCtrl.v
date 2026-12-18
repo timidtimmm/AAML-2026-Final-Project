@@ -130,8 +130,10 @@ assign EX_en    = ~EX_own_stall;
 // (see mem_confirmed_hit_i above). Otherwise (buffer empty, candidate is
 // non-mem and independent, or candidate is mem and the in-flight one is a
 // confirmed hit) admission proceeds even with mem_busy_i high.
-wire admit_stall = EX_own_stall |
-    (mem_busy_i & (buffer_valid_i | (ID_is_mem_op_i & ~mem_confirmed_hit_i) | ID_load_use_hazard_i));
+wire mem_stall_other = mem_busy_i & (buffer_valid_i | ID_load_use_hazard_i);
+wire mem_wait_hit    = mem_busy_i & ID_is_mem_op_i;
+wire stall_no_hit    = EX_own_stall | mem_stall_other;
+wire admit_stall     = stall_no_hit | (mem_wait_hit & ~mem_confirmed_hit_i);
 
 // EX_clear normally only squashes a wrong-path instruction after a redirect.
 // It also has to fire here whenever admission is blocked (above): with
@@ -144,8 +146,7 @@ wire admit_stall = EX_own_stall |
 // still working on. Deliberately mirrors admit_stall's condition, not plain
 // mem_busy_i: EX must NOT bubble merely because mem is busy any more, since
 // an admitted independent instruction has to be free to keep computing.
-assign EX_clear = redirect_flush |
-    (mem_busy_i & (buffer_valid_i | (ID_is_mem_op_i & ~mem_confirmed_hit_i) | ID_load_use_hazard_i));
+assign EX_clear = redirect_flush | mem_stall_other | (mem_wait_hit & ~mem_confirmed_hit_i);
 
 // RAS-only clear: a pessimistic (never-less-restrictive) version of EX_clear
 // that drops the ~mem_confirmed_hit_i qualifier. mem_confirmed_hit_i only
@@ -224,6 +225,7 @@ assign WB_clear = 1'b0;
 // squashes it from ever becoming a real instruction, and the frontend's
 // own ibuf_flush_o (driven by the same redirect_valid_o that carries this
 // RAS pulse) discards the rest of the buffer's wrong-path contents anyway.
-assign req_inst_o = inst_rdy_i & ID_en & ~redirect_flush;
+wire req_inst_pre = inst_rdy_i & ~redirect_flush & ~stall_no_hit;
+assign req_inst_o = req_inst_pre & (~mem_wait_hit | mem_confirmed_hit_i);
 
 endmodule

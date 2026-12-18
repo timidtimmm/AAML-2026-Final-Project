@@ -35,11 +35,14 @@ localparam PTR_WIDTH = $clog2(SLOTS);
 reg [PTR_WIDTH-1:0] wr_ptr;
 reg [PTR_WIDTH-1:0] rd_ptr;
 reg [CNT_WIDTH-1:0] count;
+reg empty_r;
 
-wire empty = (count == 0);
-wire full  = (count == DEPTH);
-wire accept = ~full;
-wire valid  = ~empty;
+wire empty   = empty_r;
+wire full    = (count == DEPTH);
+wire accept  = ~full;
+wire valid   = ~empty_r;
+wire push_ok = accept && push_i;
+wire pop_ok  = (~empty_r) && pop_i;
 
 assign data_o = ram_q[rd_ptr];
 assign is_full = full;
@@ -48,30 +51,38 @@ assign count_o = count;
 
 always @(posedge clk_i or negedge rst_n) begin
     if (~rst_n) begin
-        wr_ptr <= 0;
-        rd_ptr <= 0;
-        count  <= 0;
+        wr_ptr  <= 0;
+        rd_ptr  <= 0;
+        count   <= 0;
+        empty_r <= 1'b1;
     end else if (flush_i)begin // flush
-		wr_ptr <= 0;
-		rd_ptr <= 0;
-		count  <= 0;
+		wr_ptr  <= 0;
+		rd_ptr  <= 0;
+		count   <= 0;
+		empty_r <= 1'b1;
 	end else begin
         // Push
-        if (accept && push_i) begin
+        if (push_ok) begin
             wr_ptr <= wr_ptr + 1'b1;
         end
 
         // Pop
-        if (valid && pop_i) begin
+        if (pop_ok) begin
             rd_ptr <= rd_ptr + 1'b1;
         end
 		
 
 
         // Count Element
-        case ({accept && push_i, valid && pop_i})
-            2'b10: count <= count + 1;
-            2'b01: count <= count - 1;
+        case ({push_ok, pop_ok})
+            2'b10: begin
+                count   <= count + 1;
+                empty_r <= 1'b0;
+            end
+            2'b01: begin
+                count   <= count - 1;
+                empty_r <= (count == 1);
+            end
             default: count <= count;
         endcase
 

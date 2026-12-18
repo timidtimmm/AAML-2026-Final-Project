@@ -198,7 +198,8 @@ assign resolve_is_branch_o = control_resolved && EX_is_br_out;
 assign resolve_is_jump_o   = control_resolved && EX_is_j_out && !EX_is_jalr;
 assign resolve_taken_o     = control_taken;
 assign resolve_pc_o        = EX_pc_out;
-assign resolve_target_o    = control_target;
+wire [31:0] resolve_br_target = EX_pc_out + EX_imm_out;
+assign resolve_target_o    = {resolve_br_target[31:2], 2'b00};
 
 PipelineCtrl m_PipelineCtrl(
     .redirect_flush (redirect_flush), .inst_rdy_i     (inst_rdy_i),

@@ -535,7 +535,7 @@ module dcache_pro(
     
     // instance construction //
     wire data_sel_mem = (cs == RMEND) | (cs == ZFILL);
-    (* max_fanout = 48 *) wire [8:0] cache_idx = cs_is_idle ? idx_i : (cs_is_cl ? walk_idx : hold_idx_i);
+    (* max_fanout = 12 *) wire [8:0] cache_idx = cs_is_idle ? idx_i : (cs_is_cl ? walk_idx : hold_idx_i);
 
     lru_1b lru_arr(clk, do_lru, cache_idx, lru);
 	
