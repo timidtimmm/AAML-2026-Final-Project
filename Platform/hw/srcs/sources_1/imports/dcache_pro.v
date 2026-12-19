@@ -68,20 +68,20 @@ module dcache_pro(
     // cpu valid
 	
 	// way parameter //
-	wire [17:0] tag_0,tag_1;
+	wire [18:0] tag_0,tag_1;
     reg [1:0]mem_wr;  
 	reg [1:0]wr_vld;
 	reg [1:0]wr_dty_non_idle;
 	reg vld_i;
 	reg dty_i;
 	wire dty_0,dty_1;
-    reg [17:0]cache_tag_i;
+    reg [18:0]cache_tag_i;
     reg [2:0]cache_ofs_i; 
 	reg [3:0]cache_mask;
     reg [31:0]cache_cpu_data_i;
     reg [255:0]cache_mem_data_i;
-    wire [17:0]tag_i;
-    wire [8:0]idx_i;
+    wire [18:0]tag_i;
+    wire [7:0]idx_i;
     wire [2:0]word_ofs_i;
     reg exception_laf;
     reg exception_saf;
@@ -92,8 +92,8 @@ module dcache_pro(
 	
 	// hold signal //
 	reg hold_cpu_wr;
-    reg [17:0]hold_tag_i;
-    reg [8:0]hold_idx_i;
+    reg [18:0]hold_tag_i;
+    reg [7:0]hold_idx_i;
     reg [2:0]hold_word_ofs;
     reg [31:0]hold_data_i;
     reg [3:0]hold_mask;
@@ -102,12 +102,12 @@ module dcache_pro(
     reg hold_wb;
 	reg hold_flush;
 	reg hold_zero;
-	reg [17:0]hold_tag0;
-	reg [17:0]hold_tag1;
+	reg [18:0]hold_tag0;
+	reg [18:0]hold_tag1;
 	
 	// decode address (slow and fast selected directly inside per-way index muxes)
-	wire [17:0] tag_slow, tag_fast;
-	wire [8:0]  idx_slow, idx_fast;
+	wire [18:0] tag_slow, tag_fast;
+	wire [7:0]  idx_slow, idx_fast;
 	wire [2:0]  wofs_slow, wofs_fast;
 	assign {tag_slow, idx_slow, wofs_slow} = cpu_daddr_i[31:2];
 	assign {tag_fast, idx_fast, wofs_fast} = cpu_fast_daddr_i[31:2];
@@ -198,9 +198,9 @@ module dcache_pro(
 	end
 
 	// fence.i whole-cache writeback walk state
-	reg [8:0]walk_idx;
+	reg [7:0]walk_idx;
 	reg walk_way;
-	reg [17:0]walk_tag;
+	reg [18:0]walk_tag;
 	wire walk_dty0 = vld_0 & dty_0;
 	wire walk_dty1 = vld_1 & dty_1;
 	assign clean_done_o = (cs == CL_DONE) && (wb_cnt == 0);
@@ -282,7 +282,7 @@ module dcache_pro(
 
     wire ns_is_idle_direct   = cs_is_idle ? (idle_cmo_ok | (~cmo_any & (~comp_mode | match0 | match1))) : non_idle_to_idle;
     wire ns_is_cl_direct     = (cs_is_idle & clean_all_i) |
-                               ((cs == CL_SCAN) & ((walk_dty0 | walk_dty1) | (walk_idx != 9'd511))) |
+                               ((cs == CL_SCAN) & ((walk_dty0 | walk_dty1) | (walk_idx != 8'd255))) |
                                (cs == CL_WM) | (cs == CL_WMEND);
     wire ns_is_recomp_direct = (cs == RMEND) & rm_complete & rm_success;
 
@@ -381,7 +381,7 @@ module dcache_pro(
 			        end               
 			CL_SCAN:if(walk_dty0 | walk_dty1)
 						ns = CL_WM;
-					else if(walk_idx == 9'd511)
+					else if(walk_idx == 8'd255)
 						ns = CL_DONE;
 					else
 						ns = CL_SCAN;
@@ -571,11 +571,15 @@ module dcache_pro(
 	// output logic
     assign dcache_rdy_o = (cs == IDLE);
     
+    (* max_fanout = 8 *) reg [2:0] read_ofs_r;
     always @(posedge clk or negedge rst_n) begin
-        if (!rst_n)
+        if (!rst_n) begin
             data_o_sel <= 1'b0;
-        else
+            read_ofs_r <= 3'd0;
+        end else begin
             data_o_sel <= cs_is_recomp ? lru : match1;
+            read_ofs_r <= cs_is_recomp ? hold_word_ofs : word_ofs_i;
+        end
     end
 
     always @(*) begin
@@ -594,11 +598,11 @@ module dcache_pro(
     // instance construction //
     wire data_sel_mem = (cs == RMEND) | (cs == ZFILL);
     // Collapse fast/slow address mux into the per-way index mux and split tag_arr index halves.
-    wire [8:0] cache_idx_w0    = cs_is_idle_w0    ? (cpu_fast_sel_i ? idx_fast : idx_slow) : (cs_is_cl_w0    ? walk_idx : hold_idx_i);
-    wire [8:0] cache_idx_w0_hi = cs_is_idle_w0_hi ? (cpu_fast_sel_i ? idx_fast : idx_slow) : (cs_is_cl_w0_hi ? walk_idx : hold_idx_i);
-    wire [8:0] cache_idx_w1    = cs_is_idle_w1    ? (cpu_fast_sel_i ? idx_fast : idx_slow) : (cs_is_cl_w1    ? walk_idx : hold_idx_i);
-    wire [8:0] cache_idx_w1_hi = cs_is_idle_w1_hi ? (cpu_fast_sel_i ? idx_fast : idx_slow) : (cs_is_cl_w1_hi ? walk_idx : hold_idx_i);
-    wire [8:0] cache_idx_d     = cs_is_idle_d     ? (cpu_fast_sel_i ? idx_fast : idx_slow) : (cs_is_cl_d     ? walk_idx : hold_idx_i);
+    wire [7:0] cache_idx_w0    = cs_is_idle_w0    ? (cpu_fast_sel_i ? idx_fast : idx_slow) : (cs_is_cl_w0    ? walk_idx : hold_idx_i);
+    wire [7:0] cache_idx_w0_hi = cs_is_idle_w0_hi ? (cpu_fast_sel_i ? idx_fast : idx_slow) : (cs_is_cl_w0_hi ? walk_idx : hold_idx_i);
+    wire [7:0] cache_idx_w1    = cs_is_idle_w1    ? (cpu_fast_sel_i ? idx_fast : idx_slow) : (cs_is_cl_w1    ? walk_idx : hold_idx_i);
+    wire [7:0] cache_idx_w1_hi = cs_is_idle_w1_hi ? (cpu_fast_sel_i ? idx_fast : idx_slow) : (cs_is_cl_w1_hi ? walk_idx : hold_idx_i);
+    wire [7:0] cache_idx_d     = cs_is_idle_d     ? (cpu_fast_sel_i ? idx_fast : idx_slow) : (cs_is_cl_d     ? walk_idx : hold_idx_i);
 
     lru_1b lru_arr(clk, do_lru, cache_idx_d, lru);
 	
@@ -618,6 +622,7 @@ module dcache_pro(
         .index_hi(cache_idx_w0_hi),
         .data_index(cache_idx_d),
         .word_offset(cache_ofs_i),
+        .read_offset(read_ofs_r),
         .data_sel_mem(data_sel_mem),
         .cpu_data_i(cache_cpu_data_i),
         .mem_data_i(cache_mem_data_i),
@@ -644,6 +649,7 @@ module dcache_pro(
         .index_hi(cache_idx_w1_hi),
         .data_index(cache_idx_d),
         .word_offset(cache_ofs_i),
+        .read_offset(read_ofs_r),
         .data_sel_mem(data_sel_mem),
         .cpu_data_i(cache_cpu_data_i),
         .mem_data_i(cache_mem_data_i),

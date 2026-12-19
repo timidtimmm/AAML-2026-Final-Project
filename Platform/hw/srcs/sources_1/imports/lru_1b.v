@@ -23,23 +23,23 @@
 module lru_1b(
     input clk,
     input hit,
-    input [8:0]index,
+    input [7:0]index,
     output lru
 );
     (* ram_style = "distributed" *)
-    reg ram [0:511];
+    reg ram [0:255];
 
     reg       wr_en_r;
-    reg [8:0] wr_idx_r;
+    reg [7:0] wr_idx_r;
     reg       wr_val_r;
 
     integer i;
     initial begin
-        for (i = 0; i < 512; i = i + 1) begin
+        for (i = 0; i < 256; i = i + 1) begin
             ram[i] = 1'b0;
         end
         wr_en_r  = 1'b0;
-        wr_idx_r = 9'd0;
+        wr_idx_r = 8'd0;
         wr_val_r = 1'b0;
     end
 

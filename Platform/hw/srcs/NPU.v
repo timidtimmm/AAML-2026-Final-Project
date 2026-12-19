@@ -402,6 +402,7 @@ module NPU (
     reg [2:0]  v_kind;                  // 0 add, 1 sub, 2 mul, 3 squared diff, 4 LayerNorm tail
     reg [16:0] v_Ha, v_Pa, v_Hb, v_Pb;  // 第 e 個元素：a 用 (e/Ha)%Pa、b 用 (e/Hb)%Pb
     reg [16:0] v_ha, v_hb, v_pb;        // 位址產生器：hold 計數、目前索引
+    reg [16:0] v_ha_rem, v_hb_rem, v_pb_rem; // countdowns ({v_Ha}-v_ha, {v_Hb}-v_hb, {v_Pb}-v_pb)
     reg [17:0] v_pa;                    // 18 位元：X_mem 的位址要用完整的 [17:2]（不能有固定 0 的位元，
                                         //   否則串接的 BRAM 的 ADDR15 會接到常數，Vivado DRC REQP-1962）
     reg [17:0] v_pa_rem;                // remaining elements until v_pa wraps ({1'b0, v_Pa} - v_pa)
@@ -462,11 +463,12 @@ module NPU (
     reg [31:0] vres;
 
     // X_mem read address is always the registered run_xa (shared by RUN and VEC) to avoid DRC REQP-1962.
-    wire        va_wrap      = (v_ha + 1'b1 == v_Ha);
+    wire        va_wrap      = (v_ha_rem == 17'd1);
     wire [17:0] va_next      = !va_wrap ? v_pa : ((v_pa_rem == 18'd1) ? 18'd0 : v_pa + 1'b1);
     wire [17:0] va_rem_next  = !va_wrap ? v_pa_rem : ((v_pa_rem == 18'd1) ? {1'b0, v_Pa} : v_pa_rem - 18'd1);
-    wire        vb_wrap      = (v_hb + 1'b1 == v_Hb);
-    wire [16:0] vb_next      = !vb_wrap ? v_pb : ((v_pb + 1'b1 == v_Pb) ? 17'd0 : v_pb + 1'b1);
+    wire        vb_wrap      = (v_hb_rem == 17'd1);
+    wire [16:0] vb_next      = !vb_wrap ? v_pb : ((v_pb_rem == 17'd1) ? 17'd0 : v_pb + 1'b1);
+    wire [16:0] vb_rem_next  = !vb_wrap ? v_pb_rem : ((v_pb_rem == 17'd1) ? v_Pb : v_pb_rem - 17'd1);
 
     // Dual-issue address check: issue two elements when both lie in the same 32-bit word of X_mem and B_mem.
     wire        va_p1        = (v_Pa == 17'd1);
@@ -474,8 +476,9 @@ module NPU (
     wire        va_can2      = va_p1 || !va_wrap || (va_h1 && (|v_pa_rem[17:1]) && (v_pa[1:0] != 2'd3));
     wire        va_adv1      = !va_p1 && va_h1;
     wire [1:0]  vsa_b1       = va_adv1 ? (v_pa[1:0] + 2'd1) : v_pa[1:0];
-    wire        va_wrap2     = !va_p1 && (v_ha + 17'd2 == v_Ha);
+    wire        va_wrap2     = !va_p1 && (v_ha_rem == 17'd2);
     wire [16:0] v_ha_2       = (va_p1 || va_h1 || va_wrap2) ? 17'd0 : (v_ha + 17'd2);
+    wire [16:0] v_ha_rem_2   = (va_p1 || va_h1 || va_wrap2) ? v_Ha  : (v_ha_rem - 17'd2);
     wire [17:0] v_pa_2       = va_p1 ? 18'd0 :
                                va_h1 ? ((v_pa_rem == 18'd2) ? 18'd0 : (v_pa + 18'd2)) :
                                va_wrap2 ? ((v_pa_rem == 18'd1) ? 18'd0 : (v_pa + 18'd1)) : v_pa;
@@ -483,39 +486,48 @@ module NPU (
                                va_h1 ? ((v_pa_rem == 18'd2) ? {1'b0, v_Pa} : (v_pa_rem - 18'd2)) :
                                va_wrap2 ? ((v_pa_rem == 18'd1) ? {1'b0, v_Pa} : (v_pa_rem - 18'd1)) : v_pa_rem;
 
-    wire        vb_p1    = (v_Pb == 17'd1);
-    wire        vb_h1    = (v_Hb == 17'd1);
-    wire        vb_can2  = vb_p1 || !vb_wrap || (vb_h1 && (v_pb + 17'd1 < v_Pb) && (v_pb[1:0] != 2'd3));
-    wire        vb_adv1  = !vb_p1 && vb_h1;
-    wire [1:0]  vsb_b1   = vb_adv1 ? (v_pb[1:0] + 2'd1) : v_pb[1:0];
-    wire        vb_wrap2 = !vb_p1 && (v_hb + 17'd2 == v_Hb);
-    wire [16:0] v_hb_2   = (vb_p1 || vb_h1 || vb_wrap2) ? 17'd0 : (v_hb + 17'd2);
-    wire [16:0] v_pb_2   = vb_p1 ? 17'd0 :
-                           vb_h1 ? ((v_pb + 17'd2 == v_Pb) ? 17'd0 : (v_pb + 17'd2)) :
-                           vb_wrap2 ? ((v_pb + 17'd1 == v_Pb) ? 17'd0 : (v_pb + 17'd1)) : v_pb;
+    wire        vb_p1        = (v_Pb == 17'd1);
+    wire        vb_h1        = (v_Hb == 17'd1);
+    wire        vb_can2      = vb_p1 || !vb_wrap || (vb_h1 && (|v_pb_rem[16:1]) && (v_pb[1:0] != 2'd3));
+    wire        vb_adv1      = !vb_p1 && vb_h1;
+    wire [1:0]  vsb_b1       = vb_adv1 ? (v_pb[1:0] + 2'd1) : v_pb[1:0];
+    wire        vb_wrap2     = !vb_p1 && (v_hb_rem == 17'd2);
+    wire [16:0] v_hb_2       = (vb_p1 || vb_h1 || vb_wrap2) ? 17'd0 : (v_hb + 17'd2);
+    wire [16:0] v_hb_rem_2   = (vb_p1 || vb_h1 || vb_wrap2) ? v_Hb  : (v_hb_rem - 17'd2);
+    wire [16:0] v_pb_2       = vb_p1 ? 17'd0 :
+                               vb_h1 ? ((v_pb_rem == 17'd2) ? 17'd0 : (v_pb + 17'd2)) :
+                               vb_wrap2 ? ((v_pb_rem == 17'd1) ? 17'd0 : (v_pb + 17'd1)) : v_pb;
+    wire [16:0] v_pb_rem_2   = vb_p1 ? 17'd1 :
+                               vb_h1 ? ((v_pb_rem == 17'd2) ? v_Pb : (v_pb_rem - 17'd2)) :
+                               vb_wrap2 ? ((v_pb_rem == 17'd1) ? v_Pb : (v_pb_rem - 17'd1)) : v_pb_rem;
 
-    wire       va_can4     = va_p1 || (v_ha + 17'd4 <= v_Ha) ||
-                             (va_h1 && (v_pa[1:0] == 2'd0) && (|v_pa_rem[17:2]));
-    wire [1:0] vsa_b2      = va_adv1 ? 2'd2 : v_pa[1:0];
-    wire [1:0] vsa_b3      = va_adv1 ? 2'd3 : v_pa[1:0];
-    wire       va_wrap4    = !va_p1 && (v_ha + 17'd4 == v_Ha);
-    wire [16:0] v_ha_4     = (va_p1 || va_h1 || va_wrap4) ? 17'd0 : (v_ha + 17'd4);
-    wire [17:0] v_pa_4     = va_p1 ? 18'd0 :
-                             va_h1 ? ((v_pa_rem == 18'd4) ? 18'd0 : (v_pa + 18'd4)) :
-                             va_wrap4 ? ((v_pa_rem == 18'd1) ? 18'd0 : (v_pa + 18'd1)) : v_pa;
-    wire [17:0] v_pa_rem_4 = va_p1 ? 18'd1 :
-                             va_h1 ? ((v_pa_rem == 18'd4) ? {1'b0, v_Pa} : (v_pa_rem - 18'd4)) :
-                             va_wrap4 ? ((v_pa_rem == 18'd1) ? {1'b0, v_Pa} : (v_pa_rem - 18'd1)) : v_pa_rem;
+    wire       va_can4       = va_p1 || (|v_ha_rem[16:2]) ||
+                               (va_h1 && (v_pa[1:0] == 2'd0) && (|v_pa_rem[17:2]));
+    wire [1:0] vsa_b2        = va_adv1 ? 2'd2 : v_pa[1:0];
+    wire [1:0] vsa_b3        = va_adv1 ? 2'd3 : v_pa[1:0];
+    wire       va_wrap4      = !va_p1 && (v_ha_rem == 17'd4);
+    wire [16:0] v_ha_4       = (va_p1 || va_h1 || va_wrap4) ? 17'd0 : (v_ha + 17'd4);
+    wire [16:0] v_ha_rem_4   = (va_p1 || va_h1 || va_wrap4) ? v_Ha  : (v_ha_rem - 17'd4);
+    wire [17:0] v_pa_4       = va_p1 ? 18'd0 :
+                               va_h1 ? ((v_pa_rem == 18'd4) ? 18'd0 : (v_pa + 18'd4)) :
+                               va_wrap4 ? ((v_pa_rem == 18'd1) ? 18'd0 : (v_pa + 18'd1)) : v_pa;
+    wire [17:0] v_pa_rem_4   = va_p1 ? 18'd1 :
+                               va_h1 ? ((v_pa_rem == 18'd4) ? {1'b0, v_Pa} : (v_pa_rem - 18'd4)) :
+                               va_wrap4 ? ((v_pa_rem == 18'd1) ? {1'b0, v_Pa} : (v_pa_rem - 18'd1)) : v_pa_rem;
 
-    wire       vb_can4   = vb_p1 || (v_hb + 17'd4 <= v_Hb) ||
-                           (vb_h1 && (v_pb[1:0] == 2'd0) && (v_pb + 17'd4 <= v_Pb));
-    wire [1:0] vsb_b2    = vb_adv1 ? 2'd2 : v_pb[1:0];
-    wire [1:0] vsb_b3    = vb_adv1 ? 2'd3 : v_pb[1:0];
-    wire       vb_wrap4  = !vb_p1 && (v_hb + 17'd4 == v_Hb);
-    wire [16:0] v_hb_4   = (vb_p1 || vb_h1 || vb_wrap4) ? 17'd0 : (v_hb + 17'd4);
-    wire [16:0] v_pb_4   = vb_p1 ? 17'd0 :
-                           vb_h1 ? ((v_pb + 17'd4 == v_Pb) ? 17'd0 : (v_pb + 17'd4)) :
-                           vb_wrap4 ? ((v_pb + 17'd1 == v_Pb) ? 17'd0 : (v_pb + 17'd1)) : v_pb;
+    wire       vb_can4       = vb_p1 || (|v_hb_rem[16:2]) ||
+                               (vb_h1 && (v_pb[1:0] == 2'd0) && (|v_pb_rem[16:2]));
+    wire [1:0] vsb_b2        = vb_adv1 ? 2'd2 : v_pb[1:0];
+    wire [1:0] vsb_b3        = vb_adv1 ? 2'd3 : v_pb[1:0];
+    wire       vb_wrap4      = !vb_p1 && (v_hb_rem == 17'd4);
+    wire [16:0] v_hb_4       = (vb_p1 || vb_h1 || vb_wrap4) ? 17'd0 : (v_hb + 17'd4);
+    wire [16:0] v_hb_rem_4   = (vb_p1 || vb_h1 || vb_wrap4) ? v_Hb  : (v_hb_rem - 17'd4);
+    wire [16:0] v_pb_4       = vb_p1 ? 17'd0 :
+                               vb_h1 ? ((v_pb_rem == 17'd4) ? 17'd0 : (v_pb + 17'd4)) :
+                               vb_wrap4 ? ((v_pb_rem == 17'd1) ? 17'd0 : (v_pb + 17'd1)) : v_pb;
+    wire [16:0] v_pb_rem_4   = vb_p1 ? 17'd1 :
+                               vb_h1 ? ((v_pb_rem == 17'd4) ? v_Pb : (v_pb_rem - 17'd4)) :
+                               vb_wrap4 ? ((v_pb_rem == 17'd1) ? v_Pb : (v_pb_rem - 17'd1)) : v_pb_rem;
 
     wire       v_quad    = !v_ln && (v_cnt == 2'd0) &&
                            (!(v_nof || wb_active) || (|v_rem[16:2])) &&
@@ -1216,7 +1228,8 @@ module NPU (
             wb_beats <= 5'd0;  wb_bleft <= 5'd0;  wb_ost <= 3'd0;
             to_X <= 1'b0;  to_B <= 1'b0;  rd_left <= 17'd0;  burst_beats <= 9'd0;
             v_kind <= 3'd0;  v_Ha <= 17'd1;  v_Pa <= 17'd1;  v_Hb <= 17'd1;  v_Pb <= 17'd1;
-            v_ha <= 17'd0;  v_pa <= 18'd0;  v_pa_rem <= 18'd1;  v_hb <= 17'd0;  v_pb <= 17'd0;
+            v_ha <= 17'd0;  v_ha_rem <= 17'd1;  v_pa <= 18'd0;  v_pa_rem <= 18'd1;
+            v_hb <= 17'd0;  v_hb_rem <= 17'd1;  v_pb <= 17'd0;  v_pb_rem <= 17'd1;
             v_active <= 1'b0;  v_cnt <= 2'd0;  vf_wr <= 5'd0;  vf_rd <= 5'd0;  vf_cnt <= 6'd0;
             v_nof <= 1'b0;  v_keep <= 1'b0;  v_n <= 17'd0;  v_ecnt <= 17'd0;  v_rem <= 17'd0;  v_kw <= 14'd0;  v_lr <= 8'd0;
             v_rlen <= 17'd0;  v_rcnt <= 17'd0;  v_row <= 9'd0;  v_racc <= 32'sd0;  vv10 <= 1'b0;  vd10 <= 1'b0;  vq10 <= 1'b0;
@@ -1304,11 +1317,14 @@ module NPU (
             // VEC engine: issue 1, 2, or 4 elements per cycle and advance address generators.
             if (v_go) begin
                 v_ha     <= v_quad ? v_ha_4     : (v_dual ? v_ha_2     : (va_wrap ? 17'd0 : v_ha + 1'b1));
+                v_ha_rem <= v_quad ? v_ha_rem_4 : (v_dual ? v_ha_rem_2 : (va_wrap ? v_Ha  : v_ha_rem - 17'd1));
                 v_pa     <= v_quad ? v_pa_4     : (v_dual ? v_pa_2     : va_next);
                 v_pa_rem <= v_quad ? v_pa_rem_4 : (v_dual ? v_pa_rem_2 : va_rem_next);
                 run_xa   <= v_quad ? v_pa_4[17:2] : (v_dual ? v_pa_2[17:2] : va_next[17:2]);
-                v_hb     <= v_quad ? v_hb_4 : (v_dual ? v_hb_2 : (vb_wrap ? 17'd0 : v_hb + 1'b1));
-                v_pb     <= v_quad ? v_pb_4 : (v_dual ? v_pb_2 : vb_next);
+                v_hb     <= v_quad ? v_hb_4     : (v_dual ? v_hb_2     : (vb_wrap ? 17'd0 : v_hb + 1'b1));
+                v_hb_rem <= v_quad ? v_hb_rem_4 : (v_dual ? v_hb_rem_2 : (vb_wrap ? v_Hb  : v_hb_rem - 17'd1));
+                v_pb     <= v_quad ? v_pb_4     : (v_dual ? v_pb_2     : vb_next);
+                v_pb_rem <= v_quad ? v_pb_rem_4 : (v_dual ? v_pb_rem_2 : vb_rem_next);
                 v_cnt    <= v_cnt + (v_quad ? 2'd0 : (v_dual ? 2'd2 : 2'd1));
                 v_ecnt   <= v_ecnt + (v_quad ? 17'd4 : (v_dual ? 17'd2 : 17'd1));
                 v_rem    <= v_rem - (v_quad ? 17'd4 : (v_dual ? 17'd2 : 17'd1));
@@ -1742,7 +1758,8 @@ module NPU (
 
                 // ===== VEC START: registered init decoupled from npu_cmd =====
                 S_VSTART: begin
-                    v_ha <= 17'd0;  v_pa <= 18'd0;  v_pa_rem <= {1'b0, v_Pa};  v_hb <= 17'd0;  v_pb <= 17'd0;
+                    v_ha <= 17'd0;  v_ha_rem <= v_Ha;  v_pa <= 18'd0;  v_pa_rem <= {1'b0, v_Pa};
+                    v_hb <= 17'd0;  v_hb_rem <= v_Hb;  v_pb <= 17'd0;  v_pb_rem <= v_Pb;
                     run_xa <= 16'd0;
                     v_cnt  <= 2'd0;
                     vf_wr  <= 5'd0;  vf_rd <= 5'd0;  vf_cnt <= 6'd0;

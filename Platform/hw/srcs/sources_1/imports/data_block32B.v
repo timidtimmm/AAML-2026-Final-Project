@@ -28,8 +28,9 @@ module data_block32B(
     input tag_eq,
     input mem_wr,
     input [3:0]mask,
-    input [8:0]index,
-    input [2:0]word_offset, 
+    input [7:0]index,
+    input [2:0]word_offset,
+    input [2:0]read_offset,
     input data_sel_mem,
     input [31:0]cpu_data_i,
     input [255:0]mem_data_i,
@@ -50,7 +51,7 @@ module data_block32B(
             wire [3:0] bank_we     = non_tag_we | (idle_we_pre & {4{vld_o & tag_eq}});
             wire [31:0] bank_din   = data_sel_mem ? mem_data_i[j*32 + 31 -: 32] : cpu_data_i;
             SDPBRAMD #(
-                .ADDR_WIDTH(9)
+                .ADDR_WIDTH(8)
             ) b (
                 .clk(clk), 
                 .we(bank_we), 
@@ -63,7 +64,7 @@ module data_block32B(
     endgenerate
     
     // read policy //
-    assign cpu_data_o = word_o[word_offset];
+    assign cpu_data_o = word_o[read_offset];
     assign mem_data_o = {word_o[7],word_o[6],word_o[5],word_o[4],word_o[3],word_o[2],word_o[1],word_o[0]};
     
     

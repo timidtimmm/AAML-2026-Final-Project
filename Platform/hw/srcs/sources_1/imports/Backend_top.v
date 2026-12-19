@@ -141,16 +141,21 @@ wire EX_jalr_mispredicted = EX_ras_predicted_out &&
      ({EX_jalr_target_out[31:2], 2'b0} != EX_ras_predicted_pc_out));
 wire EX_jalr_needs_flush = EX_is_jalr &&
     (!EX_ras_predicted_out || EX_jalr_mispredicted);
-wire control_direction_miss =
-    (EX_is_br_out && (EX_pred_taken_out != br_taken)) ||
-    (EX_is_j_out && !EX_is_jalr && !EX_pred_taken_out) ||
-    EX_jalr_needs_flush;
-wire control_mispredict = control_resolved &&
-                          control_direction_miss;
-
 wire fencei_flush = EX_pc_valid_out && EX_done && EX_fetch_invalid_out;
 
-(* max_fanout = 32 *) wire redirect_flush = control_mispredict | fencei_flush;
+// Pre-compute both br_taken branches off early signals so late br_taken drives a single mux LUT.
+(* dont_touch = "yes" *) wire mispred_if_br1 = control_resolved &&
+    ((EX_is_br_out && !EX_pred_taken_out) ||
+     (EX_is_j_out && !EX_is_jalr && !EX_pred_taken_out) ||
+     EX_jalr_needs_flush);
+(* dont_touch = "yes" *) wire mispred_if_br0 = control_resolved &&
+    ((EX_is_br_out && EX_pred_taken_out) ||
+     (EX_is_j_out && !EX_is_jalr && !EX_pred_taken_out) ||
+     EX_jalr_needs_flush);
+(* dont_touch = "yes" *) wire flush_if_br1 = mispred_if_br1 | fencei_flush;
+(* dont_touch = "yes" *) wire flush_if_br0 = mispred_if_br0 | fencei_flush;
+wire control_mispredict = br_taken ? mispred_if_br1 : mispred_if_br0;
+wire redirect_flush     = br_taken ? flush_if_br1   : flush_if_br0;
 
 // RAS speculative redirect -- see RAS.v's header comment for why this is
 // guaranteed mutually exclusive with redirect_flush firing the same cycle.
@@ -171,8 +176,9 @@ wire ras_clear;
 wire ras_stall_clear;
 
 // Boolean-equivalent to redirect_flush | ras_predict_valid, without hopping redirect_flush through RAS.
-(* max_fanout = 16 *) wire redirect_valid_w = redirect_flush | ras_predict_raw;
-assign redirect_valid_o = redirect_valid_w;
+(* dont_touch = "yes" *) wire redir_if_br1 = flush_if_br1 | ras_predict_raw;
+(* dont_touch = "yes" *) wire redir_if_br0 = flush_if_br0 | ras_predict_raw;
+assign redirect_valid_o = br_taken ? redir_if_br1 : redir_if_br0;
 assign redirect_pc_o    = redirect_flush
     ? (control_mispredict ? control_next_pc : EX_pc_p4_out)
     : ras_predict_pc;

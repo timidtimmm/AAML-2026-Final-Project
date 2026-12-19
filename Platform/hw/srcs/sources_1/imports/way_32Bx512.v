@@ -30,11 +30,12 @@ module way_32Bx512(
 	input wr_vld,
 	input wr_dty,
     input [3:0]mask, //
-    input [17:0]tag_i,
-    input [8:0]index,
-    input [8:0]index_hi,
-    input [8:0]data_index,
+    input [18:0]tag_i,
+    input [7:0]index,
+    input [7:0]index_hi,
+    input [7:0]data_index,
     input [2:0]word_offset, // equal to the first three of 5 bits offset.
+    input [2:0]read_offset,
     input data_sel_mem,
     input [31:0]cpu_data_i,
     input [255:0]mem_data_i,
@@ -45,7 +46,7 @@ module way_32Bx512(
     output [255:0]mem_data_o,
     output vld_o,
     output dty_o,
-    output [17:0]tag_o
+    output [18:0]tag_o
 );
     // parameter definition //
     // wire write = cpu_wr | mem_wr;
@@ -53,7 +54,7 @@ module way_32Bx512(
     // instance struction //
     DistributedRAM #(
         .DATA_WIDTH(1),
-        .ADDR_WIDTH(9)
+        .ADDR_WIDTH(8)
     ) vld_arr (
         .a(index),
         .d(vld_i),
@@ -64,7 +65,7 @@ module way_32Bx512(
     
     DistributedRAM #(
         .DATA_WIDTH(1),
-        .ADDR_WIDTH(9)
+        .ADDR_WIDTH(8)
     ) dty_arr (
         .a(index),
         .d(dty_i),
@@ -74,7 +75,7 @@ module way_32Bx512(
     );
     
     tag_block18b t_arr (.clk(clk), .write(mem_wr), .index_lo(index), .index_hi(index_hi), .tag_i(tag_i), .tag_o(tag_o));
-    data_block32B d_arr (.clk(clk), .idle_wr_en(idle_wr_en), .recomp_wr(recomp_wr), .vld_o(vld_o), .tag_eq(tag_eq), .mem_wr(mem_wr), .mask(mask), .index(data_index), .word_offset(word_offset), .data_sel_mem(data_sel_mem), .cpu_data_i(cpu_data_i), .mem_data_i(mem_data_i), .cpu_data_o(cpu_data_o), .mem_data_o(mem_data_o));
+    data_block32B d_arr (.clk(clk), .idle_wr_en(idle_wr_en), .recomp_wr(recomp_wr), .vld_o(vld_o), .tag_eq(tag_eq), .mem_wr(mem_wr), .mask(mask), .index(data_index), .word_offset(word_offset), .read_offset(read_offset), .data_sel_mem(data_sel_mem), .cpu_data_i(cpu_data_i), .mem_data_i(mem_data_i), .cpu_data_o(cpu_data_o), .mem_data_o(mem_data_o));
     
     // input logic //
     
