@@ -316,6 +316,8 @@ module NPU (
     wire       npu_cmd    = (state == S_IDLE) && (NPU_start || cmd_pend) && cmd_ok;
     wire       set_cmd    = (state == S_IDLE) && (NPU_start || cmd_pend) && (cf3 == F3_SET);
     wire       sm_set_cmd = (state == S_IDLE) && (NPU_start || cmd_pend) && (cf3 == F3_SMX);
+    wire       load_x_cmd = (state == S_IDLE) && (NPU_start || cmd_pend) && (cf3 == F3_LOAD_X) && quiet && !wb_busy;
+    wire       run_cmd    = (state == S_IDLE) && (NPU_start || cmd_pend) && (cf3 == F3_RUN) && !run_busy;
     (* max_fanout = 32 *) wire set_chan_en = set_cmd && (rs1_i[15:12] == 4'd0);
 
     // ---- requant 參數（SET 設定）----
@@ -1710,21 +1712,34 @@ module NPU (
                 default: wb_state <= WB_IDLE;
             endcase
 
+            // Dedicated F3_LOAD_X and F3_RUN decode bypasses cmd_ok to decouple rd_left/run CEs from rs1_i.
+            if (load_x_cmd) begin
+                M_AXI_ARADDR <= rs1_i;
+                rd_left      <= rs2_i[16:0];
+                r_left       <= rs2_i[16:0];
+                r_busy       <= (rs2_i[16:0] != 17'd0);
+                to_X         <= 1'b1;
+                to_B         <= rs2_i[31];
+                x_widx       <= 16'd0;
+                if (rs2_i[16:0] != 17'd0) ld_state <= LD_PREP;
+                if (rs2_i[16:0] == 17'd0 || rs2_i[30]) npu_done_r <= 1'b1;
+                else state <= S_LDWAIT;
+            end
+            if (run_cmd) begin
+                M_r        <= rs1_i[8:0] + rs1_i[16];
+                ones_r     <= rs1_i[16];
+                onesw_r    <= rs1_i[17];
+                run_wb     <= rs1_i[18];
+                run_cb     <= rs1_i[19];
+                Kw_r       <= {1'b0, rs2_i[9:1]};
+                run_pend   <= !(rs2_i[9:1] == 9'd0 || (rs1_i[8:0] + rs1_i[16]) == 9'd0);
+                npu_done_r <= 1'b1;
+            end
+
             case (state)
                 S_IDLE: if (npu_cmd) begin
                     case (funct3_i[2:0])
-                        F3_LOAD_X: begin   // sync unless rs2[30] = 1 (async for streaming VEC / SMX)
-                            M_AXI_ARADDR <= rs1_i;
-                            rd_left      <= rs2_i[16:0];
-                            r_left       <= rs2_i[16:0];
-                            r_busy       <= (rs2_i[16:0] != 17'd0);
-                            to_X         <= 1'b1;
-                            to_B         <= rs2_i[31];
-                            x_widx       <= 16'd0;
-                            if (rs2_i[16:0] != 17'd0) ld_state <= LD_PREP;
-                            if (rs2_i[16:0] == 17'd0 || rs2_i[30]) npu_done_r <= 1'b1;
-                            else state <= S_LDWAIT;
-                        end
+                        F3_LOAD_X: ;   // handled above via load_x_cmd
                         F3_LOAD_W: begin   // async: load into W bank rs2[24]
                             M_AXI_ARADDR <= rs1_i;
                             ld_Kw        <= rs2_i[9:0];
@@ -1737,16 +1752,7 @@ module NPU (
                             if (rs2_i[9:0] != 10'd0 && rs2_i[20:16] != 5'd0) ld_state <= LD_WMUL;
                             npu_done_r   <= 1'b1;
                         end
-                        F3_RUN: begin      // async: W bank rs1[18], C bank rs1[19]
-                            M_r          <= rs1_i[8:0] + rs1_i[16];
-                            ones_r       <= rs1_i[16];
-                            onesw_r      <= rs1_i[17];
-                            run_wb       <= rs1_i[18];
-                            run_cb       <= rs1_i[19];
-                            Kw_r         <= {1'b0, rs2_i[9:1]};
-                            run_pend     <= !(rs2_i[9:1] == 9'd0 || (rs1_i[8:0] + rs1_i[16]) == 9'd0);
-                            npu_done_r   <= 1'b1;
-                        end
+                        F3_RUN: ;      // handled above via run_cmd
                         F3_READ_C: begin
                             rc_m         <= rs1_i[8:0];
                             rc_b         <= rs1_i[9];
