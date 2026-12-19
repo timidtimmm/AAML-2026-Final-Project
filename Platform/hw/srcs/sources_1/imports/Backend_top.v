@@ -171,7 +171,7 @@ wire EX_has_result = EX_done && EX_pc_valid_out && EX_is_impl_out;
 
 // All flow control lives in PipelineCtrl; these are the raw conditions it
 // works from, and the enables/clears it hands back.
-wire pc_en, ID_en, ID_clear, EX_en, EX_clear, MEM_en, MEM_clear, WB_en, WB_clear;
+wire pc_en, ID_en, ID_data_en_pc, ID_data_en_pc4, ID_data_en_inst, ID_clear, EX_en, EX_clear, MEM_en, MEM_clear, WB_en, WB_clear;
 wire ras_clear;
 wire ras_stall_clear;
 
@@ -179,9 +179,14 @@ wire ras_stall_clear;
 (* dont_touch = "yes" *) wire redir_if_br1 = flush_if_br1 | ras_predict_raw;
 (* dont_touch = "yes" *) wire redir_if_br0 = flush_if_br0 | ras_predict_raw;
 assign redirect_valid_o = br_taken ? redir_if_br1 : redir_if_br0;
-assign redirect_pc_o    = redirect_flush
-    ? (control_mispredict ? control_next_pc : EX_pc_p4_out)
+// Pre-compute redirect_pc_o for both br_taken outcomes so late br_taken drives a single mux LUT.
+(* dont_touch = "yes" *) wire [31:0] redir_pc_if_br1 = flush_if_br1
+    ? (mispred_if_br1 ? control_target : EX_pc_p4_out)
     : ras_predict_pc;
+(* dont_touch = "yes" *) wire [31:0] redir_pc_if_br0 = flush_if_br0
+    ? ((mispred_if_br0 && EX_is_j_out) ? control_target : EX_pc_p4_out)
+    : ras_predict_pc;
+assign redirect_pc_o = br_taken ? redir_pc_if_br1 : redir_pc_if_br0;
 
 assign invalidate_o = fencei_flush;
 
@@ -221,6 +226,7 @@ PipelineCtrl m_PipelineCtrl(
     .req_inst_o (req_inst_o),
     .pc_en      (pc_en),
     .ID_en      (ID_en),  .ID_clear  (ID_clear),
+    .ID_data_en_pc (ID_data_en_pc), .ID_data_en_pc4 (ID_data_en_pc4), .ID_data_en_inst (ID_data_en_inst),
     .EX_en      (EX_en),  .EX_clear  (EX_clear),
     .MEM_en     (MEM_en), .MEM_clear (MEM_clear),
     .WB_en      (WB_en),  .WB_clear  (WB_clear),
@@ -240,7 +246,9 @@ wire [1:0]  bypass_sel;
 wire [31:0] inst_pc_p4 = inst_pc_i + 32'd4;
 
 Decode m_ID(
-    .clk             (clk), .rst_n           (rst_n), .en              (ID_en), .data_en         (pc_en), .clear           (ID_clear),
+    .clk             (clk), .rst_n           (rst_n), .en              (ID_en),
+    .data_en_pc      (ID_data_en_pc), .data_en_pc4 (ID_data_en_pc4), .data_en_inst (ID_data_en_inst),
+    .clear           (ID_clear),
     .inst_valid_i    (inst_rdy_i), .pc_i            (inst_pc_i), .pc_p4_i         (inst_pc_p4), .inst_i          (inst_i),
     .pc_valid_o      (ID_pc_valid_out), .pc_o            (ID_pc_out), .pc_p4_o         (ID_pc_p4_out), .inst_o          (ID_inst_out),
     .rs1_o           (decode_rs1), .rs2_o           (decode_rs2), .rs3_o           (decode_rs3), .rd_o            (decode_rd),

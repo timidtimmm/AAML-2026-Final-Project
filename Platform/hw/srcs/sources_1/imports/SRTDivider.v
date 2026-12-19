@@ -75,13 +75,40 @@ module SRTDivider (
     assign d_zero = ~(|r_d_o[20]);
     assign d_one = (r_shift_o[20] == 5'd31); // |divisor| == 1: initial r ~ d breaks SRT bound r <= 2/3 d, bypass
 
-    assign quotient = d_zero ? -1 :
-                      d_one  ? (r_d_sign_o[20] & (~r_unsign_o[20]) ? -r_r_o[20] : r_r_o[20]) :
-                      (r_r_sign_o[20] ^ r_d_sign_o[20]) & (~r_unsign_o[20]) ? -q_out : q_out; // divide by 0: q = -1
-    assign remain = d_zero ? r_r_o[20] : d_one ? 32'b0 : r_r_sign_o[20] & (~r_unsign_o[20]) ? -r_out[31:0] : r_out[31:0]; // divide by 0: r = r_input
+    // Pipeline final negation and output mux by 1 cycle to cut lvl=19 post-processing path.
+    reg        s21_valid;
+    reg [31:0] s21_q, s21_r, s21_orig_r;
+    reg        s21_d_zero, s21_d_one, s21_q_neg, s21_r_neg, s21_rem;
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            s21_valid  <= 1'b0;
+            s21_q      <= 32'd0;
+            s21_r      <= 32'd0;
+            s21_orig_r <= 32'd0;
+            s21_d_zero <= 1'b0;
+            s21_d_one  <= 1'b0;
+            s21_q_neg  <= 1'b0;
+            s21_r_neg  <= 1'b0;
+            s21_rem    <= 1'b0;
+        end else begin
+            s21_valid  <= r_start_o[20];
+            s21_q      <= q_out;
+            s21_r      <= r_out[31:0];
+            s21_orig_r <= r_r_o[20];
+            s21_d_zero <= d_zero;
+            s21_d_one  <= d_one;
+            s21_q_neg  <= (d_one ? r_d_sign_o[20] : (r_r_sign_o[20] ^ r_d_sign_o[20])) & (~r_unsign_o[20]);
+            s21_r_neg  <= r_r_sign_o[20] & (~r_unsign_o[20]);
+            s21_rem    <= r_rem_o[20];
+        end
+    end
 
-    assign DIV_out = r_rem_o[20] ? remain : quotient;
-    assign DIV_done = r_start_o[20];
+    wire [31:0] s21_q_base = s21_d_one ? s21_orig_r : s21_q;
+    assign quotient = s21_d_zero ? 32'hFFFF_FFFF : (s21_q_neg ? -s21_q_base : s21_q_base); // divide by 0: q = -1
+    assign remain   = s21_d_zero ? s21_orig_r : (s21_d_one ? 32'b0 : (s21_r_neg ? -s21_r : s21_r)); // divide by 0: r = r_input
+
+    assign DIV_out  = s21_rem ? remain : quotient;
+    assign DIV_done = s21_valid;
 
     // stage EX0
     DivideLeftShift m_DivideLeftShift(

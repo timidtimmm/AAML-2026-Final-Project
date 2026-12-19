@@ -98,6 +98,9 @@ module PipelineCtrl(
     // ---- stage registers ----
     output wire pc_en,
     output wire ID_en,
+    output wire ID_data_en_pc,
+    output wire ID_data_en_pc4,
+    output wire ID_data_en_inst,
     output wire ID_clear,
     output wire EX_en,
     output wire EX_clear,
@@ -146,8 +149,8 @@ wire admit_stall     = stall_no_hit | (mem_wait_hit & ~mem_confirmed_hit_i);
 // still working on. Deliberately mirrors admit_stall's condition, not plain
 // mem_busy_i: EX must NOT bubble merely because mem is busy any more, since
 // an admitted independent instruction has to be free to keep computing.
-(* max_fanout = 8 *) wire ex_clear_w = redirect_flush | mem_stall_other | (mem_wait_hit & ~mem_confirmed_hit_i);
-assign EX_clear = ex_clear_w;
+(* dont_touch = "yes" *) wire ex_clear_pre = redirect_flush | mem_stall_other;
+assign EX_clear = ex_clear_pre | (mem_wait_hit & ~mem_confirmed_hit_i);
 
 // RAS-only clear: a pessimistic (never-less-restrictive) version of EX_clear
 // that drops the ~mem_confirmed_hit_i qualifier. mem_confirmed_hit_i only
@@ -178,6 +181,12 @@ assign ras_clear_o       = redirect_flush | ras_stall_clear_o;
 // sitting in ID while otherwise stalled would never actually be squashed --
 // it would just sit frozen and be admitted once the unrelated stall cleared.
 assign pc_en    = ~admit_stall;
+(* dont_touch = "yes" *) wire id_data_en_pc_w   = ~stall_no_hit & (~mem_wait_hit | mem_confirmed_hit_i);
+(* dont_touch = "yes" *) wire id_data_en_pc4_w  = ~stall_no_hit & (~mem_wait_hit | mem_confirmed_hit_i);
+(* dont_touch = "yes" *) wire id_data_en_inst_w = ~stall_no_hit & (~mem_wait_hit | mem_confirmed_hit_i);
+assign ID_data_en_pc   = id_data_en_pc_w;
+assign ID_data_en_pc4  = id_data_en_pc4_w;
+assign ID_data_en_inst = id_data_en_inst_w;
 wire id_en_no_hit = redirect_flush | (~stall_no_hit & ~mem_wait_hit);
 wire id_en_on_hit = ~stall_no_hit;
 (* max_fanout = 16 *) wire id_en_w = id_en_no_hit | (id_en_on_hit & mem_confirmed_hit_i);

@@ -42,7 +42,8 @@ module way_32Bx512(
 	input vld_i,
 	input dty_i,
     
-    output [31:0]cpu_data_o,
+    output [31:0]cpu_data_lo_o,
+    output [31:0]cpu_data_hi_o,
     output [255:0]mem_data_o,
     output vld_o,
     output dty_o,
@@ -75,7 +76,7 @@ module way_32Bx512(
     );
     
     tag_block18b t_arr (.clk(clk), .write(mem_wr), .index_lo(index), .index_hi(index_hi), .tag_i(tag_i), .tag_o(tag_o));
-    data_block32B d_arr (.clk(clk), .idle_wr_en(idle_wr_en), .recomp_wr(recomp_wr), .vld_o(vld_o), .tag_eq(tag_eq), .mem_wr(mem_wr), .mask(mask), .index(data_index), .word_offset(word_offset), .read_offset(read_offset), .data_sel_mem(data_sel_mem), .cpu_data_i(cpu_data_i), .mem_data_i(mem_data_i), .cpu_data_o(cpu_data_o), .mem_data_o(mem_data_o));
+    data_block32B d_arr (.clk(clk), .idle_wr_en(idle_wr_en), .recomp_wr(recomp_wr), .vld_o(vld_o), .tag_eq(tag_eq), .mem_wr(mem_wr), .mask(mask), .index(data_index), .word_offset(word_offset), .read_offset(read_offset), .data_sel_mem(data_sel_mem), .cpu_data_i(cpu_data_i), .mem_data_i(mem_data_i), .cpu_data_lo_o(cpu_data_lo_o), .cpu_data_hi_o(cpu_data_hi_o), .mem_data_o(mem_data_o));
     
     // input logic //
     

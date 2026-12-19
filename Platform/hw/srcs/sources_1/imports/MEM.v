@@ -293,7 +293,7 @@ wire mem_fast_sign = reg_mem_ctrl_i[3] & (reg_mem_ctrl_i[1:0] != 2'b11) & reg_me
 wire mem_fast_lb   = (reg_mem_ctrl_i[2:0] == 3'b001) & reg_mem_rd_i;                    // mirrors lsu.v's lb_inst
 wire mem_fast_lh   = (reg_mem_ctrl_i[2:0] == 3'b010) & reg_mem_rd_i;                    // mirrors lsu.v's lh_inst
 
-// Compute byte/half selection and sign bit in parallel off dcache_resp_data_i.
+// Compute byte/half selection and replicated sign bits in parallel off dcache_resp_data_i.
 wire [7:0] fast_b0 = (reg_mem_mask_i == 4'b0010 || reg_mem_mask_i == 4'b0110) ? dcache_resp_data_i[15:8]  :
                      (reg_mem_mask_i == 4'b0100 || reg_mem_mask_i == 4'b1100) ? dcache_resp_data_i[23:16] :
                      (reg_mem_mask_i == 4'b1000)                              ? dcache_resp_data_i[31:24] :
@@ -301,12 +301,33 @@ wire [7:0] fast_b0 = (reg_mem_mask_i == 4'b0010 || reg_mem_mask_i == 4'b0110) ? 
 wire [7:0] fast_b1 = (reg_mem_mask_i == 4'b0110) ? dcache_resp_data_i[23:16] :
                      (reg_mem_mask_i == 4'b1100) ? dcache_resp_data_i[31:24] :
                                                    dcache_resp_data_i[15:8];
-wire fast_sign_bit = mem_fast_sign & ((mem_fast_lb & fast_b0[7]) | (mem_fast_lh & fast_b1[7]));
-wire [31:0] mem_fast_value_r =
-    (reg_mem_mask_i == 4'b1111) ? dcache_resp_data_i :
-    (reg_mem_mask_i == 4'b0011 || reg_mem_mask_i == 4'b0110 || reg_mem_mask_i == 4'b1100)
-        ? {{16{fast_sign_bit}}, fast_b1, fast_b0}
-        : {{24{fast_sign_bit}}, fast_b0};
+wire [1:0] fast_sign_sel = {
+    reg_mem_mask_i[3] | reg_mem_mask_i[2],
+    reg_mem_mask_i[3] | (~reg_mem_mask_i[2] & reg_mem_mask_i[1])
+};
+(* dont_touch = "yes" *) wire fast_sign_raw_a =
+    (fast_sign_sel == 2'd0) ? dcache_resp_data_i[7]  :
+    (fast_sign_sel == 2'd1) ? dcache_resp_data_i[15] :
+    (fast_sign_sel == 2'd2) ? dcache_resp_data_i[23] : dcache_resp_data_i[31];
+(* dont_touch = "yes" *) wire fast_sign_raw_b =
+    (fast_sign_sel == 2'd0) ? dcache_resp_data_i[7]  :
+    (fast_sign_sel == 2'd1) ? dcache_resp_data_i[15] :
+    (fast_sign_sel == 2'd2) ? dcache_resp_data_i[23] : dcache_resp_data_i[31];
+(* dont_touch = "yes" *) wire fast_sign_raw_c =
+    (fast_sign_sel == 2'd0) ? dcache_resp_data_i[7]  :
+    (fast_sign_sel == 2'd1) ? dcache_resp_data_i[15] :
+    (fast_sign_sel == 2'd2) ? dcache_resp_data_i[23] : dcache_resp_data_i[31];
+wire fast_sign_a = mem_fast_sign & fast_sign_raw_a;
+wire fast_sign_b = mem_fast_sign & fast_sign_raw_b;
+wire fast_sign_c = mem_fast_sign & fast_sign_raw_c;
+wire mem_fast_is_word = (reg_mem_mask_i == 4'b1111);
+wire mem_fast_is_half = (reg_mem_mask_i == 4'b0011 || reg_mem_mask_i == 4'b0110 || reg_mem_mask_i == 4'b1100);
+wire [31:0] mem_fast_value_r = {
+    mem_fast_is_word ? dcache_resp_data_i[31:24] : {8{fast_sign_c}},
+    mem_fast_is_word ? dcache_resp_data_i[23:16] : {8{fast_sign_b}},
+    mem_fast_is_word ? dcache_resp_data_i[15:8]  : (mem_fast_is_half ? fast_b1 : {8{fast_sign_a}}),
+    mem_fast_is_word ? dcache_resp_data_i[7:0]   : fast_b0
+};
 
 // ---- merged completion: single source of truth for Backend_top.v ----
 assign mem_writeback_valid_o = mem_fast_active ? dcache_resp_valid_i :

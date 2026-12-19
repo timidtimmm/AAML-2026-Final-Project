@@ -2,7 +2,9 @@ module ID_Reg (
     input  wire        clk,
     input  wire        rst_n,
     input  wire        en,
-    input  wire        data_en,
+    input  wire        data_en_pc,
+    input  wire        data_en_pc4,
+    input  wire        data_en_inst,
     input  wire        clear,
     input  wire        pc_valid_i,
     input  wire [31:0] pc_i,
@@ -13,8 +15,8 @@ module ID_Reg (
     input  wire [31:0] inst_i,
     output wire [31:0] inst_o
 );
-    PipelineRegister #(.WIDTH( 1)) reg_pc_valid (.clk(clk), .rst_n(rst_n), .clear(clear), .en(en),      .data_i(pc_valid_i), .data_o(pc_valid_o));
-    PipelineRegister #(.WIDTH(32)) reg_pc       (.clk(clk), .rst_n(rst_n), .clear(1'b0),  .en(data_en), .data_i(pc_i),       .data_o(pc_o));
-    PipelineRegister #(.WIDTH(32)) reg_pc4      (.clk(clk), .rst_n(rst_n), .clear(1'b0),  .en(data_en), .data_i(pc_p4_i),    .data_o(pc_p4_o));
-    PipelineRegister #(.WIDTH(32)) reg_inst     (.clk(clk), .rst_n(rst_n), .clear(1'b0),  .en(data_en), .data_i(inst_i),     .data_o(inst_o));
+    PipelineRegister #(.WIDTH( 1)) reg_pc_valid (.clk(clk), .rst_n(rst_n), .clear(clear), .en(en),           .data_i(pc_valid_i), .data_o(pc_valid_o));
+    PipelineRegister #(.WIDTH(32)) reg_pc       (.clk(clk), .rst_n(rst_n), .clear(1'b0),  .en(data_en_pc),   .data_i(pc_i),       .data_o(pc_o));
+    PipelineRegister #(.WIDTH(32)) reg_pc4      (.clk(clk), .rst_n(rst_n), .clear(1'b0),  .en(data_en_pc4),  .data_i(pc_p4_i),    .data_o(pc_p4_o));
+    PipelineRegister #(.WIDTH(32)) reg_inst     (.clk(clk), .rst_n(rst_n), .clear(1'b0),  .en(data_en_inst), .data_i(inst_i),     .data_o(inst_o));
 endmodule

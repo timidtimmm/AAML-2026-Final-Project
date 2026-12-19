@@ -2,7 +2,9 @@ module Decode (
     input clk,
     input rst_n,
     input en,
-    input data_en,
+    input data_en_pc,
+    input data_en_pc4,
+    input data_en_inst,
     input clear,
 
     input inst_valid_i,
@@ -127,7 +129,9 @@ ID_Reg m_ID_Reg(
     .rst_n(rst_n),
 
     .en(en),
-    .data_en(data_en),
+    .data_en_pc(data_en_pc),
+    .data_en_pc4(data_en_pc4),
+    .data_en_inst(data_en_inst),
     .clear(clear),
 
     .pc_valid_i(inst_valid_i),

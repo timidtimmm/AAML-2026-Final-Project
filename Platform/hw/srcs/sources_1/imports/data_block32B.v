@@ -34,7 +34,8 @@ module data_block32B(
     input data_sel_mem,
     input [31:0]cpu_data_i,
     input [255:0]mem_data_i,
-    output [31:0]cpu_data_o,
+    output [31:0]cpu_data_lo_o,
+    output [31:0]cpu_data_hi_o,
     output [255:0]mem_data_o
     );
     
@@ -63,8 +64,17 @@ module data_block32B(
         end
     endgenerate
     
-    // read policy //
-    assign cpu_data_o = word_o[read_offset];
+    // Split 8-to-1 read mux into two explicit 4-to-1 LUT6 halves so dcache_pro merges read_offset[2] with way select.
+    (* dont_touch = "yes" *) wire [31:0] cpu_lo4 =
+        (read_offset[1:0] == 2'd0) ? word_o[0] :
+        (read_offset[1:0] == 2'd1) ? word_o[1] :
+        (read_offset[1:0] == 2'd2) ? word_o[2] : word_o[3];
+    (* dont_touch = "yes" *) wire [31:0] cpu_hi4 =
+        (read_offset[1:0] == 2'd0) ? word_o[4] :
+        (read_offset[1:0] == 2'd1) ? word_o[5] :
+        (read_offset[1:0] == 2'd2) ? word_o[6] : word_o[7];
+    assign cpu_data_lo_o = cpu_lo4;
+    assign cpu_data_hi_o = cpu_hi4;
     assign mem_data_o = {word_o[7],word_o[6],word_o[5],word_o[4],word_o[3],word_o[2],word_o[1],word_o[0]};
     
     

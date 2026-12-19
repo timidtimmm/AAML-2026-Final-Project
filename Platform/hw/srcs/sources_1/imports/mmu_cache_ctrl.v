@@ -22,7 +22,7 @@ module mmu_cache_ctrl (
     ,input [31:0] dcache_wb_data_i
     ,output mmu_dcache_rd_o
     ,output mmu_dcache_wr_o
-    ,output reg [31:0] mmu_dcache_addr_o
+    ,(* max_fanout = 8 *) output reg [31:0] mmu_dcache_addr_o
     ,output reg [31:0] mmu_dcache_wr_data_o
     ,output reg [3:0] mmu_dcache_mask_o
     ,output mmu_dcachable_o
