@@ -676,6 +676,37 @@ bool GemvRowInt8(const OpData& data, const RuntimeShape& lhs_s, const int8_t* lh
             acc[4 * w + 2] = pk * ((int32_t)(ev[w] >> 16) - bias);
             acc[4 * w + 3] = pk * ((int32_t)(od[w] >> 16) - bias);
           }
+        } else if (K <= 256) {
+        // Skip zero P[k] entries (masked/zero-probability softmax positions).
+        int16_t nz_k[256];
+        int32_t nz_pk[256];
+        int nnz = 0;
+        for (int k = 0; k < K; ++k) {
+          const int32_t pk = lp[k] - zl;
+          if (pk != 0) {
+            nz_k[nnz] = (int16_t)k;
+            nz_pk[nnz] = pk;
+            ++nnz;
+          }
+        }
+        int c0 = 0;
+        for (; c0 + 8 <= N; c0 += 8) {
+          int32_t a0 = 0, a1 = 0, a2 = 0, a3 = 0, a4 = 0, a5 = 0, a6 = 0, a7 = 0;
+          const int8_t* rbase = rp + c0;
+          for (int i = 0; i < nnz; ++i) {
+            const int8_t* row = rbase + (size_t)nz_k[i] * row_stride;
+            const int32_t pk = nz_pk[i];
+            a0 += pk * row[0]; a1 += pk * row[1]; a2 += pk * row[2]; a3 += pk * row[3];
+            a4 += pk * row[4]; a5 += pk * row[5]; a6 += pk * row[6]; a7 += pk * row[7];
+          }
+          acc[c0] = a0; acc[c0 + 1] = a1; acc[c0 + 2] = a2; acc[c0 + 3] = a3;
+          acc[c0 + 4] = a4; acc[c0 + 5] = a5; acc[c0 + 6] = a6; acc[c0 + 7] = a7;
+        }
+        for (; c0 < N; ++c0) {
+          int32_t a = 0;
+          for (int i = 0; i < nnz; ++i) a += nz_pk[i] * rp[(size_t)nz_k[i] * row_stride + c0];
+          acc[c0] = a;
+        }
         } else {
         // 8 output channels at a time, accumulators in registers
         int c0 = 0;

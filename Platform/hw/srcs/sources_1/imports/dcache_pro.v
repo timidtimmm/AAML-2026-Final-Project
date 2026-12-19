@@ -389,7 +389,9 @@ module dcache_pro(
 					// else if(writeback_i) begin
 						// ns = (match1 & dty_1 | match0 & dty_0) ? WM : IDLE;
 					// end
-					else if(hit)begin
+					else begin
+						// wr_dty in IDLE is already gated by (vld & tag_eq), so skip hit here
+						// to keep the tag-compare path off dty_arr/I.
 						dty_i = cpu_req_wr;
 					end
 			// posted: the victim's data is with the bridge now, so it is clean

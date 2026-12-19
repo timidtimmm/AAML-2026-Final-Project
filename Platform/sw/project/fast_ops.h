@@ -471,12 +471,22 @@ const int8_t* npu_model_vec_last();   // host_npu.cc
 #endif
 namespace fastops {
 
+struct LutShadow {
+  const int32_t* vt1;
+  const int32_t* vt2;
+  const int32_t* lnt;
+};
+inline LutShadow& LutCache() {
+  static LutShadow s;   // .bss
+  return s;
+}
 // kind: 0 add, 1 sub, 2 mul, 3 squared difference. t1/t2: 256 entries, [v + 128]
 inline bool Vec(int kind, const int32_t* t1, const int32_t* t2, int32_t mult,
                 int shift, int32_t off, int32_t lo, int32_t hi,
                 const tflite::RuntimeShape& s1, const int8_t* a,
                 const tflite::RuntimeShape& s2, const int8_t* b,
-                const tflite::RuntimeShape& so, int8_t* out) {
+                const tflite::RuntimeShape& so, int8_t* out,
+                bool cache_tables = false) {
   constexpr int N = 5;
   if (s1.DimensionsCount() > N || s2.DimensionsCount() > N ||
       so.DimensionsCount() > N)
@@ -534,10 +544,21 @@ inline bool Vec(int kind, const int32_t* t1, const int32_t* t2, int32_t mult,
   op(NPU_SET, 0x2002, (uint32_t)off);
   op(NPU_SET, 0x2003, (uint32_t)lo);
   op(NPU_SET, 0x2004, (uint32_t)hi);
-  for (int v = 0; v < 256; ++v) {
-    op(NPU_SET, 0x3000u | (uint32_t)v, (uint32_t)t1[v]);
-    op(NPU_SET, 0x4000u | (uint32_t)v, (uint32_t)t2[v]);
+  LutShadow& lc = LutCache();
+  const bool load_t1 = !cache_tables || lc.vt1 != t1;
+  const bool load_t2 = !cache_tables || lc.vt2 != t2;
+  if (load_t1 && load_t2) {
+    for (int v = 0; v < 256; ++v) {
+      op(NPU_SET, 0x3000u | (uint32_t)v, (uint32_t)t1[v]);
+      op(NPU_SET, 0x4000u | (uint32_t)v, (uint32_t)t2[v]);
+    }
+  } else if (load_t1) {
+    for (int v = 0; v < 256; ++v) op(NPU_SET, 0x3000u | (uint32_t)v, (uint32_t)t1[v]);
+  } else if (load_t2) {
+    for (int v = 0; v < 256; ++v) op(NPU_SET, 0x4000u | (uint32_t)v, (uint32_t)t2[v]);
   }
+  lc.vt1 = cache_tables ? t1 : nullptr;
+  lc.vt2 = cache_tables ? t2 : nullptr;
   op(NPU_SET, 0x5000, (uint32_t)kind);
   op(NPU_SET, 0x5001, (uint32_t)Ha);
   op(NPU_SET, 0x5002, (uint32_t)Pa);
@@ -821,7 +842,7 @@ inline bool Scaled(ScaledKind kind, const tflite::ArithmeticParams& p,
   const int32_t off = p.output_offset;
   const int32_t lo = p.quantized_activation_min, hi = p.quantized_activation_max;
   if (Vec(kind == kAdd ? 0 : (kind == kSub ? 1 : 3), t.t1, t.t2,
-          p.output_multiplier, p.output_shift, off, lo, hi, s1, a, s2, b, so, out))
+          p.output_multiplier, p.output_shift, off, lo, hi, s1, a, s2, b, so, out, true))
     return true;
   const int32_t* t1 = t.t1 + 128;
   const int32_t* t2 = t.t2 + 128;
@@ -957,10 +978,19 @@ inline void LnTail(const LnTailArgs& a) {
   op(NPU_SET, 0x2002, (uint32_t)a.add->output_offset);
   op(NPU_SET, 0x2003, (uint32_t)a.add->quantized_activation_min);
   op(NPU_SET, 0x2004, (uint32_t)a.add->quantized_activation_max);
-  for (int v = 0; v < 256; ++v) {
-    op(NPU_SET, 0x3000u | (uint32_t)v, (uint32_t)to.t1[v]);
-    op(NPU_SET, 0x4000u | (uint32_t)v, (uint32_t)to.t2[v]);
-    op(NPU_SET, 0x7000u | (uint32_t)v, (uint32_t)ts.t2[v]);   // SUB: mm's table
+  LutShadow& lc = LutCache();
+  const bool load_t1 = (lc.vt1 != to.t1);
+  const bool load_t2 = (lc.vt2 != to.t2);
+  const bool load_lt = (lc.lnt != ts.t2);
+  if (load_t1 || load_t2 || load_lt) {
+    for (int v = 0; v < 256; ++v) {
+      if (load_t1) op(NPU_SET, 0x3000u | (uint32_t)v, (uint32_t)to.t1[v]);
+      if (load_t2) op(NPU_SET, 0x4000u | (uint32_t)v, (uint32_t)to.t2[v]);
+      if (load_lt) op(NPU_SET, 0x7000u | (uint32_t)v, (uint32_t)ts.t2[v]);   // SUB: mm's table
+    }
+    lc.vt1 = to.t1;
+    lc.vt2 = to.t2;
+    lc.lnt = ts.t2;
   }
   // the three MULs: mult, shift, off, min, max, offset of input 1, of input 2
   const tflite::ArithmeticParams* m[3] = {a.g, a.xm, a.mm};

@@ -214,21 +214,12 @@ assign MEM_clear = buffer_valid_i ? 1'b0 : ~EX_has_result;
 assign WB_en    = 1'b1;
 assign WB_clear = 1'b0;
 
-// Do not pop the frontend on the cycle a redirect is issued: that entry is
-// from the wrong path and is about to be flushed anyway.
-//
-// Deliberately NOT also gated on ras_redirect_valid_i here (unlike
-// ID_clear below): req_inst_o fans out to every entry of the frontend's
-// 16-deep instruction buffer (Inst_buf.v's pop_i), so tying it to
-// ras_redirect_valid_i -- which depends on EX_clear's full mem-busy/hazard
-// chain -- created a 21-logic-level, ~17ns critical path and blew timing
-// by -2.8ns (1808 failing endpoints) the first time this was tried. Safe
-// to omit: if req_inst_o wrongly pops one stale entry on a RAS-redirect
-// cycle, that entry is discarded harmlessly -- ID_clear (below) still
-// squashes it from ever becoming a real instruction, and the frontend's
-// own ibuf_flush_o (driven by the same redirect_valid_o that carries this
-// RAS pulse) discards the rest of the buffer's wrong-path contents anyway.
-wire req_inst_pre = inst_rdy_i & ~redirect_flush & ~stall_no_hit;
+// req_inst_o feeds only Inst_buf.req_inst_i -> IB_queue.pop_i. Do NOT gate it
+// on redirect_flush (or ras_redirect_valid_i): whenever a redirect fires,
+// redirect_valid_o drives IB_queue.flush_i, which strictly overrides pop_ok
+// in lB_queue.v, and ID_clear squashes ID. Keeping redirect_flush out cuts
+// the late branch/forwarding cone off m_ib_queue's count/rd_ptr registers.
+wire req_inst_pre = inst_rdy_i & ~stall_no_hit;
 assign req_inst_o = req_inst_pre & (~mem_wait_hit | mem_confirmed_hit_i);
 
 endmodule

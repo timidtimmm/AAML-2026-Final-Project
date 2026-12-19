@@ -33,7 +33,7 @@ reg [DATASIZE-1:0] ram_q[SLOTS-1:0];
 
 localparam PTR_WIDTH = $clog2(SLOTS);
 reg [PTR_WIDTH-1:0] wr_ptr;
-reg [PTR_WIDTH-1:0] rd_ptr;
+(* extract_enable = "no" *) reg [PTR_WIDTH-1:0] rd_ptr;
 (* extract_enable = "no" *) reg [CNT_WIDTH-1:0] count;
 (* extract_enable = "no" *) reg empty_r;
 
