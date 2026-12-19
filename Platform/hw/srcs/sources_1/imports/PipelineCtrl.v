@@ -180,13 +180,10 @@ assign ras_clear_o       = redirect_flush | ras_stall_clear_o;
 // clear is subordinate to en, so without this a wrong-path instruction
 // sitting in ID while otherwise stalled would never actually be squashed --
 // it would just sit frozen and be admitted once the unrelated stall cleared.
-assign pc_en    = ~admit_stall;
-(* dont_touch = "yes" *) wire id_data_en_pc_w   = ~stall_no_hit & (~mem_wait_hit | mem_confirmed_hit_i);
-(* dont_touch = "yes" *) wire id_data_en_pc4_w  = ~stall_no_hit & (~mem_wait_hit | mem_confirmed_hit_i);
-(* dont_touch = "yes" *) wire id_data_en_inst_w = ~stall_no_hit & (~mem_wait_hit | mem_confirmed_hit_i);
-assign ID_data_en_pc   = id_data_en_pc_w;
-assign ID_data_en_pc4  = id_data_en_pc4_w;
-assign ID_data_en_inst = id_data_en_inst_w;
+assign pc_en           = ~admit_stall;
+assign ID_data_en_pc   = pc_en;
+assign ID_data_en_pc4  = pc_en;
+assign ID_data_en_inst = pc_en;
 wire id_en_no_hit = redirect_flush | (~stall_no_hit & ~mem_wait_hit);
 wire id_en_on_hit = ~stall_no_hit;
 (* max_fanout = 16 *) wire id_en_w = id_en_no_hit | (id_en_on_hit & mem_confirmed_hit_i);
