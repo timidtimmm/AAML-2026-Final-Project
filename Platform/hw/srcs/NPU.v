@@ -605,9 +605,13 @@ module NPU (
 
     // Final stage: add output offset, clamp in parallel using pre-registered bounds, and pack 1, 2, or 4 bytes per cycle.
     reg signed [32:0] q_min_m_off, q_max_m_off;
+    reg [31:0]        q_mask_r, q_half_r, q_half_p1_r;
     always @(posedge clk) begin
         q_min_m_off <= $signed({q_min[31], q_min}) - $signed({q_off[31], q_off});
         q_max_m_off <= $signed({q_max[31], q_max}) - $signed({q_off[31], q_off});
+        q_mask_r    <= q_mask;
+        q_half_r    <= q_mask >> 1;
+        q_half_p1_r <= (q_mask >> 1) + 32'd1;
     end
     wire signed [31:0] v_o_raw  = vr + q_off;
     wire signed [31:0] v_o      = ($signed({vr[31], vr}) < q_min_m_off) ? q_min : (($signed({vr[31], vr}) > q_max_m_off) ? q_max : v_o_raw);
@@ -747,19 +751,19 @@ module NPU (
             t  = qp2[0] + 64'sd1073741824;
             h  = t[62:31];
             vr <= (h >>> q_right) +
-                  (((h & q_mask) > ((q_mask >> 1) + {31'd0, h[31]})) ? 32'sd1 : 32'sd0);
+                  ((h[31] ? ((h & q_mask_r) > q_half_p1_r) : ((h & q_mask_r) > q_half_r)) ? 32'sd1 : 32'sd0);
             t1 = qp2[1] + 64'sd1073741824;
             h1 = t1[62:31];
             vr_1 <= (h1 >>> q_right) +
-                    (((h1 & q_mask) > ((q_mask >> 1) + {31'd0, h1[31]})) ? 32'sd1 : 32'sd0);
+                    ((h1[31] ? ((h1 & q_mask_r) > q_half_p1_r) : ((h1 & q_mask_r) > q_half_r)) ? 32'sd1 : 32'sd0);
             t2 = qp2[2] + 64'sd1073741824;
             h2 = t2[62:31];
             vr_2 <= (h2 >>> q_right) +
-                    (((h2 & q_mask) > ((q_mask >> 1) + {31'd0, h2[31]})) ? 32'sd1 : 32'sd0);
+                    ((h2[31] ? ((h2 & q_mask_r) > q_half_p1_r) : ((h2 & q_mask_r) > q_half_r)) ? 32'sd1 : 32'sd0);
             t3 = qp2[3] + 64'sd1073741824;
             h3 = t3[62:31];
             vr_3 <= (h3 >>> q_right) +
-                    (((h3 & q_mask) > ((q_mask >> 1) + {31'd0, h3[31]})) ? 32'sd1 : 32'sd0);
+                    ((h3[31] ? ((h3 & q_mask_r) > q_half_p1_r) : ((h3 & q_mask_r) > q_half_r)) ? 32'sd1 : 32'sd0);
         end
     end
 
@@ -1117,12 +1121,36 @@ module NPU (
 
     // Shared 32x32 pipelined multipliers (no reset so Vivado absorbs qp/qp2 into DSP48E1 MREG/PREG).
     // Mutually exclusive across QSTART (qv3), SMX (sbv5), LayerNorm tail (v_ln), and non-LN VEC.
+    // Pre-register 4-way mode select 1 cycle early (2'd3=QSTART, 2'd2=SMX, 2'd1=LN, 2'd0=VEC)
+    // into 4 copies so sh_a2/b2/a3/b3 each map to a single LUT6 directly feeding the DSPs.
+    wire [1:0] sh23_sel_next = qv2 ? 2'd3 : (sbv4 ? 2'd2 : (v_ln_r ? 2'd1 : 2'd0));
+    (* equivalent_register_removal = "no" *) reg [1:0] sh23_sel_a2, sh23_sel_b2, sh23_sel_a3, sh23_sel_b3;
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            sh23_sel_a2 <= 2'd0;
+            sh23_sel_b2 <= 2'd0;
+            sh23_sel_a3 <= 2'd0;
+            sh23_sel_b3 <= 2'd0;
+        end else begin
+            sh23_sel_a2 <= sh23_sel_next;
+            sh23_sel_b2 <= sh23_sel_next;
+            sh23_sel_a3 <= sh23_sel_next;
+            sh23_sel_b3 <= sh23_sel_next;
+        end
+    end
+
     wire signed [31:0] sh_a0 = qv3  ? qa[0]  : va2;
     wire signed [31:0] sh_a1 = qv3  ? qa[1]  : va2_1;
-    wire signed [31:0] sh_a2 = qv3  ? qa[2]  : (sbv5 ? {1'b0, sb_e_r[30:0]}  : (v_ln ? ln_ba17   : va2_2));
-    wire signed [31:0] sh_b2 = qv3  ? q_mult : (sbv5 ? {1'b0, sb_sc5}        : (v_ln ? lb_m      : q_mult));
-    wire signed [31:0] sh_a3 = qv3  ? qa[3]  : (sbv5 ? {1'b0, sb_e1_r[30:0]} : (v_ln ? ln_ba17_1 : va2_3));
-    wire signed [31:0] sh_b3 = qv3  ? q_mult : (sbv5 ? {1'b0, sb_sc5}        : (v_ln ? lb_m      : q_mult));
+    wire signed [31:0] sh_a2 = (sh23_sel_a2 == 2'd3) ? qa[2] :
+                               (sh23_sel_a2 == 2'd2) ? {1'b0, sb_e_r[30:0]} :
+                               (sh23_sel_a2 == 2'd1) ? ln_ba17 : va2_2;
+    wire signed [31:0] sh_b2 = (sh23_sel_b2 == 2'd2) ? {1'b0, sb_sc5} :
+                               (sh23_sel_b2 == 2'd1) ? lb_m : q_mult;
+    wire signed [31:0] sh_a3 = (sh23_sel_a3 == 2'd3) ? qa[3] :
+                               (sh23_sel_a3 == 2'd2) ? {1'b0, sb_e1_r[30:0]} :
+                               (sh23_sel_a3 == 2'd1) ? ln_ba17_1 : va2_3;
+    wire signed [31:0] sh_b3 = (sh23_sel_b3 == 2'd2) ? {1'b0, sb_sc5} :
+                               (sh23_sel_b3 == 2'd1) ? lb_m : q_mult;
     always @(posedge clk) begin
         qp[0]  <= sh_a0 * q_mult;
         qp[1]  <= sh_a1 * q_mult;
@@ -1422,7 +1450,7 @@ module NPU (
                 t = qp2[qi] + 64'sd1073741824;
                 h = t[62:31];
                 qr[qi] <= (h >>> q_right) +
-                          (((h & q_mask) > ((q_mask >> 1) + {31'd0, h[31]})) ? 32'sd1 : 32'sd0);
+                          ((h[31] ? ((h & q_mask_r) > q_half_p1_r) : ((h & q_mask_r) > q_half_r)) ? 32'sd1 : 32'sd0);
             end
             // ===== 指令在等資源 =====
             if (state == S_IDLE && NPU_start && !cmd_ok) cmd_pend <= 1'b1;

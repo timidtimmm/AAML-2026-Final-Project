@@ -120,7 +120,7 @@ module dcache_pro(
     wire is_dty = lru ? dty_1 : dty_0;
 
     // hit_miss & replacement policy //
-    reg data_o_sel;
+    (* max_fanout = 8 *) reg data_o_sel;
 	wire vld_0,vld_1;
     wire tag_eq0 = (tag_i == tag_0);
     wire tag_eq1 = (tag_i == tag_1);

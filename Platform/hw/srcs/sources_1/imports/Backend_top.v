@@ -179,14 +179,18 @@ wire ras_stall_clear;
 (* dont_touch = "yes" *) wire redir_if_br1 = flush_if_br1 | ras_predict_raw;
 (* dont_touch = "yes" *) wire redir_if_br0 = flush_if_br0 | ras_predict_raw;
 assign redirect_valid_o = br_taken ? redir_if_br1 : redir_if_br0;
-// Pre-compute redirect_pc_o for both br_taken outcomes so late br_taken drives a single mux LUT.
+// Pre-compute redirect_pc_o with JALR control_target decoupled from late br_taken.
+wire [31:0] resolve_br_target = EX_pc_out + EX_imm_out;
+wire [31:0] br_jal_target     = {resolve_br_target[31:2], 2'b00};
+wire        jalr_redirect_en  = control_resolved && EX_jalr_needs_flush;
 (* dont_touch = "yes" *) wire [31:0] redir_pc_if_br1 = flush_if_br1
-    ? (mispred_if_br1 ? control_target : EX_pc_p4_out)
+    ? (mispred_if_br1 ? br_jal_target : EX_pc_p4_out)
     : ras_predict_pc;
 (* dont_touch = "yes" *) wire [31:0] redir_pc_if_br0 = flush_if_br0
-    ? ((mispred_if_br0 && EX_is_j_out) ? control_target : EX_pc_p4_out)
+    ? ((mispred_if_br0 && EX_is_j_out) ? br_jal_target : EX_pc_p4_out)
     : ras_predict_pc;
-assign redirect_pc_o = br_taken ? redir_pc_if_br1 : redir_pc_if_br0;
+(* dont_touch = "yes" *) wire [31:0] non_jalr_redir_pc = br_taken ? redir_pc_if_br1 : redir_pc_if_br0;
+assign redirect_pc_o = jalr_redirect_en ? control_target : non_jalr_redir_pc;
 
 assign invalidate_o = fencei_flush;
 
@@ -210,8 +214,7 @@ assign resolve_is_branch_o = control_resolved && EX_is_br_out;
 assign resolve_is_jump_o   = control_resolved && EX_is_j_out && !EX_is_jalr;
 assign resolve_taken_o     = control_taken;
 assign resolve_pc_o        = EX_pc_out;
-wire [31:0] resolve_br_target = EX_pc_out + EX_imm_out;
-assign resolve_target_o    = {resolve_br_target[31:2], 2'b00};
+assign resolve_target_o    = br_jal_target;
 
 PipelineCtrl m_PipelineCtrl(
     .redirect_flush (redirect_flush), .inst_rdy_i     (inst_rdy_i),
