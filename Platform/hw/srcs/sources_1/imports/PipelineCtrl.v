@@ -180,7 +180,7 @@ assign ras_clear_o       = redirect_flush | ras_stall_clear_o;
 assign pc_en    = ~admit_stall;
 wire id_en_no_hit = redirect_flush | (~stall_no_hit & ~mem_wait_hit);
 wire id_en_on_hit = ~stall_no_hit;
-(* max_fanout = 32 *) wire id_en_w = id_en_no_hit | (id_en_on_hit & mem_confirmed_hit_i);
+(* max_fanout = 16 *) wire id_en_w = id_en_no_hit | (id_en_on_hit & mem_confirmed_hit_i);
 assign ID_en    = id_en_w;
 assign ID_clear = redirect_flush | ras_redirect_valid_i;
 

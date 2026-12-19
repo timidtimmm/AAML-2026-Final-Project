@@ -21,8 +21,13 @@ module Register #(parameter sp_init = 65536) (
     assign x1_o = regs[1];
     assign x5_o = regs[5];
 
-    always @(negedge clk, negedge rst_n) begin
-        if(~rst_n) begin
+    (* max_fanout = 32 *) reg rst_n_neg;
+    always @(negedge clk) begin
+        rst_n_neg <= rst_n;
+    end
+
+    always @(negedge clk) begin
+        if(~rst_n_neg) begin
             regs[0] <= 0; regs[1] <= 0; regs[2] <= sp_init; regs[3] <= 0;
             regs[4] <= 0; regs[5] <= 0; regs[6] <= 0; regs[7] <= 0;
             regs[8] <= 0; regs[9] <= 0; regs[10] <= 0; regs[11] <= 0;

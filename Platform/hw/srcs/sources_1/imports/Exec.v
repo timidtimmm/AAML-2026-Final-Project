@@ -5,6 +5,8 @@ module Exec(
     
     ,input en
     ,input clear
+    ,input wire [1:0] EX_fwd1_sel_i
+    ,input wire [1:0] EX_fwd2_sel_i
     
     ,input is_impl_i
     ,input pc_valid_i
@@ -206,15 +208,9 @@ PipelineRegister #(.WIDTH(2))  reg_bypass_sel (.clk(clk), .rst_n(rst_n), .clear(
 PipelineRegister #(.WIDTH(1))  reg_fetch_invalid (.clk(clk), .rst_n(rst_n), .clear(clear), .en(en),  .data_i(fetch_invalid_i), .data_o(fetch_invalid_o));
 
 
-// Forwarding
-wire [1:0] EX_fwd1_sel;
-wire [1:0] EX_fwd2_sel;
-ForwardUnit m_Forward(
-    .EX_rs1(rs1_o), .EX_rs2(rs2_o), .EX_rs3(rs3_o),
-    .MEM_rd(MEM_rd_i), .MEM_reg_wr_en(MEM_reg_wr_en_i),
-    .WB_rd(WB_rd_i),   .WB_reg_wr_en(WB_reg_wr_en_i),
-    .EX_fwd_sel1(EX_fwd1_sel), .EX_fwd_sel2(EX_fwd2_sel)
-);
+// Forwarding selects are pre-registered in Backend_top.v.
+wire [1:0] EX_fwd1_sel = EX_fwd1_sel_i;
+wire [1:0] EX_fwd2_sel = EX_fwd2_sel_i;
 
 wire [31:0] current_fwd_data1;
 wire [31:0] current_fwd_data2;

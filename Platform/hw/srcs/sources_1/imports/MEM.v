@@ -82,6 +82,8 @@ module MEM
 
     // ---- dcache_pro.v -----------------------------------------------------
     ,output  [31:0]  dcache_daddr_o
+    ,output  [31:0]  dcache_fast_daddr_o
+    ,output          dcache_fast_sel_o
     ,output  [31:0]  dcache_data_o
     ,output  [ 3:0]  dcache_mask_o
     ,output          dcache_req_rd_o
@@ -275,8 +277,10 @@ always @(posedge clk_i or negedge rst_i) begin
         mem_fast_hold_r <= 1'b0;
 end
 wire mem_fast_hold = mem_fast_hold_r;
-assign dcache_daddr_o  = mem_fast_hold ? reg_mem_addr_i    : mmu_dcache_addr;
-assign dcache_data_o   = mem_fast_hold ? reg_mem_data_wr_i : mmu_dcache_data;
+assign dcache_daddr_o      = mmu_dcache_addr;
+assign dcache_fast_daddr_o = reg_mem_addr_i;
+assign dcache_fast_sel_o   = mem_fast_hold;
+assign dcache_data_o       = mem_fast_hold ? reg_mem_data_wr_i : mmu_dcache_data;
 assign dcache_mask_o   = mem_fast_hold ? reg_mem_mask_i    : mmu_dcache_mask;
 assign dcache_req_rd_o = dispatch_is_fast ? reg_mem_rd_i   : mmu_dcache_rd;
 assign dcache_req_wr_o = dispatch_is_fast ? reg_mem_wr_i   : mmu_dcache_wr;

@@ -171,7 +171,7 @@ wire ras_clear;
 wire ras_stall_clear;
 
 // Boolean-equivalent to redirect_flush | ras_predict_valid, without hopping redirect_flush through RAS.
-(* max_fanout = 32 *) wire redirect_valid_w = redirect_flush | ras_predict_raw;
+(* max_fanout = 16 *) wire redirect_valid_w = redirect_flush | ras_predict_raw;
 assign redirect_valid_o = redirect_valid_w;
 assign redirect_pc_o    = redirect_flush
     ? (control_mispredict ? control_next_pc : EX_pc_p4_out)
@@ -328,8 +328,35 @@ PipelineRegister #(.WIDTH(1)) m_EX_pred_taken (
 // Dedicated WB rd copy for ForwardUnit to avoid sharing m_Register's 66-fanout net.
 (* DONT_TOUCH = "true" *) reg [4:0] WB_fwd_rd_r;
 
+// Pre-compute EX forwarding selects one cycle ahead to keep WB_Reg -> ForwardUnit
+// off the BranchUnit -> redirect_valid critical path.
+wire [4:0] next_EX_rs1        = EX_en ? decode_rs1 : EX_rs1_out;
+wire [4:0] next_EX_rs2        = EX_en ? decode_rs2 : EX_rs2_out;
+wire [4:0] next_MEM_rd        = MEM_en ? (MEM_clear ? 5'd0 : (buffer_valid ? pending_rd : EX_rd_out)) : MEM_rd;
+wire       next_MEM_reg_wr_en = MEM_en ? (MEM_clear ? 1'b0 : (buffer_valid ? pending_reg_wr_en : EX_live_reg_wr_en)) : MEM_reg_wr_en;
+wire [4:0] next_WB_rd         = wb_rd;
+wire       next_WB_reg_wr_en  = wb_reg_wr_en;
+
+wire [1:0] next_EX_fwd1_sel = (next_MEM_reg_wr_en && (next_MEM_rd == next_EX_rs1)) ? 2'd2 :
+                              (next_WB_reg_wr_en  && (next_WB_rd  == next_EX_rs1)) ? 2'd0 : 2'd1;
+wire [1:0] next_EX_fwd2_sel = (next_MEM_reg_wr_en && (next_MEM_rd == next_EX_rs2)) ? 2'd2 :
+                              (next_WB_reg_wr_en  && (next_WB_rd  == next_EX_rs2)) ? 2'd0 : 2'd1;
+
+(* max_fanout = 8 *) reg [1:0] EX_fwd1_sel_r;
+(* max_fanout = 8 *) reg [1:0] EX_fwd2_sel_r;
+always @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin
+        EX_fwd1_sel_r <= 2'd1;
+        EX_fwd2_sel_r <= 2'd1;
+    end else begin
+        EX_fwd1_sel_r <= next_EX_fwd1_sel;
+        EX_fwd2_sel_r <= next_EX_fwd2_sel;
+    end
+end
+
 Exec m_EX(
     .clk              (clk), .rst_n            (rst_n), .en               (EX_en), .clear            (EX_clear),
+    .EX_fwd1_sel_i    (EX_fwd1_sel_r), .EX_fwd2_sel_i (EX_fwd2_sel_r),
     .is_impl_i        (is_impl), .pc_valid_i       (ID_pc_valid_out), .inst_i           (ID_inst_out),
     .pc_i             (ID_pc_out), .pc_p4_i          (ID_pc_p4_out), .reg_rd_data1_i   (reg_data1_out),
     .reg_rd_data2_i   (reg_data2_out), .imm_i            (decode_imm), .rd_i             (decode_rd),
@@ -572,7 +599,8 @@ MUL_DIV_top m_MUL_DIV_top(
 // MEM stage: LSU + MMU + the dcache fast path all live in MEM.v now, so this
 // is the whole memory subsystem interface -- one request in, one completion out.
 wire        mem_hit;
-wire [31:0] mem_dcache_daddr, mem_dcache_data;
+wire [31:0] mem_dcache_daddr, mem_dcache_fast_daddr, mem_dcache_data;
+wire        mem_dcache_fast_sel;
 wire [ 3:0] mem_dcache_mask;
 wire        mem_dcache_req_rd, mem_dcache_req_wr;
 wire        mem_dcache_flush, mem_dcache_invalidate, mem_dcache_writeback, mem_dcache_clean_all;
@@ -616,7 +644,8 @@ MEM m_MEM (
     .mem_busy_o          (mem_busy),
     .mem_confirmed_hit_o (mem_confirmed_hit),
 
-    .dcache_daddr_o      (mem_dcache_daddr), .dcache_data_o       (mem_dcache_data),
+    .dcache_daddr_o      (mem_dcache_daddr), .dcache_fast_daddr_o (mem_dcache_fast_daddr),
+    .dcache_fast_sel_o   (mem_dcache_fast_sel), .dcache_data_o       (mem_dcache_data),
     .dcache_mask_o       (mem_dcache_mask), .dcache_req_rd_o     (mem_dcache_req_rd),
     .dcache_req_wr_o     (mem_dcache_req_wr), .dcache_flush_o      (mem_dcache_flush),
     .dcache_invalidate_o (mem_dcache_invalidate), .dcache_writeback_o  (mem_dcache_writeback),
@@ -678,6 +707,7 @@ end
 
 dcache_pro m_dcache (
     .clk               (clk), .rst_n             (rst_n), .cpu_daddr_i       (mem_dcache_daddr),
+    .cpu_fast_daddr_i  (mem_dcache_fast_daddr), .cpu_fast_sel_i (mem_dcache_fast_sel),
     .cpu_data_i        (mem_dcache_data), .mask_i            (mem_dcache_mask), .cpu_req_wr        (mem_dcache_req_wr),
     .cpu_req_rd        (mem_dcache_req_rd), .cpu_data_o        (dcache_in_value_i), .dcache_rdy_o      (),
     .dcache_data_vld_o (dcache_in_valid_i), .d_exception       (), .hit_o             (dcache_hit_o), .invalidate_i      (mem_dcache_invalidate),
