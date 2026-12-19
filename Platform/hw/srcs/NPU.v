@@ -220,6 +220,7 @@ module NPU (
     localparam LD_IDLE = 3'd0;
     localparam LD_PREP = 3'd1;   // 算這次 burst 讀幾個
     localparam LD_AR   = 3'd2;
+    localparam LD_WMUL = 3'd3;   // 1-cycle registered load_w_words multiply
     localparam LD_NEXT = 3'd4;   // 還要再讀一段嗎？
     reg [2:0]  ld_state;
     // Read data may still be arriving after the last burst address is sent.
@@ -237,6 +238,7 @@ module NPU (
     wire       ld_busy = (ld_state != LD_IDLE) || r_busy || ww_en_0 || xw_en;
     reg        ld_wb;         // LOAD_W 寫進哪一個 W bank
     reg [9:0]  ld_Kw;         // LOAD_W：每條 lane 幾個 word
+    reg [4:0]  ld_lanes;      // LOAD_W：幾條 lane
     assign M_AXI_RREADY = r_busy;
 
     // X 寫入位置
@@ -304,8 +306,9 @@ module NPU (
                         (cf3 == F3_SMX)    ? ((rs1_i[31:28] == 4'd1) ? (!run_busy && !wb_busy && (!ld_busy || (to_X && !to_B))) :
                                               (rs1_i[31:28] != 4'd4 || (quiet && !wb_busy))) :
                         1'b1;
-    wire       npu_cmd = (state == S_IDLE) && (NPU_start || cmd_pend) && cmd_ok;
-    wire       set_cmd = (state == S_IDLE) && (NPU_start || cmd_pend) && (cf3 == F3_SET);
+    wire       npu_cmd    = (state == S_IDLE) && (NPU_start || cmd_pend) && cmd_ok;
+    wire       set_cmd    = (state == S_IDLE) && (NPU_start || cmd_pend) && (cf3 == F3_SET);
+    wire       sm_set_cmd = (state == S_IDLE) && (NPU_start || cmd_pend) && (cf3 == F3_SMX);
     (* max_fanout = 32 *) wire set_chan_en = set_cmd && (rs1_i[15:12] == 4'd0);
 
     // ---- requant 參數（SET 設定）----
@@ -579,8 +582,8 @@ module NPU (
     assign     NPU_done   = npu_done_r || fast_vread || fast_vpop || fast_set;
     assign     NPU_out    = (fast_vread || fast_vpop) ? vfifo[vf_rd] : npu_out_r;
 
-    // VEC READ / AXI4 WB pop
-    wire       v_rd_now = npu_cmd && (funct3_i[2:0] == F3_VEC) && (funct7_i[0] || (rs1_i[1:0] == 2'd1));
+    // VEC READ / AXI4 WB pop (decoupled from cmd_ok since READ always has cmd_ok == 1)
+    wire       v_rd_now = (state == S_IDLE) && (NPU_start || cmd_pend) && (cf3 == F3_VEC) && (funct7_i[0] || (rs1_i[1:0] == 2'd1));
     wire       wb_pop   = (wb_state == WB_AW && M_AXI_AWVALID && M_AXI_AWREADY) ||
                           (wb_state == WB_W  && M_AXI_WVALID  && M_AXI_WREADY && !M_AXI_WLAST);
     wire       v_pop    = (((state == S_VPOP) || v_rd_now) && (vf_cnt != 6'd0)) || wb_pop;
@@ -788,9 +791,6 @@ module NPU (
     reg signed [7:0]  ln_b21, ln_b21_1;
     wire signed [7:0] ln_g8, ln_xm14, ln_mm14;
     wire signed [7:0] ln_g8_1, ln_xm14_1, ln_mm14_1;
-    (* use_dsp = "no" *) wire signed [17:0] ln_gp3_1_w = ($signed(ln_q2[15:8]) + lg_oa) * (v_a1 + lg_ob);
-    (* use_dsp = "no" *) wire signed [19:0] ln_xp9_1_w = (ln_x8_1 + lx_oa) * (ln_g8_1 + lx_ob);
-    (* use_dsp = "no" *) wire signed [19:0] ln_mp9_1_w = (ln_mn8 + lm_oa) * (ln_g8_1 + lm_ob);
     wire [31:0] lb_mask = (32'd1 << lb_r) - 32'd1;
     always @(posedge clk) begin
         if (v_go) begin ln_c1 <= v_pa[8:0]; ln_r1 <= v_lr; end
@@ -799,7 +799,7 @@ module NPU (
         ln_c2 <= ln_c1;
         // 3: g product (rs + ou) * (gamma + ov)
         ln_gp3   <= ($signed(ln_q2[15:8]) + lg_oa) * (v_a + lg_ob);
-        ln_gp3_1 <= ln_gp3_1_w;
+        ln_gp3_1 <= ($signed(ln_q2[15:8]) + lg_oa) * (v_a1 + lg_ob);
         ln_x3    <= v_b;
         ln_x3_1  <= v_b1;
         ln_mn3   <= ln_q2[7:0];
@@ -812,8 +812,8 @@ module NPU (
         // 9: xm, mm products
         ln_xp9   <= (ln_x8 + lx_oa) * (ln_g8 + lx_ob);
         ln_mp9   <= (ln_mn8 + lm_oa) * (ln_g8 + lm_ob);
-        ln_xp9_1 <= ln_xp9_1_w;
-        ln_mp9_1 <= ln_mp9_1_w;
+        ln_xp9_1 <= (ln_x8_1 + lx_oa) * (ln_g8_1 + lx_ob);
+        ln_mp9_1 <= (ln_mn8 + lm_oa) * (ln_g8_1 + lm_ob);
         // 15: lookup; 16: requant input of bb; 17..21: bb requant via shared qp[2..3]/qp2[2..3]
         ln_t15    <= lnT[ln_mm14 + 8'd128];
         ln_cb15   <= lnC[ln_c14];
@@ -947,16 +947,16 @@ module NPU (
     wire signed [7:0] sb_b1  = xr2[{(sb_rj2 + 2'd1), 3'b000} +: 8];
 
     always @(posedge clk) begin
-        // Table and per-row parameter writes
-        if (sm_cmd && rs1_i[31:28] == 4'd5 && !rs1_i[8]) begin
+        // Table and per-row parameter writes (decoupled from cmd_ok since SET_TAB/SET_ROW always have cmd_ok == 1)
+        if (sm_set_cmd && rs1_i[31:28] == 4'd5 && !rs1_i[8]) begin
             sm_expT[rs1_i[7:0]]   <= rs2_i;
             sm_expT_b[rs1_i[7:0]] <= rs2_i;
         end
-        if (sm_cmd && rs1_i[31:28] == 4'd5 &&  rs1_i[8]) begin
+        if (sm_set_cmd && rs1_i[31:28] == 4'd5 &&  rs1_i[8]) begin
             sm_accT[rs1_i[7:0]]   <= rs2_i;
             sm_accT_b[rs1_i[7:0]] <= rs2_i;
         end
-        if (sm_cmd && rs1_i[31:28] == 4'd3) sp_mem[rs1_i[9:0]] <= {rs1_i[20:16], rs2_i[30:0]};
+        if (sm_set_cmd && rs1_i[31:28] == 4'd3) sp_mem[rs1_i[9:0]] <= {rs1_i[20:16], rs2_i[30:0]};
         sum_q <= sum_mem[sm_rd_r[9:0]];
 
         // ---- pass A ----
@@ -1154,7 +1154,7 @@ module NPU (
                    l9 <= l8;  vb9 <= vb8;  m9 <= m8;
     end
 
-    (* use_dsp = "no" *) wire [14:0] load_w_words = rs2_i[9:0] * rs2_i[20:16];
+    (* use_dsp = "no" *) wire [14:0] load_w_words = ld_Kw * ld_lanes;
 
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
@@ -1187,7 +1187,7 @@ module NPU (
             vsa1_3 <= 2'd0; vsa2_3 <= 2'd0; vsb1_3 <= 2'd0; vsb2_3 <= 2'd0;
             vres <= 32'd0;
             x_widx <= 16'd0;  w_lane <= 5'd0;  w_row <= 9'd0;  Kw_r <= 10'd1;
-            ld_state <= LD_IDLE;  ld_wb <= 1'b0;  ld_Kw <= 10'd1;
+            ld_state <= LD_IDLE;  ld_wb <= 1'b0;  ld_Kw <= 10'd1;  ld_lanes <= 5'd0;
             r_left <= 17'd0;  r_busy <= 1'b0;  ld_ost <= 2'd0;
             rs_state <= RS_IDLE;  run_pend <= 1'b0;  run_wb <= 1'b0;  run_cb <= 1'b0;
             rc_b <= 1'b0;  rc_csum <= 1'b0;  cmd_pend <= 1'b0;
@@ -1336,6 +1336,12 @@ module NPU (
 
             // ===== loader：AXI burst 讀，每段最多 256 個 word，切在 1KB 邊界 =====
             case (ld_state)
+                LD_WMUL: begin
+                    rd_left  <= {2'd0, load_w_words};
+                    r_left   <= {2'd0, load_w_words};
+                    r_busy   <= 1'b1;
+                    ld_state <= LD_PREP;
+                end
                 LD_PREP: begin
                     burst_beats   <= plan_beats;
                     M_AXI_ARVALID <= 1'b1;
@@ -1579,14 +1585,13 @@ module NPU (
                         F3_LOAD_W: begin   // async: load into W bank rs2[24]
                             M_AXI_ARADDR <= rs1_i;
                             ld_Kw        <= rs2_i[9:0];
+                            ld_lanes     <= rs2_i[20:16];
                             ld_wb        <= rs2_i[24];
-                            rd_left      <= {2'd0, load_w_words};
-                            r_left       <= {2'd0, load_w_words};
-                            r_busy       <= (rs2_i[9:0] != 10'd0 && rs2_i[20:16] != 5'd0);
+                            r_busy       <= 1'b0;
                             to_X         <= 1'b0;
                             w_lane       <= 5'd0;
                             w_row        <= 9'd0;
-                            if (rs2_i[9:0] != 10'd0 && rs2_i[20:16] != 5'd0) ld_state <= LD_PREP;
+                            if (rs2_i[9:0] != 10'd0 && rs2_i[20:16] != 5'd0) ld_state <= LD_WMUL;
                             npu_done_r   <= 1'b1;
                         end
                         F3_RUN: begin      // async: W bank rs1[18], C bank rs1[19]
