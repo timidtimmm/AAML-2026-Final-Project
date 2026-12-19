@@ -46,10 +46,11 @@ module SDPBRAMD #(
     // Single-port byte-write-enable WRITE_FIRST BRAM (waddr == raddr in data_block32B).
     wire [ADDR_WIDTH-1:0] addr = raddr;
     always @(posedge clk) begin
-        if (we[0]) begin ram[addr][7:0]   <= din[7:0];   dout[7:0]   <= din[7:0];   end else dout[7:0]   <= ram[addr][7:0];
-        if (we[1]) begin ram[addr][15:8]  <= din[15:8];  dout[15:8]  <= din[15:8];  end else dout[15:8]  <= ram[addr][15:8];
-        if (we[2]) begin ram[addr][23:16] <= din[23:16]; dout[23:16] <= din[23:16]; end else dout[23:16] <= ram[addr][23:16];
-        if (we[3]) begin ram[addr][31:24] <= din[31:24]; dout[31:24] <= din[31:24]; end else dout[31:24] <= ram[addr][31:24];
+        if (we[0]) ram[addr][7:0]   = din[7:0];
+        if (we[1]) ram[addr][15:8]  = din[15:8];
+        if (we[2]) ram[addr][23:16] = din[23:16];
+        if (we[3]) ram[addr][31:24] = din[31:24];
+        dout <= ram[addr];
     end
 
 endmodule
