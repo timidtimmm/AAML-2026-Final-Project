@@ -49,43 +49,24 @@ assign is_full = full;
 assign is_empty = empty;
 assign count_o = count;
 
+// Pre-compute next count/rd_ptr off early signals so late pop_i only drives one final mux LUT.
+(* dont_touch = "yes" *) wire [CNT_WIDTH-1:0] count_if_nopop = flush_i ? {CNT_WIDTH{1'b0}} : (push_ok ? (count + 1'b1) : count);
+(* dont_touch = "yes" *) wire [CNT_WIDTH-1:0] count_if_pop   = flush_i ? {CNT_WIDTH{1'b0}} : (push_ok ? count : (count - 1'b1));
+(* dont_touch = "yes" *) wire [PTR_WIDTH-1:0] rd_ptr_next_p1 = rd_ptr + 1'b1;
+
 always @(posedge clk_i or negedge rst_n) begin
     if (~rst_n) begin
         wr_ptr  <= 0;
         rd_ptr  <= 0;
         count   <= 0;
         empty_r <= 1'b1;
-    end else if (flush_i)begin // flush
-		wr_ptr  <= 0;
-		rd_ptr  <= 0;
-		count   <= 0;
-		empty_r <= 1'b1;
-	end else begin
-        // Push
-        if (push_ok) begin
-            wr_ptr <= wr_ptr + 1'b1;
-        end
+    end else begin
+        if (flush_i) wr_ptr <= 0;
+        else if (push_ok) wr_ptr <= wr_ptr + 1'b1;
 
-        // Pop
-        if (pop_ok) begin
-            rd_ptr <= rd_ptr + 1'b1;
-        end
-		
-
-
-        // Count Element
-        case ({push_ok, pop_ok})
-            2'b10: begin
-                count   <= count + 1;
-                empty_r <= 1'b0;
-            end
-            2'b01: begin
-                count   <= count - 1;
-                empty_r <= (count == 1);
-            end
-            default: count <= count;
-        endcase
-
+        rd_ptr  <= flush_i ? {PTR_WIDTH{1'b0}} : (pop_ok ? rd_ptr_next_p1 : rd_ptr);
+        count   <= pop_ok ? count_if_pop : count_if_nopop;
+        empty_r <= flush_i ? 1'b1 : (pop_ok ? (push_ok ? 1'b0 : (count == 1)) : (push_ok ? 1'b0 : empty_r));
     end
 end
 

@@ -199,7 +199,9 @@ module NPU (
     localparam S_SMRD1  = 5'd18;  // SMX READ_SUM：等第 r 列算完
     localparam S_SMRD2  = 5'd19;  // SMX READ_SUM：sum_mem 讀出
     localparam S_LDWAIT = 5'd20;  // LOAD_X：等 loader 讀完
-    localparam S_VSTART = 5'd21;  // VEC START: registered init off state
+    localparam S_VSTART    = 5'd21;  // VEC START: registered init off state
+    localparam S_SMSTART_A = 5'd22;  // SMX START_A: registered init off state
+    localparam S_SMSTART_B = 5'd23;  // SMX START_B: registered init off state
 
     reg [4:0]  state;
     reg [31:0] npu_out_r;
@@ -1667,36 +1669,19 @@ module NPU (
                         end
                         F3_SMX: begin
                             case (rs1_i[31:28])
-                                4'd1: begin   // START_A
+                                4'd1: begin   // START_A: capture params, init pointers on next cycle off state
                                     sm_L       <= rs1_i[8:0];
                                     sm_in_pad4 <= rs1_i[24];
                                     sm_rows    <= rs2_i[10:0];
-                                    sm_ba      <= 17'd0;  sm_rs <= 17'd0;  sm_c <= 9'd0;  sm_r <= 11'd0;
-                                    sm_ph      <= 1'b0;
-                                    sm_done    <= 11'd0;
-                                    run_xa     <= 16'd0;
-                                    sa_active  <= (rs1_i[8:0] != 9'd0) && (rs2_i[10:0] != 11'd0);
-                                    npu_done_r <= 1'b1;
+                                    state      <= S_SMSTART_A;
                                 end
                                 4'd2: begin   // READ_SUM
                                     sm_rd_r <= rs2_i[10:0];
                                     state   <= S_SMRD1;
                                 end
-                                4'd4: begin   // START_B
-                                    sm_ba     <= 17'd0;  sm_rs <= 17'd0;  sm_c <= 9'd0;  sm_r <= 11'd0;
-                                    sm_pad4   <= rs1_i[0];
-                                    sm_ob     <= 2'd0;
-                                    run_xa    <= 16'd0;
-                                    vf_wr     <= 5'd0;  vf_rd <= 5'd0;  vf_cnt <= 6'd0;
-                                    sb_active <= (sm_L != 9'd0) && (sm_rows != 11'd0);
-                                    if (wb_en && (sm_L != 9'd0) && (sm_rows != 11'd0)) begin
-                                        wb_active    <= 1'b1;
-                                        wb_cur_addr  <= wb_addr;
-                                        wb_row_base  <= wb_addr;
-                                        wb_rleft     <= wb_row_words;
-                                        wb_rows_left <= wb_rows;
-                                    end
-                                    npu_done_r <= 1'b1;
+                                4'd4: begin   // START_B: capture pad4, init pointers/WB on next cycle off state
+                                    sm_pad4 <= rs1_i[0];
+                                    state   <= S_SMSTART_B;
                                 end
                                 default: npu_done_r <= 1'b1;   // SET_ROW, SET_TAB
                             endcase
@@ -1724,6 +1709,34 @@ module NPU (
                     end
                     v_rcnt <= 17'd0;  v_row <= 9'd0;  v_racc <= 32'sd0;
                     v_ecnt <= 17'd0;  v_kw <= 14'd0;  v_lr <= 8'd0;
+                    npu_done_r <= 1'b1;
+                    state      <= S_IDLE;
+                end
+
+                // ===== SMX START_A/B: registered init decoupled from npu_cmd =====
+                S_SMSTART_A: begin
+                    sm_ba      <= 17'd0;  sm_rs <= 17'd0;  sm_c <= 9'd0;  sm_r <= 11'd0;
+                    sm_ph      <= 1'b0;
+                    sm_done    <= 11'd0;
+                    run_xa     <= 16'd0;
+                    sa_active  <= (sm_L != 9'd0) && (sm_rows != 11'd0);
+                    npu_done_r <= 1'b1;
+                    state      <= S_IDLE;
+                end
+
+                S_SMSTART_B: begin
+                    sm_ba     <= 17'd0;  sm_rs <= 17'd0;  sm_c <= 9'd0;  sm_r <= 11'd0;
+                    sm_ob     <= 2'd0;
+                    run_xa    <= 16'd0;
+                    vf_wr     <= 5'd0;  vf_rd <= 5'd0;  vf_cnt <= 6'd0;
+                    sb_active <= (sm_L != 9'd0) && (sm_rows != 11'd0);
+                    if (wb_en && (sm_L != 9'd0) && (sm_rows != 11'd0)) begin
+                        wb_active    <= 1'b1;
+                        wb_cur_addr  <= wb_addr;
+                        wb_row_base  <= wb_addr;
+                        wb_rleft     <= wb_row_words;
+                        wb_rows_left <= wb_rows;
+                    end
                     npu_done_r <= 1'b1;
                     state      <= S_IDLE;
                 end
