@@ -886,7 +886,7 @@ module NPU (
     reg [3:0]  sa_be1, sa_be2;                 // max phase active byte mask
     reg [1:0]  sas1, sas2;                     // first byte offset in word
     reg [9:0]  sar1, sar2, sar3, sar4, sar5;   // row index
-    reg signed [7:0] sm_mx;
+    (* extract_enable = "no" *) reg signed [7:0] sm_mx;
     reg [7:0]  sa_d, sa_d1;
     reg [31:0] sa_e, sa_e1, sa_acc;
 
@@ -895,14 +895,14 @@ module NPU (
     reg [1:0]  sm_ob;
     wire [9:0] sm_rstep = sm_in_pad4 ? (({1'b0, sm_L} + 10'd3) & ~10'd3) : {1'b0, sm_L};
     reg [1:0]  sb_rj1, sb_rj2;
-    reg        sbv1, sbv2, sbv3, sbv4, sbv5, sbv6, sbv7;
-    reg        sbd1, sbd2, sbd3, sbd4, sbd5, sbd6, sbd7;   // pass B dual-issue flag
-    reg [1:0]  sbj1, sbj2, sbj3, sbj4, sbj5, sbj6, sbj7;   // 輸出在 word 裡的第幾個 byte
-    reg        sbl1, sbl2, sbl3, sbl4, sbl5, sbl6, sbl7;   // 最後一個元素
+    reg        sbv1, sbv2, sbv3, sbv4, sbv5, sbv6, sbv7, sbv8;
+    reg        sbd1, sbd2, sbd3, sbd4, sbd5, sbd6, sbd7, sbd8;   // pass B dual-issue flag
+    reg [1:0]  sbj1, sbj2, sbj3, sbj4, sbj5, sbj6, sbj7, sbj8;   // 輸出在 word 裡的第幾個 byte
+    reg        sbl1, sbl2, sbl3, sbl4, sbl5, sbl6, sbl7, sbl8;   // 最後一個元素
     reg [7:0]  sb_d, sb_d1;
-    reg [30:0] sb_sc3, sb_sc4;
-    reg [4:0]  sb_ex3, sb_ex4, sb_ex5, sb_ex6;
-    reg [31:0] sb_e, sb_e1;
+    reg [30:0] sb_sc3, sb_sc4, sb_sc5;
+    reg [4:0]  sb_ex3, sb_ex4, sb_ex5, sb_ex6, sb_ex7;
+    reg [31:0] sb_e, sb_e1, sb_e_r, sb_e1_r;
     reg [31:0] sb_r, sb_r1;
     reg [23:0] sres;
 
@@ -942,8 +942,11 @@ module NPU (
     wire signed [7:0] sm_m3  = sa_be2[3] ? $signed(xr2[31:24]) : 8'sh80;
     wire signed [7:0] mx_01  = (sm_m1 > sm_m0) ? sm_m1 : sm_m0;
     wire signed [7:0] mx_23  = (sm_m3 > sm_m2) ? sm_m3 : sm_m2;
-    wire signed [7:0] mx_w   = (mx_23 > mx_01) ? mx_23 : mx_01;
-    wire signed [7:0] mx_new = (saf2 || mx_w > sm_mx) ? mx_w : sm_mx;
+    wire signed [7:0] mx_cur = saf2 ? 8'sh80 : sm_mx;
+    wire              gt_01c = (mx_01 > mx_cur);
+    wire              gt_23c = (mx_23 > mx_cur);
+    wire              gt_230 = (mx_23 > mx_01);
+    wire signed [7:0] mx_new = gt_01c ? (gt_230 ? mx_23 : mx_01) : (gt_23c ? mx_23 : mx_cur);
     wire signed [7:0] sb_b   = xr2[{sb_rj2, 3'b000} +: 8];
     wire signed [7:0] sb_b1  = xr2[{(sb_rj2 + 2'd1), 3'b000} +: 8];
 
@@ -982,61 +985,66 @@ module NPU (
         pm1_sp  <= sp_mem[sm_r[9:0]];
         pm2_max <= pm1_max;
         pm2_sp  <= pm1_sp;
-        sbj2 <= sbj1;  sbj3 <= sbj2;  sbj4 <= sbj3;  sbj5 <= sbj4;  sbj6 <= sbj5;  sbj7 <= sbj6;
-        sbd2 <= sbd1;  sbd3 <= sbd2;  sbd4 <= sbd3;  sbd5 <= sbd4;  sbd6 <= sbd5;  sbd7 <= sbd6;
+        sbj2 <= sbj1;  sbj3 <= sbj2;  sbj4 <= sbj3;  sbj5 <= sbj4;  sbj6 <= sbj5;  sbj7 <= sbj6;  sbj8 <= sbj7;
+        sbd2 <= sbd1;  sbd3 <= sbd2;  sbd4 <= sbd3;  sbd5 <= sbd4;  sbd6 <= sbd5;  sbd7 <= sbd6;  sbd8 <= sbd7;
         sb_rj2 <= sb_rj1;
-        sbl2 <= sbl1;  sbl3 <= sbl2;  sbl4 <= sbl3;  sbl5 <= sbl4;  sbl6 <= sbl5;  sbl7 <= sbl6;
+        sbl2 <= sbl1;  sbl3 <= sbl2;  sbl4 <= sbl3;  sbl5 <= sbl4;  sbl6 <= sbl5;  sbl7 <= sbl6;  sbl8 <= sbl7;
         // 2
         sb_d   <= pm2_max - sb_b;
         sb_d1  <= pm2_max - sb_b1;
         sb_sc3 <= pm2_sp[30:0];
         sb_ex3 <= pm2_sp[35:31];
-        // 3
+        // 3: BRAM lookup
         sb_e   <= sm_expT[sb_d];
         sb_e1  <= sm_expT_b[sb_d1];
         sb_sc4 <= sb_sc3;
         sb_ex4 <= sb_ex3;
-        // 4, 5: multiply uses shared qp[2..3]/qp2[2..3]; track exponent alongside.
-        sb_ex5 <= sb_ex4;
+        // 4: output reg (absorbs into RAMB18E1 DOA_REG=1)
+        sb_e_r  <= sb_e;
+        sb_e1_r <= sb_e1;
+        sb_sc5  <= sb_sc4;
+        sb_ex5  <= sb_ex4;
+        // 5, 6: multiply uses shared qp[2..3]/qp2[2..3]; track exponent alongside.
         sb_ex6 <= sb_ex5;
-        // 6：h = (p + 2^30) >> 31；RoundingDivideByPOT(h, exponent)（h ≥ 0）
+        sb_ex7 <= sb_ex6;
+        // 7：h = (p + 2^30) >> 31；RoundingDivideByPOT(h, exponent)（h ≥ 0）
         begin : smx_rdbp
             reg [62:0] t, t1;
             reg [31:0] h, h1, msk;
-            msk = (32'd1 << sb_ex6) - 32'd1;
+            msk = (32'd1 << sb_ex7) - 32'd1;
             t   = qp2[2][62:0] + 63'd1073741824;
             h   = {1'b0, t[61:31]};
-            sb_r <= (h >> sb_ex6) + (((h & msk) > (msk >> 1)) ? 32'd1 : 32'd0);
+            sb_r <= (h >> sb_ex7) + (((h & msk) > (msk >> 1)) ? 32'd1 : 32'd0);
             t1  = qp2[3][62:0] + 63'd1073741824;
             h1  = {1'b0, t1[61:31]};
-            sb_r1 <= (h1 >> sb_ex6) + (((h1 & msk) > (msk >> 1)) ? 32'd1 : 32'd0);
+            sb_r1 <= (h1 >> sb_ex7) + (((h1 & msk) > (msk >> 1)) ? 32'd1 : 32'd0);
         end
-        // 7：打包
-        if (sbv7 && !s_push) begin
-            if (sbd7) sres[15:0] <= {s_o1, s_o};
-            else      sres[sbj7*8 +: 8] <= s_o;
+        // 8：打包
+        if (sbv8 && !s_push) begin
+            if (sbd8) sres[15:0] <= {s_o1, s_o};
+            else      sres[sbj8*8 +: 8] <= s_o;
         end
     end
 
-    // 7：-128、clamp（結果 ≥ -128）
+    // 8：-128、clamp（結果 ≥ -128）
     wire [31:0] s_o_raw  = sb_r - 32'd128;
     wire [7:0]  s_o      = ($signed(s_o_raw) > 32'sd127) ? 8'd127 : s_o_raw[7:0];
     wire [31:0] s_o1_raw = sb_r1 - 32'd128;
     wire [7:0]  s_o1     = ($signed(s_o1_raw) > 32'sd127) ? 8'd127 : s_o1_raw[7:0];
-    assign s_push = sbv7 && ((sbd7 ? (sbj7 == 2'd2) : (sbj7 == 2'd3)) || sbl7);
-    assign s_word = sbd7 ? ((sbj7 == 2'd0) ? {16'd0, s_o1, s_o} : {s_o1, s_o, sres[15:0]}) :
-                    (sbj7 == 2'd0) ? {24'd0, s_o} :
-                    (sbj7 == 2'd1) ? {16'd0, s_o, sres[7:0]} :
-                    (sbj7 == 2'd2) ? {8'd0, s_o, sres[15:0]} : {s_o, sres[23:0]};
+    assign s_push = sbv8 && ((sbd8 ? (sbj8 == 2'd2) : (sbj8 == 2'd3)) || sbl8);
+    assign s_word = sbd8 ? ((sbj8 == 2'd0) ? {16'd0, s_o1, s_o} : {s_o1, s_o, sres[15:0]}) :
+                    (sbj8 == 2'd0) ? {24'd0, s_o} :
+                    (sbj8 == 2'd1) ? {16'd0, s_o, sres[7:0]} :
+                    (sbj8 == 2'd2) ? {8'd0, s_o, sres[15:0]} : {s_o, sres[23:0]};
 
     // Shared 32x32 pipelined multipliers (no reset so Vivado absorbs qp/qp2 into DSP48E1 MREG/PREG).
-    // Mutually exclusive across QSTART (qv3), SMX (sbv4), LayerNorm tail (v_ln), and non-LN VEC.
+    // Mutually exclusive across QSTART (qv3), SMX (sbv5), LayerNorm tail (v_ln), and non-LN VEC.
     wire signed [31:0] sh_a0 = qv3  ? qa[0]  : va2;
     wire signed [31:0] sh_a1 = qv3  ? qa[1]  : va2_1;
-    wire signed [31:0] sh_a2 = qv3  ? qa[2]  : (sbv4 ? {1'b0, sb_e[30:0]}  : (v_ln ? ln_ba17   : va2_2));
-    wire signed [31:0] sh_b2 = qv3  ? q_mult : (sbv4 ? {1'b0, sb_sc4}      : (v_ln ? lb_m      : q_mult));
-    wire signed [31:0] sh_a3 = qv3  ? qa[3]  : (sbv4 ? {1'b0, sb_e1[30:0]} : (v_ln ? ln_ba17_1 : va2_3));
-    wire signed [31:0] sh_b3 = qv3  ? q_mult : (sbv4 ? {1'b0, sb_sc4}      : (v_ln ? lb_m      : q_mult));
+    wire signed [31:0] sh_a2 = qv3  ? qa[2]  : (sbv5 ? {1'b0, sb_e_r[30:0]}  : (v_ln ? ln_ba17   : va2_2));
+    wire signed [31:0] sh_b2 = qv3  ? q_mult : (sbv5 ? {1'b0, sb_sc5}        : (v_ln ? lb_m      : q_mult));
+    wire signed [31:0] sh_a3 = qv3  ? qa[3]  : (sbv5 ? {1'b0, sb_e1_r[30:0]} : (v_ln ? ln_ba17_1 : va2_3));
+    wire signed [31:0] sh_b3 = qv3  ? q_mult : (sbv5 ? {1'b0, sb_sc5}        : (v_ln ? lb_m      : q_mult));
     always @(posedge clk) begin
         qp[0]  <= sh_a0 * q_mult;
         qp[1]  <= sh_a1 * q_mult;
@@ -1210,7 +1218,7 @@ module NPU (
             sa_mx_wr <= 1'b0;
             sap1 <= 1'b0; saf1 <= 1'b0; sal1 <= 1'b0; sas1 <= 2'd0; sar1 <= 10'd0;
             sad1 <= 1'b0; sa_be1 <= 4'b0000;
-            sbv1 <= 1'b0; sbv2 <= 1'b0; sbv3 <= 1'b0; sbv4 <= 1'b0; sbv5 <= 1'b0; sbv6 <= 1'b0; sbv7 <= 1'b0;
+            sbv1 <= 1'b0; sbv2 <= 1'b0; sbv3 <= 1'b0; sbv4 <= 1'b0; sbv5 <= 1'b0; sbv6 <= 1'b0; sbv7 <= 1'b0; sbv8 <= 1'b0;
             sbd1 <= 1'b0;
             sbj1 <= 2'd0; sbl1 <= 1'b0; sb_rj1 <= 2'd0; sb_rj2 <= 2'd0;
             for (qi = 0; qi < LANES; qi = qi + 1) begin
@@ -1419,7 +1427,7 @@ module NPU (
             sav2 <= sav1;  sav3 <= sav2 && sap2;  sav4 <= sav3;  sav5 <= sav4;
             sa_mx_wr <= sav2 && !sap2 && sal2;
             sbv1 <= sb_go;
-            sbv2 <= sbv1;  sbv3 <= sbv2;  sbv4 <= sbv3;  sbv5 <= sbv4;  sbv6 <= sbv5;  sbv7 <= sbv6;
+            sbv2 <= sbv1;  sbv3 <= sbv2;  sbv4 <= sbv3;  sbv5 <= sbv4;  sbv6 <= sbv5;  sbv7 <= sbv6;  sbv8 <= sbv7;
             if (sav5 && sal5) sm_done <= sm_done + 1'b1;
             if (sa_go) begin
                 sap1 <= sm_ph;
@@ -1742,7 +1750,7 @@ module NPU (
                           !(vv1 | vv2 | vv3 | vv4 | vv5 | vv6 | vv7 | vv8 | vv9 | vv10 | (|lnv) |
                             qv1 | qv2 | qv3 | qv4 | qv5 | qv6 | qv7 | qv8 |
                             sav1 | sav2 | sav3 | sav4 | sav5 | sa_mx_wr |
-                            sbv1 | sbv2 | sbv3 | sbv4 | sbv5 | sbv6 | sbv7)) begin
+                            sbv1 | sbv2 | sbv3 | sbv4 | sbv5 | sbv6 | sbv7 | sbv8)) begin
                         wb_en <= 1'b0;
                         state <= S_DONE;
                     end

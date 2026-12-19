@@ -45,8 +45,8 @@ module data_block32B(
     genvar j;
     generate
         for (j = 0; j < 8; j = j + 1) begin : ram_bank
-            wire [3:0] non_tag_we  = mem_wr ? 4'hf : ((recomp_wr && word_ena[j]) ? mask : 4'b0000);
-            wire [3:0] idle_we_pre = (idle_wr_en && word_ena[j]) ? mask : 4'b0000;
+            (* dont_touch = "yes" *) wire [3:0] non_tag_we  = mem_wr ? 4'hf : ((recomp_wr && word_ena[j]) ? mask : 4'b0000);
+            (* dont_touch = "yes" *) wire [3:0] idle_we_pre = (idle_wr_en && word_ena[j]) ? mask : 4'b0000;
             wire [3:0] bank_we     = non_tag_we | (idle_we_pre & {4{vld_o & tag_eq}});
             wire [31:0] bank_din   = data_sel_mem ? mem_data_i[j*32 + 31 -: 32] : cpu_data_i;
             SDPBRAMD #(
