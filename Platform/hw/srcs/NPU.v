@@ -199,6 +199,7 @@ module NPU (
     localparam S_SMRD1  = 5'd18;  // SMX READ_SUM：等第 r 列算完
     localparam S_SMRD2  = 5'd19;  // SMX READ_SUM：sum_mem 讀出
     localparam S_LDWAIT = 5'd20;  // LOAD_X：等 loader 讀完
+    localparam S_VSTART = 5'd21;  // VEC START: registered init off state
 
     reg [4:0]  state;
     reg [31:0] npu_out_r;
@@ -1642,23 +1643,7 @@ module NPU (
                                     state <= S_VPOP;
                                 end
                             end else case (rs1_i[1:0])
-                                2'd0: begin   // START
-                                    v_ha <= 17'd0;  v_pa <= 18'd0;  v_hb <= 17'd0;  v_pb <= 17'd0;
-                                    run_xa <= 16'd0;
-                                    v_cnt  <= 2'd0;
-                                    vf_wr  <= 5'd0;  vf_rd <= 5'd0;  vf_cnt <= 6'd0;
-                                    v_active <= !((v_nof || wb_en) && v_n == 17'd0);
-                                    if (wb_en && !v_nof && (v_n != 17'd0)) begin
-                                        wb_active    <= 1'b1;
-                                        wb_cur_addr  <= wb_addr;
-                                        wb_row_base  <= wb_addr;
-                                        wb_rleft     <= wb_row_words;
-                                        wb_rows_left <= wb_rows;
-                                    end
-                                    v_rcnt <= 17'd0;  v_row <= 9'd0;  v_racc <= 32'sd0;
-                                    v_ecnt <= 17'd0;  v_kw <= 14'd0;  v_lr <= 8'd0;
-                                    npu_done_r <= 1'b1;
-                                end
+                                2'd0: state <= S_VSTART;   // START: init VEC/WB regs on next cycle off registered state
                                 2'd3: begin              // READ_RSUM
                                     npu_out_r  <= rsum_mem[rs2_i[7:0]];
                                     npu_done_r <= 1'b1;
@@ -1714,6 +1699,26 @@ module NPU (
 
                 // ===== LOAD_X：等 loader 讀完 =====
                 S_LDWAIT: if (!ld_busy) state <= S_DONE;
+
+                // ===== VEC START: registered init decoupled from npu_cmd =====
+                S_VSTART: begin
+                    v_ha <= 17'd0;  v_pa <= 18'd0;  v_hb <= 17'd0;  v_pb <= 17'd0;
+                    run_xa <= 16'd0;
+                    v_cnt  <= 2'd0;
+                    vf_wr  <= 5'd0;  vf_rd <= 5'd0;  vf_cnt <= 6'd0;
+                    v_active <= !((v_nof || wb_en) && v_n == 17'd0);
+                    if (wb_en && !v_nof && (v_n != 17'd0)) begin
+                        wb_active    <= 1'b1;
+                        wb_cur_addr  <= wb_addr;
+                        wb_row_base  <= wb_addr;
+                        wb_rleft     <= wb_row_words;
+                        wb_rows_left <= wb_rows;
+                    end
+                    v_rcnt <= 17'd0;  v_row <= 9'd0;  v_racc <= 32'sd0;
+                    v_ecnt <= 17'd0;  v_kw <= 14'd0;  v_lr <= 8'd0;
+                    npu_done_r <= 1'b1;
+                    state      <= S_IDLE;
+                end
 
                 // ===== READ_C：C_mem 讀出要 1 拍，再選 lane =====
                 S_RC1: state <= S_RC2;

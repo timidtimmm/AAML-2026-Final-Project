@@ -299,9 +299,10 @@ module dcache_pro(
     wire recomp_wr1 = cs_is_recomp & hold_cpu_wr &  lru;
     wire [1:0] cpu_wr = {(idle_wr_en & match1) | recomp_wr1,
                          (idle_wr_en & match0) | recomp_wr0};
-    wire idle_dty_en = cs_is_idle & ~(flush_i | writeback_i | zero_i | invalidate_i) & cpu_req_wr;
-    wire [1:0] wr_dty = {wr_dty_non_idle[1] | (idle_dty_en & vld_1 & tag_eq1),
-                         wr_dty_non_idle[0] | (idle_dty_en & vld_0 & tag_eq0)};
+    (* dont_touch = "yes" *) wire       idle_dty_en_k = cs_is_idle & ~(flush_i | writeback_i | zero_i | invalidate_i) & cpu_req_wr;
+    (* dont_touch = "yes" *) wire [1:0] wr_dty_ni_k   = wr_dty_non_idle;
+    wire [1:0] wr_dty = {wr_dty_ni_k[1] | (idle_dty_en_k & match1),
+                         wr_dty_ni_k[0] | (idle_dty_en_k & match0)};
     
 	// state transfer //
     always@(*)begin
@@ -561,9 +562,9 @@ module dcache_pro(
     
     // instance construction //
     wire data_sel_mem = (cs == RMEND) | (cs == ZFILL);
-    (* keep = "true" *) wire [8:0] cache_idx_w0  = cs_is_idle ? idx_i : (cs_is_cl ? walk_idx : hold_idx_i);
-    (* keep = "true" *) wire [8:0] cache_idx_w1  = cs_is_idle ? idx_i : (cs_is_cl ? walk_idx : hold_idx_i);
-    (* keep = "true" *) wire [8:0] cache_idx_lru = cs_is_idle ? idx_i : (cs_is_cl ? walk_idx : hold_idx_i);
+    (* dont_touch = "yes" *) wire [8:0] cache_idx_w0  = cs_is_idle ? idx_i : (cs_is_cl ? walk_idx : hold_idx_i);
+    (* dont_touch = "yes" *) wire [8:0] cache_idx_w1  = cs_is_idle ? idx_i : (cs_is_cl ? walk_idx : hold_idx_i);
+    (* dont_touch = "yes" *) wire [8:0] cache_idx_lru = cs_is_idle ? idx_i : (cs_is_cl ? walk_idx : hold_idx_i);
 
     lru_1b lru_arr(clk, do_lru, cache_idx_lru, lru);
 	
