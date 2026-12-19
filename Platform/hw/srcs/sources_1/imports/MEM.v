@@ -268,7 +268,7 @@ assign mem_confirmed_hit_o = dispatch_is_fast & dcache_hit_i;
 // EX_MEM_Reg for the whole window, so no separate latch is needed here the
 // way the old mem_fast_addr_p/mem_fast_mask_p family required.
 (* max_fanout = 4 *) reg mem_fast_hold_r;
-(* equivalent_register_removal = "no" *) reg mem_fast_sel_dcache_r;
+(* max_fanout = 4, equivalent_register_removal = "no" *) reg mem_fast_sel_dcache_r;
 always @(posedge clk_i or negedge rst_i) begin
     if (~rst_i) begin
         mem_fast_hold_r       <= 1'b0;
@@ -298,7 +298,7 @@ wire mem_fast_sign = reg_mem_ctrl_i[3] & (reg_mem_ctrl_i[1:0] != 2'b11) & reg_me
 wire mem_fast_lb   = (reg_mem_ctrl_i[2:0] == 3'b001) & reg_mem_rd_i;                    // mirrors lsu.v's lb_inst
 wire mem_fast_lh   = (reg_mem_ctrl_i[2:0] == 3'b010) & reg_mem_rd_i;                    // mirrors lsu.v's lh_inst
 
-// Compute byte/half selection and replicated sign bits in parallel off dcache_resp_data_i.
+// Compute byte/half selection and sign bit in parallel off dcache_resp_data_i.
 wire [7:0] fast_b0 = (reg_mem_mask_i == 4'b0010 || reg_mem_mask_i == 4'b0110) ? dcache_resp_data_i[15:8]  :
                      (reg_mem_mask_i == 4'b0100 || reg_mem_mask_i == 4'b1100) ? dcache_resp_data_i[23:16] :
                      (reg_mem_mask_i == 4'b1000)                              ? dcache_resp_data_i[31:24] :
@@ -310,15 +310,7 @@ wire [1:0] fast_sign_sel = {
     reg_mem_mask_i[3] | reg_mem_mask_i[2],
     reg_mem_mask_i[3] | (~reg_mem_mask_i[2] & reg_mem_mask_i[1])
 };
-(* dont_touch = "yes" *) wire fast_sign_raw_a =
-    (fast_sign_sel == 2'd0) ? dcache_resp_data_i[7]  :
-    (fast_sign_sel == 2'd1) ? dcache_resp_data_i[15] :
-    (fast_sign_sel == 2'd2) ? dcache_resp_data_i[23] : dcache_resp_data_i[31];
-(* dont_touch = "yes" *) wire fast_sign_raw_b =
-    (fast_sign_sel == 2'd0) ? dcache_resp_data_i[7]  :
-    (fast_sign_sel == 2'd1) ? dcache_resp_data_i[15] :
-    (fast_sign_sel == 2'd2) ? dcache_resp_data_i[23] : dcache_resp_data_i[31];
-(* dont_touch = "yes" *) wire fast_sign_raw_c =
+wire fast_sign_raw =
     (fast_sign_sel == 2'd0) ? dcache_resp_data_i[7]  :
     (fast_sign_sel == 2'd1) ? dcache_resp_data_i[15] :
     (fast_sign_sel == 2'd2) ? dcache_resp_data_i[23] : dcache_resp_data_i[31];
@@ -328,16 +320,16 @@ wire mem_fast_is_half = (reg_mem_mask_i == 4'b0011 || reg_mem_mask_i == 4'b0110 
 // ---- merged completion: single source of truth for Backend_top.v ----
 assign mem_writeback_valid_o = mem_fast_active ? dcache_resp_valid_i :
                                fencei_active   ? dcache_clean_done_i : lsu_writeback_valid;
-(* dont_touch = "yes" *) wire [31:0] mem_slow_val = fencei_active ? 32'b0 : lsu_writeback_value;
-(* dont_touch = "yes" *) wire [31:0] mem_non_fast_val = mem_fast_active ? 32'b0 : mem_slow_val;
-(* dont_touch = "yes" *) wire fast_use_word    = mem_fast_active & mem_fast_is_word;
-(* dont_touch = "yes" *) wire fast_use_half    = mem_fast_active & mem_fast_is_half;
-(* dont_touch = "yes" *) wire fast_use_sign_hi = mem_fast_active & ~mem_fast_is_word & mem_fast_sign;
-(* dont_touch = "yes" *) wire fast_use_sign_lo = mem_fast_active & ~mem_fast_is_word & ~mem_fast_is_half & mem_fast_sign;
+wire [31:0] mem_slow_val     = fencei_active ? 32'b0 : lsu_writeback_value;
+wire [31:0] mem_non_fast_val = mem_fast_active ? 32'b0 : mem_slow_val;
+wire        fast_use_word    = mem_fast_active & mem_fast_is_word;
+wire        fast_use_half    = mem_fast_active & mem_fast_is_half;
+wire        fast_use_sign_hi = mem_fast_active & ~mem_fast_is_word & mem_fast_sign;
+wire        fast_use_sign_lo = mem_fast_active & ~mem_fast_is_word & ~mem_fast_is_half & mem_fast_sign;
 assign mem_writeback_value_o = {
-    fast_use_word ? dcache_resp_data_i[31:24] : (fast_use_sign_hi ? {8{fast_sign_raw_c}} : mem_non_fast_val[31:24]),
-    fast_use_word ? dcache_resp_data_i[23:16] : (fast_use_sign_hi ? {8{fast_sign_raw_b}} : mem_non_fast_val[23:16]),
-    fast_use_word ? dcache_resp_data_i[15:8]  : (fast_use_half ? fast_b1 : (fast_use_sign_lo ? {8{fast_sign_raw_a}} : mem_non_fast_val[15:8])),
+    fast_use_word ? dcache_resp_data_i[31:24] : (fast_use_sign_hi ? {8{fast_sign_raw}} : mem_non_fast_val[31:24]),
+    fast_use_word ? dcache_resp_data_i[23:16] : (fast_use_sign_hi ? {8{fast_sign_raw}} : mem_non_fast_val[23:16]),
+    fast_use_word ? dcache_resp_data_i[15:8]  : (fast_use_half ? fast_b1 : (fast_use_sign_lo ? {8{fast_sign_raw}} : mem_non_fast_val[15:8])),
     mem_fast_active ? (mem_fast_is_word ? dcache_resp_data_i[7:0] : fast_b0) : mem_slow_val[7:0]
 };
 

@@ -377,9 +377,16 @@ module NPU (
     wire b_we = M_AXI_RVALID && M_AXI_RREADY && to_X && to_B;
     wire w_we = M_AXI_RVALID && M_AXI_RREADY && !to_X;
 
-    // Register AXI R writes by 1 cycle across 3 lane-bank groups to ease long routing.
+    // Local reset buffer to relieve async_default recovery slack.
+    (* max_fanout = 64 *) reg npu_rst_n_r;
     always @(posedge clk or negedge rst_n) begin
-        if (!rst_n) begin
+        if (!rst_n) npu_rst_n_r <= 1'b0;
+        else        npu_rst_n_r <= 1'b1;
+    end
+
+    // Register AXI R writes by 1 cycle across 3 lane-bank groups to ease long routing.
+    always @(posedge clk or negedge npu_rst_n_r) begin
+        if (!npu_rst_n_r) begin
             ww_en_0 <= 1'b0;
             ww_en_1 <= 1'b0;
             ww_en_2 <= 1'b0;
@@ -466,9 +473,13 @@ module NPU (
     reg [31:0] vres;
 
     // X_mem read address is always the registered run_xa (shared by RUN and VEC) to avoid DRC REQP-1962.
+    wire        v_pa_hi_z    = (v_pa_rem[17:3] == 15'd0);
+    wire        v_pa_eq1     = v_pa_hi_z && (v_pa_rem[2:0] == 3'd1);
+    wire        v_pa_eq2     = v_pa_hi_z && (v_pa_rem[2:0] == 3'd2);
+    wire        v_pa_eq4     = v_pa_hi_z && (v_pa_rem[2:0] == 3'd4);
     wire        va_wrap      = (v_ha_rem == 17'd1);
-    wire [17:0] va_next      = !va_wrap ? v_pa : ((v_pa_rem == 18'd1) ? 18'd0 : v_pa + 1'b1);
-    wire [17:0] va_rem_next  = !va_wrap ? v_pa_rem : ((v_pa_rem == 18'd1) ? {1'b0, v_Pa} : v_pa_rem - 18'd1);
+    wire [17:0] va_next      = !va_wrap ? v_pa : (v_pa_eq1 ? 18'd0 : v_pa + 1'b1);
+    wire [17:0] va_rem_next  = !va_wrap ? v_pa_rem : (v_pa_eq1 ? {1'b0, v_Pa} : v_pa_rem - 18'd1);
     wire        vb_wrap      = (v_hb_rem == 17'd1);
     wire [16:0] vb_next      = !vb_wrap ? v_pb : ((v_pb_rem == 17'd1) ? 17'd0 : v_pb + 1'b1);
     wire [16:0] vb_rem_next  = !vb_wrap ? v_pb_rem : ((v_pb_rem == 17'd1) ? v_Pb : v_pb_rem - 17'd1);
@@ -483,11 +494,11 @@ module NPU (
     wire [16:0] v_ha_2       = (va_p1 || va_h1 || va_wrap2) ? 17'd0 : (v_ha + 17'd2);
     wire [16:0] v_ha_rem_2   = (va_p1 || va_h1 || va_wrap2) ? v_Ha  : (v_ha_rem - 17'd2);
     wire [17:0] v_pa_2       = va_p1 ? 18'd0 :
-                               va_h1 ? ((v_pa_rem == 18'd2) ? 18'd0 : (v_pa + 18'd2)) :
-                               va_wrap2 ? ((v_pa_rem == 18'd1) ? 18'd0 : (v_pa + 18'd1)) : v_pa;
+                               va_h1 ? (v_pa_eq2 ? 18'd0 : (v_pa + 18'd2)) :
+                               va_wrap2 ? (v_pa_eq1 ? 18'd0 : (v_pa + 18'd1)) : v_pa;
     wire [17:0] v_pa_rem_2   = va_p1 ? 18'd1 :
-                               va_h1 ? ((v_pa_rem == 18'd2) ? {1'b0, v_Pa} : (v_pa_rem - 18'd2)) :
-                               va_wrap2 ? ((v_pa_rem == 18'd1) ? {1'b0, v_Pa} : (v_pa_rem - 18'd1)) : v_pa_rem;
+                               va_h1 ? (v_pa_eq2 ? {1'b0, v_Pa} : (v_pa_rem - 18'd2)) :
+                               va_wrap2 ? (v_pa_eq1 ? {1'b0, v_Pa} : (v_pa_rem - 18'd1)) : v_pa_rem;
 
     wire        vb_p1        = (v_Pb == 17'd1);
     wire        vb_h1        = (v_Hb == 17'd1);
@@ -512,11 +523,11 @@ module NPU (
     wire [16:0] v_ha_4       = (va_p1 || va_h1 || va_wrap4) ? 17'd0 : (v_ha + 17'd4);
     wire [16:0] v_ha_rem_4   = (va_p1 || va_h1 || va_wrap4) ? v_Ha  : (v_ha_rem - 17'd4);
     wire [17:0] v_pa_4       = va_p1 ? 18'd0 :
-                               va_h1 ? ((v_pa_rem == 18'd4) ? 18'd0 : (v_pa + 18'd4)) :
-                               va_wrap4 ? ((v_pa_rem == 18'd1) ? 18'd0 : (v_pa + 18'd1)) : v_pa;
+                               va_h1 ? (v_pa_eq4 ? 18'd0 : (v_pa + 18'd4)) :
+                               va_wrap4 ? (v_pa_eq1 ? 18'd0 : (v_pa + 18'd1)) : v_pa;
     wire [17:0] v_pa_rem_4   = va_p1 ? 18'd1 :
-                               va_h1 ? ((v_pa_rem == 18'd4) ? {1'b0, v_Pa} : (v_pa_rem - 18'd4)) :
-                               va_wrap4 ? ((v_pa_rem == 18'd1) ? {1'b0, v_Pa} : (v_pa_rem - 18'd1)) : v_pa_rem;
+                               va_h1 ? (v_pa_eq4 ? {1'b0, v_Pa} : (v_pa_rem - 18'd4)) :
+                               va_wrap4 ? (v_pa_eq1 ? {1'b0, v_Pa} : (v_pa_rem - 18'd1)) : v_pa_rem;
 
     wire       vb_can4       = vb_p1 || (|v_hb_rem[16:2]) ||
                                (vb_h1 && (v_pb[1:0] == 2'd0) && (|v_pb_rem[16:2]));
@@ -544,17 +555,17 @@ module NPU (
     wire       v_dual    = !v_quad && v_dual_raw;
 
     wire [15:0] v_pa_wp1 = v_pa[17:2] + 16'd1;
-    wire        va_1_zero = va_p1 || (va_wrap && (v_pa_rem == 18'd1));
-    wire        va_1_inc  = !va_p1 && va_wrap && (v_pa_rem != 18'd1) && (v_pa[1:0] == 2'd3);
-    wire        va_2_zero = va_p1 || (va_h1 ? (v_pa_rem == 18'd2) : (va_wrap2 && (v_pa_rem == 18'd1)));
-    wire        va_2_inc  = !va_p1 && (va_h1 ? ((v_pa_rem != 18'd2) && v_pa[1])
-                                              : (va_wrap2 && (v_pa_rem != 18'd1) && (v_pa[1:0] == 2'd3)));
-    wire        va_4_zero = va_p1 || (va_h1 ? (v_pa_rem == 18'd4) : (va_wrap4 && (v_pa_rem == 18'd1)));
-    wire        va_4_inc  = !va_p1 && (va_h1 ? (v_pa_rem != 18'd4)
-                                              : (va_wrap4 && (v_pa_rem != 18'd1) && (v_pa[1:0] == 2'd3)));
+    wire        va_1_zero = va_p1 || (va_wrap && v_pa_eq1);
+    wire        va_1_inc  = !va_p1 && va_wrap && !v_pa_eq1 && (v_pa[1:0] == 2'd3);
+    wire        va_2_zero = va_p1 || (va_h1 ? v_pa_eq2 : (va_wrap2 && v_pa_eq1));
+    wire        va_2_inc  = !va_p1 && (va_h1 ? (!v_pa_eq2 && v_pa[1])
+                                              : (va_wrap2 && !v_pa_eq1 && (v_pa[1:0] == 2'd3)));
+    wire        va_4_zero = va_p1 || (va_h1 ? v_pa_eq4 : (va_wrap4 && v_pa_eq1));
+    wire        va_4_inc  = !va_p1 && (va_h1 ? !v_pa_eq4
+                                              : (va_wrap4 && !v_pa_eq1 && (v_pa[1:0] == 2'd3)));
     wire        v_xa_zero = v_quad ? va_4_zero : (v_dual_raw ? va_2_zero : va_1_zero);
     wire        v_xa_inc  = v_quad ? va_4_inc  : (v_dual_raw ? va_2_inc  : va_1_inc);
-    (* dont_touch = "yes" *) wire [15:0] v_next_xa = v_xa_zero ? 16'd0 : (v_xa_inc ? v_pa_wp1 : v_pa[17:2]);
+    wire [15:0] v_next_xa = v_xa_zero ? 16'd0 : (v_xa_inc ? v_pa_wp1 : v_pa[17:2]);
 
     // B_mem write controls (declared before Port A X1_lo muxing)
     reg        bw_en;
@@ -850,7 +861,11 @@ module NPU (
     wire signed [7:0] ln_g8, ln_xm14, ln_mm14;
     wire signed [7:0] ln_g8_1, ln_xm14_1, ln_mm14_1;
     wire [31:0] lb_mask = (32'd1 << lb_r) - 32'd1;
+    reg  [31:0] lb_mask_r, lb_half_r, lb_half_p1_r;
     always @(posedge clk) begin
+        lb_mask_r    <= lb_mask;
+        lb_half_r    <= lb_mask >> 1;
+        lb_half_p1_r <= (lb_mask >> 1) + 32'd1;
         if (v_go) begin ln_c1 <= v_pa[8:0]; ln_r1 <= v_lr; end
         // 2
         ln_q2 <= lnR[ln_r1];
@@ -908,11 +923,11 @@ module NPU (
             t  = qp2[2] + 64'sd1073741824;
             h  = t[62:31];
             ln_br20 <= (h >>> lb_r) +
-                       (((h & lb_mask) > ((lb_mask >> 1) + {31'd0, h[31]})) ? 32'sd1 : 32'sd0);
+                       ((h[31] ? ((h & lb_mask_r) > lb_half_p1_r) : ((h & lb_mask_r) > lb_half_r)) ? 32'sd1 : 32'sd0);
             t1 = qp2[3] + 64'sd1073741824;
             h1 = t1[62:31];
             ln_br20_1 <= (h1 >>> lb_r) +
-                         (((h1 & lb_mask) > ((lb_mask >> 1) + {31'd0, h1[31]})) ? 32'sd1 : 32'sd0);
+                         ((h1[31] ? ((h1 & lb_mask_r) > lb_half_p1_r) : ((h1 & lb_mask_r) > lb_half_r)) ? 32'sd1 : 32'sd0);
             v  = ln_br20 + lb_off;
             ln_b21   <= (v < lb_min) ? lb_min[7:0] : ((v > lb_max) ? lb_max[7:0] : v[7:0]);
             v1 = ln_br20_1 + lb_off;
@@ -1125,8 +1140,8 @@ module NPU (
     // into 4 copies so sh_a2/b2/a3/b3 each map to a single LUT6 directly feeding the DSPs.
     wire [1:0] sh23_sel_next = qv2 ? 2'd3 : (sbv4 ? 2'd2 : (v_ln_r ? 2'd1 : 2'd0));
     (* equivalent_register_removal = "no" *) reg [1:0] sh23_sel_a2, sh23_sel_b2, sh23_sel_a3, sh23_sel_b3;
-    always @(posedge clk or negedge rst_n) begin
-        if (!rst_n) begin
+    always @(posedge clk or negedge npu_rst_n_r) begin
+        if (!npu_rst_n_r) begin
             sh23_sel_a2 <= 2'd0;
             sh23_sel_b2 <= 2'd0;
             sh23_sel_a3 <= 2'd0;
@@ -1271,8 +1286,8 @@ module NPU (
 
     (* use_dsp = "no" *) wire [14:0] load_w_words = ld_Kw * ld_lanes;
 
-    always @(posedge clk or negedge rst_n) begin
-        if (!rst_n) begin
+    always @(posedge clk or negedge npu_rst_n_r) begin
+        if (!npu_rst_n_r) begin
             state <= S_IDLE;  npu_done_r <= 1'b0;  npu_out_r <= 32'd0;
             M_AXI_ARADDR <= 32'd0;  M_AXI_ARVALID <= 1'b0;
             M_AXI_AWADDR <= 32'd0;  M_AXI_AWVALID <= 1'b0;
