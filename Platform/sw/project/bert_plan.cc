@@ -210,13 +210,25 @@ int8_t EvalBin(int op, int xslot, int8_t x, int8_t y) {
   return o;
 }
 // Range of chain op k over inputs [*lo, *hi], other operand y.
+// Quantized int8 ADD and MUL are monotonic in x for fixed y, so the range is
+// determined by the two endpoints.
 void RangeBin(int op, int xslot, int8_t y, int* lo, int* hi) {
-  int mn = 127, mx = -128;
+  const int v0 = EvalBin(op, xslot, (int8_t)*lo, y);
+  const int v1 = EvalBin(op, xslot, (int8_t)*hi, y);
+  int mn = v0 < v1 ? v0 : v1;
+  int mx = v0 > v1 ? v0 : v1;
+#if FASTOPS_VERIFY
+  int rmn = 127, rmx = -128;
   for (int x = *lo; x <= *hi; ++x) {
     const int v = EvalBin(op, xslot, (int8_t)x, y);
-    if (v < mn) mn = v;
-    if (v > mx) mx = v;
+    if (v < rmn) rmn = v;
+    if (v > rmx) rmx = v;
   }
+  if (mn != rmn || mx != rmx) {
+    fprintf(stderr, "RangeBin monotonicity mismatch: got [%d,%d] want [%d,%d]\n", mn, mx, rmn, rmx);
+    abort();
+  }
+#endif
   *lo = mn;
   *hi = mx;
 }

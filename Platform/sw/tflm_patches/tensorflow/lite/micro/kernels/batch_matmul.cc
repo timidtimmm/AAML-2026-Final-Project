@@ -761,6 +761,7 @@ inline void Transpose4x4(uint32_t w0, uint32_t w1, uint32_t w2, uint32_t w3,
 
 // V [H][K][D] -> per head V^T [D][Kp], zero past K. v must be word aligned
 // and D a multiple of 4. kD / kKp (when not 0) fix D / Kp at compile time.
+// Tiled k0-outer (32 rows of vh stay hot in D-cache across all d0 strips).
 template <int kD, int kKp>
 void PadTransposeV(const int8_t* v, int8_t* pw, int H, int K, int D_, int Kp_) {
   const int D = kD ? kD : D_, Kp = kKp ? kKp : Kp_;
@@ -769,18 +770,18 @@ void PadTransposeV(const int8_t* v, int8_t* pw, int H, int K, int D_, int Kp_) {
   for (int h = 0; h < H; ++h) {
     const int8_t* vh = v + (size_t)h * K * D;
     int8_t* ph = pw + (size_t)h * D * Kp;
-    for (int d0 = 0; d0 < D; d0 += 4) {
-      int8_t* o_row = ph + (size_t)d0 * Kp;
-      int k0 = 0;
-      for (; k0 + 32 <= K4; k0 += 32) {
+    int k0 = 0;
+    for (; k0 + 32 <= K4; k0 += 32) {
+      const int8_t* s_base = vh + (size_t)k0 * D;
+      for (int d0 = 0; d0 < D; d0 += 4) {
+        int8_t* o = ph + (size_t)d0 * Kp + k0;
         if (zero_ok) {
-          npu_hw::cbo_zero_line(o_row + k0);
-          npu_hw::cbo_zero_line(o_row + Kp + k0);
-          npu_hw::cbo_zero_line(o_row + 2 * Kp + k0);
-          npu_hw::cbo_zero_line(o_row + 3 * Kp + k0);
+          npu_hw::cbo_zero_line(o);
+          npu_hw::cbo_zero_line(o + Kp);
+          npu_hw::cbo_zero_line(o + 2 * Kp);
+          npu_hw::cbo_zero_line(o + 3 * Kp);
         }
-        const int8_t* s = vh + (size_t)k0 * D + d0;
-        int8_t* o = o_row + k0;
+        const int8_t* s = s_base + d0;
         for (int j = 0; j < 8; ++j, s += 4 * D, o += 4) {
           uint32_t c0, c1, c2, c3;
           Transpose4x4(*(const uint32_t*)s, *(const uint32_t*)(s + D),
@@ -792,8 +793,12 @@ void PadTransposeV(const int8_t* v, int8_t* pw, int H, int K, int D_, int Kp_) {
           *(uint32_t*)(o + 3 * Kp) = c3;
         }
       }
-      for (; k0 < Kp; k0 += 32) {
-        const int kend = k0 + 32 < Kp ? k0 + 32 : Kp;
+    }
+    for (; k0 < Kp; k0 += 32) {
+      const int kend = k0 + 32 < Kp ? k0 + 32 : Kp;
+      const int8_t* s_base = vh + (size_t)k0 * D;
+      for (int d0 = 0; d0 < D; d0 += 4) {
+        int8_t* o_row = ph + (size_t)d0 * Kp;
         if (zero_ok && k0 + 32 <= Kp) {
           npu_hw::cbo_zero_line(o_row + k0);
           npu_hw::cbo_zero_line(o_row + Kp + k0);
@@ -803,13 +808,13 @@ void PadTransposeV(const int8_t* v, int8_t* pw, int H, int K, int D_, int Kp_) {
         for (int k = k0; k < kend; k += 4) {
           uint32_t c0, c1, c2, c3;
           if (k < K4) {
-            const int8_t* s = vh + (size_t)k * D + d0;
+            const int8_t* s = s_base + (size_t)(k - k0) * D + d0;
             Transpose4x4(*(const uint32_t*)s, *(const uint32_t*)(s + D),
                          *(const uint32_t*)(s + 2 * D), *(const uint32_t*)(s + 3 * D),
                          &c0, &c1, &c2, &c3);
           } else {
             const int rows = K - k;
-            const int8_t* s = vh + (size_t)k * D + d0;
+            const int8_t* s = s_base + (size_t)(k - k0) * D + d0;
             uint32_t w[4] = {0, 0, 0, 0};
             for (int r = 0; r < 4 && r < rows; ++r) w[r] = *(const uint32_t*)(s + r * D);
             Transpose4x4(w[0], w[1], w[2], w[3], &c0, &c1, &c2, &c3);

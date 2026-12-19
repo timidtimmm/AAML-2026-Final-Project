@@ -222,16 +222,23 @@ static bool npu_gemm_impl(const int8_t* W, int N, const int8_t* X, int M, int K,
     xc.valid = false;
   }
 
-  // Precompute output-channel tiles (up to kLanes=24; fused QKV splits at head boundary oD=64).
-  int tile_n0[256], tile_nl[256];
+  // Precompute output-channel tiles (up to kLanes=24; fused QKV splits at head boundary oD=64)
+  // and their output offsets so the hot tile loop avoids div/rem.
+  int tile_n0[256], tile_nl[256], tile_off[256];
   int tiles = 0;
+  int th = 0, tc = 0;
   for (int n0 = 0; n0 < N;) {
     int nl = (N - n0 < kLanes) ? (N - n0) : kLanes;
-    if (fused && (n0 % oD) + nl > oD) nl = oD - (n0 % oD);
+    if (fused && tc + nl > oD) nl = oD - tc;
     tile_n0[tiles] = n0;
     tile_nl[tiles] = nl;
+    tile_off[tiles] = fused ? (th * ohs + tc) : n0;
     ++tiles;
     n0 += nl;
+    if (fused) {
+      tc += nl;
+      if (tc == oD) { tc = 0; ++th; }
+    }
   }
 
   // requantization runs on the NPU (READ_Q)
@@ -302,6 +309,13 @@ static bool npu_gemm_impl(const int8_t* W, int N, const int8_t* X, int M, int K,
       } else if (fused) {
         for (int h = 0; h < N / oD; ++h)
           npu_hw::inval_for_wb(obase + (size_t)h * ohs, (size_t)M * oD);
+      } else if ((((uintptr_t)obase & 31) == 0) && ((ors & 31) == 0) && ((N & 31) == 0)) {
+        const size_t n_lines = (size_t)N / 32;
+        uint8_t* row_p = reinterpret_cast<uint8_t*>(obase);
+        for (int m = 0; m < M; ++m, row_p += ors) {
+          for (size_t l = 0; l < n_lines; ++l)
+            cbo_invalidate(row_p + l * 32);
+        }
       } else {
         for (int m = 0; m < M; ++m)
           npu_hw::inval_for_wb(obase + (size_t)m * ors, (size_t)N);
@@ -331,7 +345,7 @@ static bool npu_gemm_impl(const int8_t* W, int N, const int8_t* X, int M, int K,
       // when aligned, else read 4 int8 per instruction over CPU FIFO.
       const int groups = (nl + 3) >> 2;
       if (use_wb) {
-        npu_hw::wb_setup(at(m0, n0), (uint32_t)ors, (uint32_t)groups, (uint32_t)mc);
+        npu_hw::wb_setup(obase + (size_t)m0 * ors + tile_off[t], (uint32_t)ors, (uint32_t)groups, (uint32_t)mc);
         npu(NPU_READ_Q, (uintptr_t)mc | bank, (uintptr_t)groups);
         npu(NPU_VEC, 2, 0);   // drain QSTART + AXI WB while RUN(t+1) / LOAD_W(t+2) run
         if (cs) {

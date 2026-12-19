@@ -120,19 +120,28 @@ inline bool SoftmaxInt8Fast(const SoftmaxParams& params,
     bool ok = depth >= 1 && depth <= 511 && outer_size >= 1 && outer_size <= 1024 &&
               total >= 4096 && in_pad4_total <= 131072;
     // the NPU multiplies 31-bit unsigned values: every table entry must be >= 0
-    for (int d = 0; ok && d < n_valid; ++d) ok = exp_raw[d] >= 0 && acc_raw[d] >= 0;
-    const int8_t* pin = ok ? bertplan::SoftmaxPaddedIn(input_data, outer_size, depth) : nullptr;
-    if (!pin && (total > 131072 || (((uintptr_t)input_data & 3) != 0))) ok = false;
-    if (ok) {
-      static const fastops::ExpTables* last_tb = nullptr;
-      if (last_tb != &tb) {
+    static const fastops::ExpTables* last_tb = nullptr;
+    static bool last_tb_nonneg = false;
+    if (ok && last_tb != &tb) {
+      bool nn = true;
+      for (int d = 0; nn && d < n_valid; ++d) nn = exp_raw[d] >= 0 && acc_raw[d] >= 0;
+      last_tb_nonneg = nn;
+      if (nn) {
         for (int d = 0; d < 256; ++d) {
           op(NPU_SMX, NPU_SMX_SETTAB | (uint32_t)d, d < n_valid ? (uint32_t)exp_raw[d] : 0u);
           op(NPU_SMX, NPU_SMX_SETTAB | 0x100u | (uint32_t)d,
              d < n_valid ? (uint32_t)acc_raw[d] : 0u);
         }
         last_tb = &tb;
+      } else {
+        ok = false;
       }
+    } else if (ok && !last_tb_nonneg) {
+      ok = false;
+    }
+    const int8_t* pin = ok ? bertplan::SoftmaxPaddedIn(input_data, outer_size, depth) : nullptr;
+    if (!pin && (total > 131072 || (((uintptr_t)input_data & 3) != 0))) ok = false;
+    if (ok) {
       const int8_t* in_ptr = pin ? pin : input_data;
       const int in_total = pin ? in_pad4_total : total;
       if (!pin || !NPU_AXI_WB) clean_range(in_ptr, (size_t)in_total);
@@ -144,13 +153,26 @@ inline bool SoftmaxInt8Fast(const SoftmaxParams& params,
          (uintptr_t)((in_total + 3) / 4) | (NPU_VEC_STREAM ? 0x40000000u : 0u));
       op(NPU_SMX, NPU_SMX_START_A | (pin ? (1u << 24) : 0u) | (uint32_t)depth,
          (uintptr_t)outer_size);
+      bool have_last = false;
+      int32_t last_sum = 0, last_scale = 0;
+      int last_exp = 0;
       for (int i = 0; ok && i < outer_size; ++i) {
         const int32_t sum = (int32_t)op(NPU_SMX, NPU_SMX_READSUM, (uintptr_t)i);
-        int num_bits_over_unit;
-        const int32_t scale =
-            SoftmaxReciprocal(sum, kAccumulationIntegerBits, &num_bits_over_unit);
-        const int exponent = num_bits_over_unit + 31 - 8;
-        if (scale < 0 || exponent < 0 || exponent > 31) { ok = false; break; }
+        int32_t scale;
+        int exponent;
+        if (have_last && sum == last_sum) {
+          scale = last_scale;
+          exponent = last_exp;
+        } else {
+          int num_bits_over_unit;
+          scale = SoftmaxReciprocal(sum, kAccumulationIntegerBits, &num_bits_over_unit);
+          exponent = num_bits_over_unit + 31 - 8;
+          if (scale < 0 || exponent < 0 || exponent > 31) { ok = false; break; }
+          have_last = true;
+          last_sum = sum;
+          last_scale = scale;
+          last_exp = exponent;
+        }
         op(NPU_SMX, NPU_SMX_SETROW | ((uint32_t)exponent << 16) | (uint32_t)i,
            (uint32_t)scale);
       }
