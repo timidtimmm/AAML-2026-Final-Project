@@ -51,7 +51,12 @@ module icache_plus(
     assign icache_rdy_o = cs[0] && (!fetch_vld || hit || invalidate_i);
 
     assign cache_tag = cs[0] ? tag_i : mem_addr[31:13];
-    assign cache_idx = cs[0] ? idx_i : mem_addr[12:5];
+    (* dont_touch = "yes" *) wire [7:0] cache_idx_w0_lo = cs[0] ? idx_i : mem_addr[12:5];
+    (* dont_touch = "yes" *) wire [7:0] cache_idx_w0_hi = cs[0] ? idx_i : mem_addr[12:5];
+    (* dont_touch = "yes" *) wire [7:0] cache_idx_w1_lo = cs[0] ? idx_i : mem_addr[12:5];
+    (* dont_touch = "yes" *) wire [7:0] cache_idx_w1_hi = cs[0] ? idx_i : mem_addr[12:5];
+    (* dont_touch = "yes" *) wire [7:0] cache_idx_d     = cs[0] ? idx_i : mem_addr[12:5];
+    assign cache_idx = cache_idx_d;
     assign cache_ofs = cs[0] ? ofs_i : mem_addr[4:0];
     
     reg wr_vld0, wr_vld1, vld_i;
@@ -110,6 +115,6 @@ module icache_plus(
     end
     
     fifo_block1bx256 f0(.clk(clk), .en(fifo_en), .index(cache_idx), .fifo(fifo));    
-    way_32Bx256 w0(.clk(clk), .rst_n(rst_n), .invalidate(invalidate_i), .write(wr0), .wr_vld(wr_vld0), .tag_i(cache_tag), .index(cache_idx), .word_offset(cache_ofs[4:2]), .mem_data(mem_data), .vld_i(vld_i), .tag_o(tag_0), .cpu_inst_o(cpu_inst_0), .vld_o(vld_0));
-    way_32Bx256 w1(.clk(clk), .rst_n(rst_n), .invalidate(invalidate_i), .write(wr1), .wr_vld(wr_vld1), .tag_i(cache_tag), .index(cache_idx), .word_offset(cache_ofs[4:2]), .mem_data(mem_data), .vld_i(vld_i), .tag_o(tag_1), .cpu_inst_o(cpu_inst_1), .vld_o(vld_1));
+    way_32Bx256 w0(.clk(clk), .rst_n(rst_n), .invalidate(invalidate_i), .write(wr0), .wr_vld(wr_vld0), .tag_i(cache_tag), .index(cache_idx_w0_lo), .index_hi(cache_idx_w0_hi), .data_index(cache_idx_d), .word_offset(cache_ofs[4:2]), .mem_data(mem_data), .vld_i(vld_i), .tag_o(tag_0), .cpu_inst_o(cpu_inst_0), .vld_o(vld_0));
+    way_32Bx256 w1(.clk(clk), .rst_n(rst_n), .invalidate(invalidate_i), .write(wr1), .wr_vld(wr_vld1), .tag_i(cache_tag), .index(cache_idx_w1_lo), .index_hi(cache_idx_w1_hi), .data_index(cache_idx_d), .word_offset(cache_ofs[4:2]), .mem_data(mem_data), .vld_i(vld_i), .tag_o(tag_1), .cpu_inst_o(cpu_inst_1), .vld_o(vld_1));
 endmodule

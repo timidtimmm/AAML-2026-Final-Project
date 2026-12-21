@@ -66,7 +66,7 @@ module Backend_top (
 	output [31:0] funct7_o
 );
 
-wire EX_done, EX_pc_valid_out, EX_is_br_out, EX_is_j_out, br_taken, EX_fetch_invalid_out;
+wire EX_done, EX_done_no_npu, EX_pc_valid_out, EX_is_br_out, EX_is_j_out, br_taken, EX_fetch_invalid_out;
 wire [31:0] ALU_out, EX_pc_out, EX_pc_p4_out;
 wire        ID_pred_taken_out, EX_pred_taken_out;
 wire EX_ras_predicted_out;
@@ -222,7 +222,7 @@ PipelineCtrl m_PipelineCtrl(
     .EX_done        (EX_done), .EX_has_result  (EX_has_result),
     .mem_busy_i     (mem_pending_now_or_soon), .mem_busy_reg_i (mem_busy),
     .mem_writeback_valid_i (mem_writeback_valid),
-    .buffer_valid_i (buffer_pending_now_or_soon), .ID_is_mem_op_i (ID_is_mem_op),
+    .buffer_valid_i (buffer_pending_now_or_soon), .buffer_valid_reg_i (buffer_valid), .ID_is_mem_op_i (ID_is_mem_op),
     .mem_confirmed_hit_i (mem_confirmed_hit),
     .ID_load_use_hazard_i (ID_reads_pending_load),
     .ras_redirect_valid_i (ras_predict_valid),
@@ -273,7 +273,7 @@ Decode m_ID(
 // execution result, since EX_jalr_mispredicted's fallback still applies).
 RAS m_RAS(
     .clk        (clk), .rst_n      (rst_n),
-    .en         (EX_en), .clear      (ras_clear), .stall_clear (ras_stall_clear),
+    .en         (EX_done_no_npu), .clear      (ras_clear), .stall_clear (ras_stall_clear),
     .id_valid   (ID_pc_valid_out), .id_inst    (ID_inst_out),
     .id_rd      (decode_rd), .id_rs1     (decode_rs1),
     .id_pc_p4   (ID_pc_p4_out),
@@ -408,6 +408,7 @@ Exec m_EX(
     .EX_start_o       (EX_start), .MUL_DIV_start_o  (MUL_DIV_start), .NPU_start_o      (NPU_start_raw),
     .mem_req_o        (mem_req), .MUL_done_i       (MUL_done), .DIV_done_i       (DIV_done),
     .NPU_done_i       (NPU_done),
+    .EX_done_no_npu_o (EX_done_no_npu),
     .EX_done_o        (EX_done)
 );
 

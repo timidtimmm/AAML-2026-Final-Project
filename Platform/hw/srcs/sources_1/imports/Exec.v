@@ -144,6 +144,7 @@ module Exec(
     ,input wire NPU_done_i
     //,input wire SYS_done_i
     
+    ,output wire EX_done_no_npu_o
     ,output wire EX_done_o
 );
 wire [31:0] reg_rd_data1_o;
@@ -445,9 +446,9 @@ assign SYS_done = SYS_start;
 wire MUL_done_w = MUL_done_i && is_MUL_DIV_o && ~MUL_DIV_ctrl_o[2];
 wire DIV_done_w = DIV_done_i && is_MUL_DIV_o &&  MUL_DIV_ctrl_o[2];
 
-assign EX_done_o = (!pc_valid_o) | (!is_impl_o) |
+assign EX_done_no_npu_o = (!pc_valid_o) | (!is_impl_o) |
     ALU_done | Br_done | mem_req_o | MUL_done_w |
-    SYS_done | bypass_done | DIV_done_w |
-    NPU_done_i;
+    SYS_done | bypass_done | DIV_done_w;
+assign EX_done_o = EX_done_no_npu_o | NPU_done_i;
 
 endmodule

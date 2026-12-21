@@ -58,6 +58,7 @@ module PipelineCtrl(
     // care about this signal's value -- the "soon" term is always already 0
     // and this collapses to plain buffer_valid.
     input  wire buffer_valid_i,
+    input  wire buffer_valid_reg_i,
 
     // Whether the instruction currently sitting in ID (about to be admitted)
     // is itself a mem op. MEM.v can only ever have one request in flight --
@@ -173,7 +174,7 @@ assign EX_clear = ex_clear_pre | (mem_wait_hit & ~mem_confirmed_hit_i);
 // bit. Dropping it removes that entire dcache-tag-compare depth from RAS's
 // clear/predict_valid_o/redirect_valid_o cone, which otherwise lands
 // directly on the frontend instruction buffer's wide CE fanout.
-assign ras_stall_clear_o = mem_busy_i & (buffer_valid_i | ID_is_mem_op_i | ID_load_use_hazard_i);
+assign ras_stall_clear_o = mem_busy_reg_i | (mem_busy_i & (buffer_valid_reg_i | ID_is_mem_op_i | ID_load_use_hazard_i));
 assign ras_clear_o       = redirect_flush | ras_stall_clear_o;
 
 // ID_en must also assert on a flush for the usual reason: PipelineRegister's
