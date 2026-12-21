@@ -27,7 +27,7 @@ module data_block32B(
     input match_hit,
     input mem_wr,
     input [3:0]mask,
-    input [7:0]index,
+    input [5:0]index,
     input [2:0]word_offset,
     input [2:0]read_offset,
     input data_sel_mem,
@@ -55,9 +55,9 @@ module data_block32B(
             ) b (
                 .clk(clk), 
                 .we(bank_we), 
-                .waddr(index), 
+                .waddr({2'b00, index}), 
                 .din(bank_din), 
-                .raddr(index), 
+                .raddr({2'b00, index}), 
                 .dout(word_o[j])
             );
         end
