@@ -23,38 +23,56 @@
 module tag_block18b(
     input clk,
     input write,
-    input [7:0]ni_index,
-    input [7:0]index_lo,
-    input [7:0]index_hi,
+    input [7:0]index_q0,
+    input [7:0]index_q1,
+    input [7:0]index_q2,
+    input [7:0]index_q3,
     input [18:0]tag_i,
-    output [18:0]tag_o,
-    output [18:0]tag_ni_o
+    output [18:0]tag_o
 );
-    // Dual-port distributed RAM: Port A serves non-IDLE writes/CL_SCAN, Port B reads live CPU index.
-    DualPortDistRAM #(
-        .DATA_WIDTH(10),
+    // Split 19-bit single-port tag RAM (256 sets) into 4 quarters so each index bus has fo <= 20.
+    DistributedRAM #(
+        .DATA_WIDTH(5),
         .ADDR_WIDTH(8)
-    ) tag_arr_lo (
-        .a(ni_index),
-        .dpra(index_lo),
-        .d(tag_i[9:0]),
+    ) tag_arr_q0 (
+        .a(index_q0),
+        .d(tag_i[4:0]),
         .clk(clk),
         .we(write),
-        .spo(tag_ni_o[9:0]),
-        .dpo(tag_o[9:0])
+        .spo(tag_o[4:0])
     );
 
-    DualPortDistRAM #(
-        .DATA_WIDTH(9),
+    DistributedRAM #(
+        .DATA_WIDTH(5),
         .ADDR_WIDTH(8)
-    ) tag_arr_hi (
-        .a(ni_index),
-        .dpra(index_hi),
-        .d(tag_i[18:10]),
+    ) tag_arr_q1 (
+        .a(index_q1),
+        .d(tag_i[9:5]),
         .clk(clk),
         .we(write),
-        .spo(tag_ni_o[18:10]),
-        .dpo(tag_o[18:10])
+        .spo(tag_o[9:5])
+    );
+
+    DistributedRAM #(
+        .DATA_WIDTH(5),
+        .ADDR_WIDTH(8)
+    ) tag_arr_q2 (
+        .a(index_q2),
+        .d(tag_i[14:10]),
+        .clk(clk),
+        .we(write),
+        .spo(tag_o[14:10])
+    );
+
+    DistributedRAM #(
+        .DATA_WIDTH(4),
+        .ADDR_WIDTH(8)
+    ) tag_arr_q3 (
+        .a(index_q3),
+        .d(tag_i[18:15]),
+        .clk(clk),
+        .we(write),
+        .spo(tag_o[18:15])
     );
 
 endmodule

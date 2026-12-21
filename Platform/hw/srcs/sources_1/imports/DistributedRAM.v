@@ -51,39 +51,3 @@ module DistributedRAM #(
     assign spo = ram[a];
 
 endmodule
-
-module DualPortDistRAM #(
-    parameter DATA_WIDTH = 1,
-    parameter ADDR_WIDTH = 8
-)(
-    input  wire                    clk,
-    input  wire                    we,
-    input  wire [ADDR_WIDTH-1:0]   a,
-    input  wire [ADDR_WIDTH-1:0]   dpra,
-    input  wire [DATA_WIDTH-1:0]   d,
-    output wire [DATA_WIDTH-1:0]   spo,
-    output wire [DATA_WIDTH-1:0]   dpo
-);
-
-    localparam DEPTH = 1 << ADDR_WIDTH;
-
-    (* ram_style = "distributed" *)
-    reg [DATA_WIDTH-1:0] ram [0:DEPTH-1];
-
-    integer i;
-    initial begin
-        for (i = 0; i < DEPTH; i = i + 1) begin
-            ram[i] = 0;
-        end
-    end
-
-    always @(posedge clk) begin
-        if (we) begin
-            ram[a] <= d;
-        end
-    end
-
-    assign spo = ram[a];
-    assign dpo = ram[dpra];
-
-endmodule
