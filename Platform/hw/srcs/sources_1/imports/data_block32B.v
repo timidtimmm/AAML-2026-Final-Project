@@ -27,7 +27,7 @@ module data_block32B(
     input match_hit,
     input mem_wr,
     input [3:0]mask,
-    input [5:0]index,
+    input [23:0]index_4,
     input [2:0]word_offset,
     input [2:0]read_offset,
     input data_sel_mem,
@@ -50,14 +50,15 @@ module data_block32B(
             (* dont_touch = "yes" *) wire [3:0] idle_we_pre = (idle_wr_en && word_ena[j]) ? mask : 4'b0000;
             wire [3:0] bank_we     = non_tag_we | (idle_we_pre & {4{match_hit}});
             wire [31:0] bank_din   = data_sel_mem ? mem_data_i[j*32 + 31 -: 32] : cpu_data_i;
+            wire [5:0] bank_idx    = index_4[(j/2)*6 +: 6];
             SDPBRAMD #(
-                .ADDR_WIDTH(8)
+                .ADDR_WIDTH(6)
             ) b (
                 .clk(clk), 
                 .we(bank_we), 
-                .waddr({2'b00, index}), 
+                .waddr(bank_idx), 
                 .din(bank_din), 
-                .raddr({2'b00, index}), 
+                .raddr(bank_idx), 
                 .dout(word_o[j])
             );
         end

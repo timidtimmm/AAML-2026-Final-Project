@@ -618,6 +618,14 @@ module dcache_pro(
     wire [5:0] cache_idx_w1    = cs_is_idle_w1    ? (cpu_fast_sel_i ? idx_fast : idx_slow) : non_idle_idx_w1;
     wire [5:0] cache_idx_w1_hi = cs_is_idle_w1_hi ? (cpu_fast_sel_i ? idx_fast : idx_slow) : non_idle_idx_w1;
     wire [5:0] cache_idx_d     = cs_is_idle_d     ? (cpu_fast_sel_i ? idx_fast : idx_slow) : non_idle_idx_d;
+    (* dont_touch = "yes" *) wire [5:0] cache_idx_d0_0 = cs_is_idle_d ? (cpu_fast_sel_i ? idx_fast : idx_slow) : non_idle_idx_d;
+    (* dont_touch = "yes" *) wire [5:0] cache_idx_d0_1 = cs_is_idle_d ? (cpu_fast_sel_i ? idx_fast : idx_slow) : non_idle_idx_d;
+    (* dont_touch = "yes" *) wire [5:0] cache_idx_d0_2 = cs_is_idle_d ? (cpu_fast_sel_i ? idx_fast : idx_slow) : non_idle_idx_d;
+    (* dont_touch = "yes" *) wire [5:0] cache_idx_d0_3 = cs_is_idle_d ? (cpu_fast_sel_i ? idx_fast : idx_slow) : non_idle_idx_d;
+    (* dont_touch = "yes" *) wire [5:0] cache_idx_d1_0 = cs_is_idle_d ? (cpu_fast_sel_i ? idx_fast : idx_slow) : non_idle_idx_d;
+    (* dont_touch = "yes" *) wire [5:0] cache_idx_d1_1 = cs_is_idle_d ? (cpu_fast_sel_i ? idx_fast : idx_slow) : non_idle_idx_d;
+    (* dont_touch = "yes" *) wire [5:0] cache_idx_d1_2 = cs_is_idle_d ? (cpu_fast_sel_i ? idx_fast : idx_slow) : non_idle_idx_d;
+    (* dont_touch = "yes" *) wire [5:0] cache_idx_d1_3 = cs_is_idle_d ? (cpu_fast_sel_i ? idx_fast : idx_slow) : non_idle_idx_d;
 
     lru_1b lru_arr(clk, do_lru, cache_idx_d, lru);
 	
@@ -636,6 +644,7 @@ module dcache_pro(
         .index(cache_idx_w0),
         .index_hi(cache_idx_w0_hi),
         .data_index(cache_idx_d),
+        .data_index_4({cache_idx_d0_3, cache_idx_d0_2, cache_idx_d0_1, cache_idx_d0_0}),
         .word_offset(cache_ofs_i),
         .read_offset(read_ofs_r),
         .data_sel_mem(data_sel_mem),
@@ -664,6 +673,7 @@ module dcache_pro(
         .index(cache_idx_w1),
         .index_hi(cache_idx_w1_hi),
         .data_index(cache_idx_d),
+        .data_index_4({cache_idx_d1_3, cache_idx_d1_2, cache_idx_d1_1, cache_idx_d1_0}),
         .word_offset(cache_ofs_i),
         .read_offset(read_ofs_r),
         .data_sel_mem(data_sel_mem),

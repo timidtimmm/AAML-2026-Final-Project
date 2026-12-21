@@ -21,7 +21,7 @@
 
 
 module SDPBRAMD #(
-    parameter ADDR_WIDTH = 9
+    parameter ADDR_WIDTH = 6
 )(
     input wire clk,
     input wire [3:0] we,
@@ -33,24 +33,32 @@ module SDPBRAMD #(
 
     localparam DEPTH = 1 << ADDR_WIDTH;
 
-    (* ram_style = "block" *)
-    reg [31:0] ram [0:DEPTH-1];
+    (* ram_style = "distributed" *) reg [7:0] ram0 [0:DEPTH-1];
+    (* ram_style = "distributed" *) reg [7:0] ram1 [0:DEPTH-1];
+    (* ram_style = "distributed" *) reg [7:0] ram2 [0:DEPTH-1];
+    (* ram_style = "distributed" *) reg [7:0] ram3 [0:DEPTH-1];
 
     integer i;
     initial begin
         for (i = 0; i < DEPTH; i = i + 1) begin
-            ram[i] = 0;
+            ram0[i] = 8'd0;
+            ram1[i] = 8'd0;
+            ram2[i] = 8'd0;
+            ram3[i] = 8'd0;
         end
     end
 
-    // Single-port byte-write-enable WRITE_FIRST BRAM (waddr == raddr in data_block32B).
+    // Single-port byte-write-enable WRITE_FIRST distributed RAM (waddr == raddr in data_block32B).
     wire [ADDR_WIDTH-1:0] addr = raddr;
     always @(posedge clk) begin
-        if (we[0]) ram[addr][7:0]   = din[7:0];
-        if (we[1]) ram[addr][15:8]  = din[15:8];
-        if (we[2]) ram[addr][23:16] = din[23:16];
-        if (we[3]) ram[addr][31:24] = din[31:24];
-        dout <= ram[addr];
+        if (we[0]) ram0[addr] <= din[7:0];
+        if (we[1]) ram1[addr] <= din[15:8];
+        if (we[2]) ram2[addr] <= din[23:16];
+        if (we[3]) ram3[addr] <= din[31:24];
+        dout[7:0]   <= we[0] ? din[7:0]   : ram0[addr];
+        dout[15:8]  <= we[1] ? din[15:8]  : ram1[addr];
+        dout[23:16] <= we[2] ? din[23:16] : ram2[addr];
+        dout[31:24] <= we[3] ? din[31:24] : ram3[addr];
     end
 
 endmodule

@@ -331,11 +331,11 @@ assign dcache_req_wr_o = dispatch_is_fast ? reg_mem_wr_i   : mmu_dcache_wr;
 // Misalignment is already excluded from the fast path, so no resp_u_type
 // stitching is needed.
 // Single-LUT6 explicit muxes using registered selects and 3 replicated sign-bit LUT6s.
-(* dont_touch = "yes" *) wire [7:0] fast_b0 =
+wire [7:0] fast_b0 =
     (fast_b0_sel_r == 2'd0) ? dcache_resp_data_i[7:0]   :
     (fast_b0_sel_r == 2'd1) ? dcache_resp_data_i[15:8]  :
     (fast_b0_sel_r == 2'd2) ? dcache_resp_data_i[23:16] : dcache_resp_data_i[31:24];
-(* dont_touch = "yes" *) wire [7:0] fast_b1 =
+wire [7:0] fast_b1 =
     (fast_b1_sel_r == 2'd1) ? dcache_resp_data_i[23:16] :
     (fast_b1_sel_r == 2'd2) ? dcache_resp_data_i[31:24] : dcache_resp_data_i[15:8];
 (* dont_touch = "yes" *) wire fast_sign_b3 =
