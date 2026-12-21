@@ -45,12 +45,14 @@ module QuotientSelect (
         endcase
     end
 
-    wire [2:0] q;
-
-    assign q = (pre_add_r >= m_2)  ? 3'b010 :
-               (pre_add_r >= m_1)  ? 3'b001 :
-               (pre_add_r >= m_0)  ? 3'b000 :
-               (pre_add_r >= m_n1) ? 3'b111 : 3'b110;
+    (* max_fanout = 12 *) wire ge_m2  = (pre_add_r >= m_2);
+    (* max_fanout = 12 *) wire ge_m1  = (pre_add_r >= m_1);
+    (* max_fanout = 12 *) wire ge_m0  = (pre_add_r >= m_0);
+    (* max_fanout = 12 *) wire ge_mn1 = (pre_add_r >= m_n1);
+    (* max_fanout = 12 *) wire [2:0] q = ge_m2  ? 3'b010 :
+                                         ge_m1  ? 3'b001 :
+                                         ge_m0  ? 3'b000 :
+                                         ge_mn1 ? 3'b111 : 3'b110;
 
     reg [65:0] sub;
 
