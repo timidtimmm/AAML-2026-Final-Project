@@ -666,11 +666,10 @@ module NPU (
     always @(*) begin
         q_word = 32'd0;
         for (qk = 0; qk < 4; qk = qk + 1) begin : qclamp
-            reg signed [31:0] o;
-            o = qr[qk] + q_off;
-            if (o < q_min) o = q_min;
-            if (o > q_max) o = q_max;
-            q_word[qk*8 +: 8] = o[7:0];
+            reg [7:0] o_lo;
+            o_lo = qr[qk][7:0] + q_off[7:0];
+            q_word[qk*8 +: 8] = ($signed({qr[qk][31], qr[qk]}) < q_min_m_off) ? q_min[7:0] :
+                                ($signed({qr[qk][31], qr[qk]}) > q_max_m_off) ? q_max[7:0] : o_lo;
         end
     end
     always @(posedge clk) q_word_r <= q_word;
@@ -2059,6 +2058,15 @@ module npu_rq #(parameter W = 20, parameter LSH = 0) (
     output reg signed [7:0]  o
 );
     wire [31:0] mask = (32'd1 << right) - 32'd1;
+    reg [31:0] mask_r, half_r, half_p1_r;
+    reg signed [32:0] mn_m_off_r, mx_m_off_r;
+    always @(posedge clk) begin
+        mask_r     <= mask;
+        half_r     <= mask >> 1;
+        half_p1_r  <= (mask >> 1) + 32'd1;
+        mn_m_off_r <= $signed({mn[31], mn}) - $signed({off[31], off});
+        mx_m_off_r <= $signed({mx[31], mx}) - $signed({off[31], off});
+    end
     generate
         if (LSH) begin : g_lsh
             reg signed [31:0] a;
@@ -2073,12 +2081,13 @@ module npu_rq #(parameter W = 20, parameter LSH = 0) (
                     reg signed [31:0] h;
                     t = p2 + 64'sd1073741824;
                     h = t[62:31];
-                    r <= (h >>> right) + (((h & mask) > ((mask >> 1) + {31'd0, h[31]})) ? 32'sd1 : 32'sd0);
+                    r <= (h >>> right) + ((h[31] ? ((h & mask_r) > half_p1_r) : ((h & mask_r) > half_r)) ? 32'sd1 : 32'sd0);
                 end
                 begin : clampo
-                    reg signed [31:0] v;
-                    v = r + off;
-                    o <= (v < mn) ? mn[7:0] : ((v > mx) ? mx[7:0] : v[7:0]);
+                    reg [7:0] v_lo;
+                    v_lo = r[7:0] + off[7:0];
+                    o <= ($signed({r[31], r}) < mn_m_off_r) ? mn[7:0] :
+                         ($signed({r[31], r}) > mx_m_off_r) ? mx[7:0] : v_lo;
                 end
             end
         end else begin : g_nolsh
@@ -2093,11 +2102,12 @@ module npu_rq #(parameter W = 20, parameter LSH = 0) (
                     t   = p2 + 64'sd1073741824;
                     h_r <= t[62:31];
                 end
-                r <= (h_r >>> right) + (((h_r & mask) > ((mask >> 1) + {31'd0, h_r[31]})) ? 32'sd1 : 32'sd0);
+                r <= (h_r >>> right) + ((h_r[31] ? ((h_r & mask_r) > half_p1_r) : ((h_r & mask_r) > half_r)) ? 32'sd1 : 32'sd0);
                 begin : clampo
-                    reg signed [31:0] v;
-                    v = r + off;
-                    o <= (v < mn) ? mn[7:0] : ((v > mx) ? mx[7:0] : v[7:0]);
+                    reg [7:0] v_lo;
+                    v_lo = r[7:0] + off[7:0];
+                    o <= ($signed({r[31], r}) < mn_m_off_r) ? mn[7:0] :
+                         ($signed({r[31], r}) > mx_m_off_r) ? mx[7:0] : v_lo;
                 end
             end
         end
