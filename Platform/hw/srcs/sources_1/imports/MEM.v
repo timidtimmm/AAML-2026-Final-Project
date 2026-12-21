@@ -327,13 +327,13 @@ assign mem_writeback_valid_o = mem_fast_active ? dcache_resp_valid_i :
 wire [31:0] mem_slow_val     = fencei_active ? 32'b0 : lsu_writeback_value;
 wire [31:0] mem_non_fast_val = mem_fast_active ? 32'b0 : mem_slow_val;
 wire        fast_use_word    = mem_fast_active & mem_fast_is_word;
-wire        fast_use_half    = mem_fast_active & mem_fast_is_half;
+wire        fast_use_b1      = mem_fast_active & (mem_fast_is_word | mem_fast_is_half);
 wire        fast_use_sign_hi = mem_fast_active & ~mem_fast_is_word & mem_fast_sign;
 wire        fast_use_sign_lo = mem_fast_active & ~mem_fast_is_word & ~mem_fast_is_half & mem_fast_sign;
 assign mem_writeback_value_o = {
     fast_use_word ? dcache_resp_data_i[31:24] : (fast_use_sign_hi ? {8{fast_sign_raw}} : mem_non_fast_val[31:24]),
     fast_use_word ? dcache_resp_data_i[23:16] : (fast_use_sign_hi ? {8{fast_sign_raw}} : mem_non_fast_val[23:16]),
-    fast_use_word ? dcache_resp_data_i[15:8]  : (fast_use_half ? fast_b1 : (fast_use_sign_lo ? {8{fast_sign_raw}} : mem_non_fast_val[15:8])),
+    fast_use_b1   ? fast_b1 : (fast_use_sign_lo ? {8{fast_sign_raw}} : mem_non_fast_val[15:8]),
     mem_fast_active ? fast_b0 : mem_slow_val[7:0]
 };
 
