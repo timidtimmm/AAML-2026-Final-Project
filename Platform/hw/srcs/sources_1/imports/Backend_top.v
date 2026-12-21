@@ -125,8 +125,9 @@ wire mem_pending_now_or_soon, buffer_valid, buffer_pending_now_or_soon;
 // gates admission (pc_en/ID_en) and EX_clear, never EX_en itself, so the
 // instruction always departs EX on the exact cycle EX_done fires. No latch
 // is needed here.
-wire        control_resolved = EX_pc_valid_out && EX_done &&
-                               (EX_is_br_out || EX_is_j_out);
+// Branches/jumps and fence.i are always 1-cycle in EX and resolve on EX_start,
+// so do not qualify them with EX_done (which includes NPU_done).
+wire        control_resolved = EX_start && (EX_is_br_out || EX_is_j_out);
 wire        EX_is_jalr = EX_is_j_out &&
                          ((EX_inst_out & `INST_JALR_MASK) == `INST_JALR);
 wire        control_taken = EX_is_j_out || (EX_is_br_out && br_taken);
@@ -141,7 +142,7 @@ wire EX_jalr_mispredicted = EX_ras_predicted_out &&
      ({EX_jalr_target_out[31:2], 2'b0} != EX_ras_predicted_pc_out));
 wire EX_jalr_needs_flush = EX_is_jalr &&
     (!EX_ras_predicted_out || EX_jalr_mispredicted);
-wire fencei_flush = EX_pc_valid_out && EX_done && EX_fetch_invalid_out;
+wire fencei_flush = EX_start && EX_fetch_invalid_out;
 
 // Pre-compute both br_taken branches off early signals so late br_taken drives a single mux LUT.
 (* dont_touch = "yes" *) wire mispred_if_br1 = control_resolved &&

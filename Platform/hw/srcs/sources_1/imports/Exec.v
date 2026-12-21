@@ -247,12 +247,19 @@ set to 1 if
     - not the first cycle of execution
 */
 reg started;
+(* max_fanout = 4, equivalent_register_removal = "no" *) reg started_npu;
 always @(posedge clk or negedge rst_n) begin
-    if(!rst_n) started <= 0;
-    else begin
-        if(en || !(pc_valid_o && is_impl_o)) started <= 0;
-        else if((pc_valid_o && is_impl_o) && !started)
+    if(!rst_n) begin
+        started <= 0;
+        started_npu <= 0;
+    end else begin
+        if(en || !(pc_valid_o && is_impl_o)) begin
+            started <= 0;
+            started_npu <= 0;
+        end else if((pc_valid_o && is_impl_o) && !started) begin
             started <= 1;
+            started_npu <= 1;
+        end
     end
 end
 assign EX_start_o = (!started) && (pc_valid_o && is_impl_o);
@@ -293,7 +300,7 @@ assign ALU_start = EX_start_o && (|ALU_ctrl_o);
 assign Br_start  = EX_start_o && (is_br_o || is_j_o);
 assign SYS_start = EX_start_o && is_csr_o;
 assign MUL_DIV_start_o = EX_start_o && is_MUL_DIV_o;
-assign NPU_start_o = EX_start_o && is_npu_o;
+assign NPU_start_o = (!started_npu) && pc_valid_o && is_impl_o && is_npu_o;
 wire is_mem_op_w = mem_wr_en_o || mem_rd_en_o
                 || (mem_ctrl_o[1:0] == 2'b11)      // Zicbom cbo.*
                 || (mem_ctrl_o[2:1] == 2'b11);     // fence.i

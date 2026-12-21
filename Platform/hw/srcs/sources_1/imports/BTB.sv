@@ -122,20 +122,45 @@ always_comb begin
     end
 end
 
+    // Stage 2: pipeline BTB array write by 1 cycle to break upd_pc_r -> counter_array path.
+    logic                   upd2_en_r;
+    logic [INDEX_WIDTH-1:0] upd2_index_r;
+    logic [TAG_WIDTH-1:0]   upd2_tag_r;
+    logic [31:0]            upd2_target_r;
+    logic                   upd2_is_jump_r;
+    logic [1:0]             upd2_counter_r;
+
+    always_ff @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            upd2_en_r      <= 1'b0;
+            upd2_index_r   <= '0;
+            upd2_tag_r     <= '0;
+            upd2_target_r  <= 32'b0;
+            upd2_is_jump_r <= 1'b0;
+            upd2_counter_r <= WEAKLY_NOT_TAKEN;
+        end else begin
+            upd2_en_r      <= upd_en_r;
+            upd2_index_r   <= update_index;
+            upd2_tag_r     <= update_tag;
+            upd2_target_r  <= upd_target_r;
+            upd2_is_jump_r <= upd_is_jump_r;
+            upd2_counter_r <= upd_is_jump_r ? WEAKLY_NOT_TAKEN : update_counter_d;
+        end
+    end
+
 integer entry;
 always_ff @(posedge clk or negedge rst_n) begin
     if (!rst_n) begin
         for (entry = 0; entry < ENTRY_NUM; entry = entry + 1)
             valid_array[entry] <= 1'b0;
-    end else if (upd_en_r) begin
-        valid_array[update_index]  <= 1'b1;
-        is_jump_array[update_index] <= upd_is_jump_r;
-        tag_array[update_index]    <= update_tag;
-        target_array[update_index] <= upd_target_r;
+    end else if (upd2_en_r) begin
+        valid_array[upd2_index_r]   <= 1'b1;
+        is_jump_array[upd2_index_r] <= upd2_is_jump_r;
+        tag_array[upd2_index_r]     <= upd2_tag_r;
+        target_array[upd2_index_r]  <= upd2_target_r;
         // The value is irrelevant for direct jumps, but initializing it keeps
         // the entry deterministic if its instruction type later changes.
-        counter_array[update_index] <= upd_is_jump_r
-            ? WEAKLY_NOT_TAKEN : update_counter_d;
+        counter_array[upd2_index_r] <= upd2_counter_r;
     end
 end
 
