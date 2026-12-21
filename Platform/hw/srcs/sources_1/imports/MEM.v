@@ -299,10 +299,14 @@ wire mem_fast_lb   = (reg_mem_ctrl_i[2:0] == 3'b001) & reg_mem_rd_i;            
 wire mem_fast_lh   = (reg_mem_ctrl_i[2:0] == 3'b010) & reg_mem_rd_i;                    // mirrors lsu.v's lh_inst
 
 // Compute byte/half selection and sign bit in parallel off dcache_resp_data_i.
-wire [7:0] fast_b0 = (reg_mem_mask_i == 4'b0010 || reg_mem_mask_i == 4'b0110) ? dcache_resp_data_i[15:8]  :
-                     (reg_mem_mask_i == 4'b0100 || reg_mem_mask_i == 4'b1100) ? dcache_resp_data_i[23:16] :
-                     (reg_mem_mask_i == 4'b1000)                              ? dcache_resp_data_i[31:24] :
-                                                                                dcache_resp_data_i[7:0];
+wire [1:0] fast_b0_sel = {
+    ~reg_mem_mask_i[0] & ~reg_mem_mask_i[1],
+    ~reg_mem_mask_i[0] & (reg_mem_mask_i[1] | ~reg_mem_mask_i[2])
+};
+wire [7:0] fast_b0 =
+    (fast_b0_sel == 2'd0) ? dcache_resp_data_i[7:0]   :
+    (fast_b0_sel == 2'd1) ? dcache_resp_data_i[15:8]  :
+    (fast_b0_sel == 2'd2) ? dcache_resp_data_i[23:16] : dcache_resp_data_i[31:24];
 wire [7:0] fast_b1 = (reg_mem_mask_i == 4'b0110) ? dcache_resp_data_i[23:16] :
                      (reg_mem_mask_i == 4'b1100) ? dcache_resp_data_i[31:24] :
                                                    dcache_resp_data_i[15:8];
@@ -330,7 +334,7 @@ assign mem_writeback_value_o = {
     fast_use_word ? dcache_resp_data_i[31:24] : (fast_use_sign_hi ? {8{fast_sign_raw}} : mem_non_fast_val[31:24]),
     fast_use_word ? dcache_resp_data_i[23:16] : (fast_use_sign_hi ? {8{fast_sign_raw}} : mem_non_fast_val[23:16]),
     fast_use_word ? dcache_resp_data_i[15:8]  : (fast_use_half ? fast_b1 : (fast_use_sign_lo ? {8{fast_sign_raw}} : mem_non_fast_val[15:8])),
-    mem_fast_active ? (mem_fast_is_word ? dcache_resp_data_i[7:0] : fast_b0) : mem_slow_val[7:0]
+    mem_fast_active ? fast_b0 : mem_slow_val[7:0]
 };
 
 endmodule

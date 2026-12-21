@@ -68,7 +68,8 @@ module dcache_pro(
     // cpu valid
 	
 	// way parameter //
-	wire [18:0] tag_0,tag_1;
+	wire [18:0] tag_0, tag_1, tag_ni_0, tag_ni_1;
+	wire vld_ni_0, vld_ni_1;
     reg [1:0]mem_wr;  
 	reg [1:0]wr_vld;
 	reg [1:0]wr_dty_non_idle;
@@ -203,8 +204,8 @@ module dcache_pro(
 	(* max_fanout = 8 *) reg [7:0] non_idle_idx_r;
 	reg walk_way;
 	reg [18:0]walk_tag;
-	wire walk_dty0 = vld_0 & dty_0;
-	wire walk_dty1 = vld_1 & dty_1;
+	wire walk_dty0 = vld_ni_0 & dty_0;
+	wire walk_dty1 = vld_ni_1 & dty_1;
 	assign clean_done_o = (cs == CL_DONE) && (wb_cnt == 0);
 
 	always@(posedge clk or negedge rst_n)begin
@@ -221,7 +222,7 @@ module dcache_pro(
 		else if(cs == CL_SCAN)begin
 			if(walk_dty0 | walk_dty1)begin
 				walk_way <= ~walk_dty0;
-				walk_tag <= walk_dty0 ? tag_0 : tag_1;
+				walk_tag <= walk_dty0 ? tag_ni_0 : tag_ni_1;
 			end
 			else begin
 				walk_idx <= walk_idx + 1;
@@ -267,7 +268,7 @@ module dcache_pro(
     
     // state control //
     (* max_fanout = 8 *) reg cs_is_idle, cs_is_recomp;
-    (* equivalent_register_removal = "no" *) reg cs_is_idle_w0, cs_is_idle_w1, cs_is_idle_w0_hi, cs_is_idle_w1_hi, cs_is_idle_d;
+    (* equivalent_register_removal = "no" *) reg cs_is_idle_d;
     wire wb_empty = (wb_cnt == 4'd0);
     wire cmo_fw   = flush_i | writeback_i;
     wire cmo_any  = clean_all_i | cmo_fw | zero_i | invalidate_i;
@@ -300,21 +301,13 @@ module dcache_pro(
         if(!rst_n) begin
             cs           <= IDLE;
             cs_is_idle   <= 1'b1;
-            cs_is_idle_w0    <= 1'b1;
-            cs_is_idle_w1    <= 1'b1;
-            cs_is_idle_w0_hi <= 1'b1;
-            cs_is_idle_w1_hi <= 1'b1;
-            cs_is_idle_d     <= 1'b1;
-            cs_is_recomp     <= 1'b0;
+            cs_is_idle_d <= 1'b1;
+            cs_is_recomp <= 1'b0;
         end else begin
-            cs               <= ns;
-            cs_is_idle       <= ns_is_idle_direct;
-            cs_is_idle_w0    <= ns_is_idle_direct;
-            cs_is_idle_w1    <= ns_is_idle_direct;
-            cs_is_idle_w0_hi <= ns_is_idle_direct;
-            cs_is_idle_w1_hi <= ns_is_idle_direct;
-            cs_is_idle_d     <= ns_is_idle_direct;
-            cs_is_recomp     <= ns_is_recomp_direct;
+            cs           <= ns;
+            cs_is_idle   <= ns_is_idle_direct;
+            cs_is_idle_d <= ns_is_idle_direct;
+            cs_is_recomp <= ns_is_recomp_direct;
         end
     end
 
@@ -594,12 +587,9 @@ module dcache_pro(
     
     // instance construction //
     wire data_sel_mem = (cs == RMEND) | (cs == ZFILL);
-    // Collapse per-way index muxes to single LUT5s using pre-registered non_idle_idx_r.
-    wire [7:0] cache_idx_w0    = cs_is_idle_w0    ? (cpu_fast_sel_i ? idx_fast : idx_slow) : non_idle_idx_r;
-    wire [7:0] cache_idx_w0_hi = cs_is_idle_w0_hi ? (cpu_fast_sel_i ? idx_fast : idx_slow) : non_idle_idx_r;
-    wire [7:0] cache_idx_w1    = cs_is_idle_w1    ? (cpu_fast_sel_i ? idx_fast : idx_slow) : non_idle_idx_r;
-    wire [7:0] cache_idx_w1_hi = cs_is_idle_w1_hi ? (cpu_fast_sel_i ? idx_fast : idx_slow) : non_idle_idx_r;
-    wire [7:0] cache_idx_d     = cs_is_idle_d     ? (cpu_fast_sel_i ? idx_fast : idx_slow) : non_idle_idx_r;
+    // Tag and valid read ports read live CPU index directly without cs_is_idle mux.
+    wire [7:0] cpu_idx     = cpu_fast_sel_i ? idx_fast : idx_slow;
+    wire [7:0] cache_idx_d = cs_is_idle_d ? cpu_idx : non_idle_idx_r;
 
     lru_1b lru_arr(clk, do_lru, cache_idx_d, lru);
 	
@@ -615,8 +605,9 @@ module dcache_pro(
 		.dty_i(dty_i),
         .mask(cache_mask),
         .tag_i(cache_tag_i),
-        .index(cache_idx_w0),
-        .index_hi(cache_idx_w0_hi),
+        .ni_index(non_idle_idx_r),
+        .index(cpu_idx),
+        .index_hi(cpu_idx),
         .data_index(cache_idx_d),
         .word_offset(cache_ofs_i),
         .read_offset(read_ofs_r),
@@ -627,8 +618,10 @@ module dcache_pro(
         .cpu_data_hi_o(cpu_data_hi0),
         .mem_data_o(mem_data_o0),
         .vld_o(vld_0),
+        .vld_ni_o(vld_ni_0),
         .dty_o(dty_0),
-        .tag_o(tag_0)
+        .tag_o(tag_0),
+        .tag_ni_o(tag_ni_0)
     );
     
     way_32Bx512 way1(
@@ -643,8 +636,9 @@ module dcache_pro(
 		.dty_i(dty_i),
         .mask(cache_mask),
         .tag_i(cache_tag_i),
-        .index(cache_idx_w1),
-        .index_hi(cache_idx_w1_hi),
+        .ni_index(non_idle_idx_r),
+        .index(cpu_idx),
+        .index_hi(cpu_idx),
         .data_index(cache_idx_d),
         .word_offset(cache_ofs_i),
         .read_offset(read_ofs_r),
@@ -655,7 +649,9 @@ module dcache_pro(
         .cpu_data_hi_o(cpu_data_hi1),
         .mem_data_o(mem_data_o1),
         .vld_o(vld_1),
+        .vld_ni_o(vld_ni_1),
         .dty_o(dty_1),
-        .tag_o(tag_1)
+        .tag_o(tag_1),
+        .tag_ni_o(tag_ni_1)
     );
 endmodule

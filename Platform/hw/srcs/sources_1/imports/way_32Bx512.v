@@ -31,6 +31,7 @@ module way_32Bx512(
 	input wr_dty,
     input [3:0]mask, //
     input [18:0]tag_i,
+    input [7:0]ni_index,
     input [7:0]index,
     input [7:0]index_hi,
     input [7:0]data_index,
@@ -46,36 +47,40 @@ module way_32Bx512(
     output [31:0]cpu_data_hi_o,
     output [255:0]mem_data_o,
     output vld_o,
+    output vld_ni_o,
     output dty_o,
-    output [18:0]tag_o
+    output [18:0]tag_o,
+    output [18:0]tag_ni_o
 );
     // parameter definition //
     // wire write = cpu_wr | mem_wr;
     
     // instance struction //
-    DistributedRAM #(
+    DualPortDistRAM #(
         .DATA_WIDTH(1),
         .ADDR_WIDTH(8)
     ) vld_arr (
-        .a(index),
+        .a(ni_index),
+        .dpra(index),
         .d(vld_i),
         .clk(clk),
         .we(wr_vld),
-        .spo(vld_o)
+        .spo(vld_ni_o),
+        .dpo(vld_o)
     );
     
     DistributedRAM #(
         .DATA_WIDTH(1),
         .ADDR_WIDTH(8)
     ) dty_arr (
-        .a(index),
+        .a(data_index),
         .d(dty_i),
         .clk(clk),
         .we(wr_dty),
         .spo(dty_o)
     );
     
-    tag_block18b t_arr (.clk(clk), .write(mem_wr), .index_lo(index), .index_hi(index_hi), .tag_i(tag_i), .tag_o(tag_o));
+    tag_block18b t_arr (.clk(clk), .write(mem_wr), .ni_index(ni_index), .index_lo(index), .index_hi(index_hi), .tag_i(tag_i), .tag_o(tag_o), .tag_ni_o(tag_ni_o));
     data_block32B d_arr (.clk(clk), .idle_wr_en(idle_wr_en), .recomp_wr(recomp_wr), .vld_o(vld_o), .tag_eq(tag_eq), .mem_wr(mem_wr), .mask(mask), .index(data_index), .word_offset(word_offset), .read_offset(read_offset), .data_sel_mem(data_sel_mem), .cpu_data_i(cpu_data_i), .mem_data_i(mem_data_i), .cpu_data_lo_o(cpu_data_lo_o), .cpu_data_hi_o(cpu_data_hi_o), .mem_data_o(mem_data_o));
     
     // input logic //

@@ -365,14 +365,18 @@ module NPU (
     reg [31:0] xr2, br2;
     wire [63:0] x_use  = oa2 ? 64'h0101010101010101 : {xh2, xl2};     // a 列
     wire [63:0] x_useb = ob2 ? 64'h0101010101010101 : (vb2 ? {xha2, xla2} : 64'd0);   // b 列
-    // Pack two rows per k as 25-bit signed: xa * 2^16 + xb, replicated across two 12-lane halves.
-    (* keep = "true" *) reg signed [24:0] xpk_a [0:7];
-    (* keep = "true" *) reg signed [24:0] xpk_b [0:7];
+    // Pack two rows per k as 25-bit signed: xa * 2^16 + xb, replicated across four 6-lane banks.
+    (* equivalent_register_removal = "no" *) reg signed [24:0] xpk_0 [0:7];
+    (* equivalent_register_removal = "no" *) reg signed [24:0] xpk_1 [0:7];
+    (* equivalent_register_removal = "no" *) reg signed [24:0] xpk_2 [0:7];
+    (* equivalent_register_removal = "no" *) reg signed [24:0] xpk_3 [0:7];
     integer pk;
     always @(posedge clk)
         for (pk = 0; pk < 8; pk = pk + 1) begin
-            xpk_a[pk] <= ($signed(x_use[pk*8 +: 8]) * 25'sd65536) + $signed(x_useb[pk*8 +: 8]);
-            xpk_b[pk] <= ($signed(x_use[pk*8 +: 8]) * 25'sd65536) + $signed(x_useb[pk*8 +: 8]);
+            xpk_0[pk] <= ($signed(x_use[pk*8 +: 8]) * 25'sd65536) + $signed(x_useb[pk*8 +: 8]);
+            xpk_1[pk] <= ($signed(x_use[pk*8 +: 8]) * 25'sd65536) + $signed(x_useb[pk*8 +: 8]);
+            xpk_2[pk] <= ($signed(x_use[pk*8 +: 8]) * 25'sd65536) + $signed(x_useb[pk*8 +: 8]);
+            xpk_3[pk] <= ($signed(x_use[pk*8 +: 8]) * 25'sd65536) + $signed(x_useb[pk*8 +: 8]);
         end
 
     wire x_we = M_AXI_RVALID && M_AXI_RREADY && to_X && !to_B;
@@ -1138,22 +1142,24 @@ module NPU (
 
     // Shared 32x32 pipelined multipliers (no reset so Vivado absorbs qp/qp2 into DSP48E1 MREG/PREG).
     // Mutually exclusive across QSTART (qv3), SMX (sbv5), LayerNorm tail (v_ln), and non-LN VEC.
-    // Pre-register 4-way mode select 1 cycle early (2'd3=QSTART, 2'd2=SMX, 2'd1=LN, 2'd0=VEC)
-    // into 4 copies so sh_a2/b2/a3/b3 each map to a single LUT6 directly feeding the DSPs.
+    // Pre-register 4-way mode select for sh_a2/sh_a3 and pre-register sh_b2/sh_b3 directly
+    // 1 cycle early (using sb_sc4, lb_m, q_mult) to keep DSP inputs off LUT5 select paths.
     wire [1:0] sh23_sel_next = qv2 ? 2'd3 : (sbv4 ? 2'd2 : (v_ln_r ? 2'd1 : 2'd0));
-    (* equivalent_register_removal = "no" *) reg [1:0] sh23_sel_a2, sh23_sel_b2, sh23_sel_a3, sh23_sel_b3;
+    (* max_fanout = 8, equivalent_register_removal = "no" *) reg [1:0] sh23_sel_a2, sh23_sel_a3;
     always @(posedge clk or negedge npu_rst_n_r) begin
         if (!npu_rst_n_r) begin
             sh23_sel_a2 <= 2'd0;
-            sh23_sel_b2 <= 2'd0;
             sh23_sel_a3 <= 2'd0;
-            sh23_sel_b3 <= 2'd0;
         end else begin
             sh23_sel_a2 <= sh23_sel_next;
-            sh23_sel_b2 <= sh23_sel_next;
             sh23_sel_a3 <= sh23_sel_next;
-            sh23_sel_b3 <= sh23_sel_next;
         end
+    end
+
+    (* equivalent_register_removal = "no" *) reg signed [31:0] sh_b2_r, sh_b3_r;
+    always @(posedge clk) begin
+        sh_b2_r <= qv2 ? q_mult : (sbv4 ? {1'b0, sb_sc4} : (v_ln_r ? lb_m : q_mult));
+        sh_b3_r <= qv2 ? q_mult : (sbv4 ? {1'b0, sb_sc4} : (v_ln_r ? lb_m : q_mult));
     end
 
     wire signed [31:0] sh_a0 = qv3  ? qa[0]  : va2;
@@ -1161,18 +1167,14 @@ module NPU (
     wire signed [31:0] sh_a2 = (sh23_sel_a2 == 2'd3) ? qa[2] :
                                (sh23_sel_a2 == 2'd2) ? {1'b0, sb_e_r[30:0]} :
                                (sh23_sel_a2 == 2'd1) ? ln_ba17 : va2_2;
-    wire signed [31:0] sh_b2 = (sh23_sel_b2 == 2'd2) ? {1'b0, sb_sc5} :
-                               (sh23_sel_b2 == 2'd1) ? lb_m : q_mult;
     wire signed [31:0] sh_a3 = (sh23_sel_a3 == 2'd3) ? qa[3] :
                                (sh23_sel_a3 == 2'd2) ? {1'b0, sb_e1_r[30:0]} :
                                (sh23_sel_a3 == 2'd1) ? ln_ba17_1 : va2_3;
-    wire signed [31:0] sh_b3 = (sh23_sel_b3 == 2'd2) ? {1'b0, sb_sc5} :
-                               (sh23_sel_b3 == 2'd1) ? lb_m : q_mult;
     always @(posedge clk) begin
         qp[0]  <= sh_a0 * q_mult;
         qp[1]  <= sh_a1 * q_mult;
-        qp[2]  <= sh_a2 * sh_b2;
-        qp[3]  <= sh_a3 * sh_b3;
+        qp[2]  <= sh_a2 * sh_b2_r;
+        qp[3]  <= sh_a3 * sh_b3_r;
         qp2[0] <= qp[0];
         qp2[1] <= qp[1];
         qp2[2] <= qp[2];
@@ -1217,8 +1219,8 @@ module NPU (
             for (j = 0; j < 4; j = j + 1) begin : dp
                 npu_dsp_pair u (
                     .clk(clk),
-                    .a0((g < 12) ? xpk_a[j]     : xpk_b[j]),     .b0(w_use[j*8 +: 8]),
-                    .a1((g < 12) ? xpk_a[j + 4] : xpk_b[j + 4]), .b1(w_use[(j+4)*8 +: 8]),
+                    .a0((g < 6) ? xpk_0[j]     : (g < 12) ? xpk_1[j]     : (g < 18) ? xpk_2[j]     : xpk_3[j]),     .b0(w_use[j*8 +: 8]),
+                    .a1((g < 6) ? xpk_0[j + 4] : (g < 12) ? xpk_1[j + 4] : (g < 18) ? xpk_2[j + 4] : xpk_3[j + 4]), .b1(w_use[(j+4)*8 +: 8]),
                     .p(pp[j]));
             end
 
@@ -1333,7 +1335,7 @@ module NPU (
             q_active <= 1'b0;  q_rows <= 9'd0;  q_m <= 9'd0;  q_groups <= 3'd0;  q_g <= 3'd0;
             qv1 <= 1'b0;  qv2 <= 1'b0;  qv3 <= 1'b0;  qv4 <= 1'b0;  qv5 <= 1'b0;  qv6 <= 1'b0;  qv7 <= 1'b0;  qg1 <= 3'd0;
             qv8 <= 1'b0;  qg2 <= 3'd0;  qg3 <= 3'd0;  qg4 <= 3'd0;  qg5 <= 3'd0;  qg6 <= 3'd0;  qg7 <= 3'd0;  qg8 <= 3'd0;
-            q_lut_en <= 1'b0;  q_word_lut <= 32'd0;
+            q_lut_en <= 1'b0;
             q_mult <= 32'sd0;  q_left <= 5'd0;  q_right <= 5'd0;
             q_off <= 32'sd0;  q_min <= -32'sd128;  q_max <= 32'sd127;  row_en <= 1'b0;
             sa_active <= 1'b0;  sb_active <= 1'b0;  sm_pad4 <= 1'b0;  sm_in_pad4 <= 1'b0;  sm_ob <= 2'd0;  sm_L <= 9'd1;  sm_rows <= 11'd0;
@@ -1345,7 +1347,7 @@ module NPU (
             sad1 <= 1'b0; sa_be1 <= 4'b0000;
             sbv1 <= 1'b0; sbv2 <= 1'b0; sbv3 <= 1'b0; sbv4 <= 1'b0; sbv5 <= 1'b0; sbv6 <= 1'b0; sbv7 <= 1'b0; sbv8 <= 1'b0;
             sbd1 <= 1'b0;
-            sbj1 <= 2'd0; sbl1 <= 1'b0; sb_rj1 <= 2'd0; sb_rj2 <= 2'd0;
+            sbj1 <= 2'd0; sbl1 <= 1'b0; sb_rj1 <= 2'd0;
             for (qi = 0; qi < LANES; qi = qi + 1) begin
                 chan[qi]   <= 32'sd0;
                 q_csum[qi] <= 17'sd0;

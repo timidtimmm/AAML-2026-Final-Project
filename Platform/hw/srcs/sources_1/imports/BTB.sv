@@ -52,10 +52,33 @@ wire [INDEX_WIDTH-1:0] lookup_index =
 wire [TAG_WIDTH-1:0] lookup_tag =
     lookup_pc_i[31:INDEX_WIDTH+2];
 
+    // Register BTB update inputs by 1 cycle to break m_EX/reg_pc -> counter_array path.
+    logic                 upd_en_r;
+    logic [31:0]          upd_pc_r;
+    logic [31:0]          upd_target_r;
+    logic                 upd_is_jump_r;
+    logic                 upd_taken_r;
+
+    always_ff @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            upd_en_r      <= 1'b0;
+            upd_pc_r      <= 32'b0;
+            upd_target_r  <= 32'b0;
+            upd_is_jump_r <= 1'b0;
+            upd_taken_r   <= 1'b0;
+        end else begin
+            upd_en_r      <= update_en_i && (update_pc_i[1:0] == 2'b00);
+            upd_pc_r      <= update_pc_i;
+            upd_target_r  <= update_target_i;
+            upd_is_jump_r <= update_is_jump_i;
+            upd_taken_r   <= update_taken_i;
+        end
+    end
+
 wire [INDEX_WIDTH-1:0] update_index =
-    update_pc_i[INDEX_WIDTH+1:2];
+    upd_pc_r[INDEX_WIDTH+1:2];
 wire [TAG_WIDTH-1:0] update_tag =
-    update_pc_i[31:INDEX_WIDTH+2];
+    upd_pc_r[31:INDEX_WIDTH+2];
 wire update_entry_matches = valid_array[update_index] &&
                             (tag_array[update_index] == update_tag) &&
                             !is_jump_array[update_index];
@@ -76,25 +99,25 @@ always_comb begin
     // had just observed its first resolved outcome. Existing matching
     // conditional entries retain and update their local history.
     if (!update_entry_matches) begin
-        update_counter_d = update_taken_i ? WEAKLY_TAKEN
-                                          : STRONGLY_NOT_TAKEN;
+        update_counter_d = upd_taken_r ? WEAKLY_TAKEN
+                                       : STRONGLY_NOT_TAKEN;
     end else begin
         case (counter_array[update_index])
             STRONGLY_NOT_TAKEN:
-                update_counter_d = update_taken_i ? WEAKLY_NOT_TAKEN
-                                                  : STRONGLY_NOT_TAKEN;
+                update_counter_d = upd_taken_r ? WEAKLY_NOT_TAKEN
+                                               : STRONGLY_NOT_TAKEN;
             WEAKLY_NOT_TAKEN:
-                update_counter_d = update_taken_i ? WEAKLY_TAKEN
-                                                  : STRONGLY_NOT_TAKEN;
+                update_counter_d = upd_taken_r ? WEAKLY_TAKEN
+                                               : STRONGLY_NOT_TAKEN;
             WEAKLY_TAKEN:
-                update_counter_d = update_taken_i ? STRONGLY_TAKEN
-                                                  : WEAKLY_NOT_TAKEN;
+                update_counter_d = upd_taken_r ? STRONGLY_TAKEN
+                                               : WEAKLY_NOT_TAKEN;
             STRONGLY_TAKEN:
-                update_counter_d = update_taken_i ? STRONGLY_TAKEN
-                                                  : WEAKLY_TAKEN;
+                update_counter_d = upd_taken_r ? STRONGLY_TAKEN
+                                               : WEAKLY_TAKEN;
             default:
-                update_counter_d = update_taken_i ? WEAKLY_TAKEN
-                                                  : STRONGLY_NOT_TAKEN;
+                update_counter_d = upd_taken_r ? WEAKLY_TAKEN
+                                               : STRONGLY_NOT_TAKEN;
         endcase
     end
 end
@@ -104,14 +127,14 @@ always_ff @(posedge clk or negedge rst_n) begin
     if (!rst_n) begin
         for (entry = 0; entry < ENTRY_NUM; entry = entry + 1)
             valid_array[entry] <= 1'b0;
-    end else if (update_en_i && (update_pc_i[1:0] == 2'b00)) begin
+    end else if (upd_en_r) begin
         valid_array[update_index]  <= 1'b1;
-        is_jump_array[update_index] <= update_is_jump_i;
+        is_jump_array[update_index] <= upd_is_jump_r;
         tag_array[update_index]    <= update_tag;
-        target_array[update_index] <= update_target_i;
+        target_array[update_index] <= upd_target_r;
         // The value is irrelevant for direct jumps, but initializing it keeps
         // the entry deterministic if its instruction type later changes.
-        counter_array[update_index] <= update_is_jump_i
+        counter_array[update_index] <= upd_is_jump_r
             ? WEAKLY_NOT_TAKEN : update_counter_d;
     end
 end
