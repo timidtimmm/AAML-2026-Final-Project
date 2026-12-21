@@ -25,7 +25,7 @@ module way_32Bx512(
     input clk,
     input idle_wr_en,
     input recomp_wr,
-    input tag_eq,
+    input match_hit,
     input mem_wr,
 	input wr_vld,
 	input wr_dty,
@@ -78,7 +78,7 @@ module way_32Bx512(
     );
     
     tag_block18b t_arr (.clk(clk), .write(mem_wr), .index_q0(index_q0), .index_q1(index_q1), .index_q2(index_q2), .index_q3(index_q3), .tag_i(tag_i), .tag_o(tag_o));
-    data_block32B d_arr (.clk(clk), .idle_wr_en(idle_wr_en), .recomp_wr(recomp_wr), .vld_o(vld_o), .tag_eq(tag_eq), .mem_wr(mem_wr), .mask(mask), .index(data_index), .word_offset(word_offset), .read_offset(read_offset), .data_sel_mem(data_sel_mem), .cpu_data_i(cpu_data_i), .mem_data_i(mem_data_i), .cpu_data_lo_o(cpu_data_lo_o), .cpu_data_hi_o(cpu_data_hi_o), .mem_data_o(mem_data_o));
+    data_block32B d_arr (.clk(clk), .idle_wr_en(idle_wr_en), .recomp_wr(recomp_wr), .match_hit(match_hit), .mem_wr(mem_wr), .mask(mask), .index(data_index), .word_offset(word_offset), .read_offset(read_offset), .data_sel_mem(data_sel_mem), .cpu_data_i(cpu_data_i), .mem_data_i(mem_data_i), .cpu_data_lo_o(cpu_data_lo_o), .cpu_data_hi_o(cpu_data_hi_o), .mem_data_o(mem_data_o));
     
     // input logic //
     

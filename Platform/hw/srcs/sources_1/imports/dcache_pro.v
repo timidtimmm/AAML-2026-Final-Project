@@ -123,10 +123,10 @@ module dcache_pro(
     // hit_miss & replacement policy //
     (* max_fanout = 8 *) reg data_o_sel;
 	wire vld_0,vld_1;
-    wire tag_eq0 = (tag_i == tag_0);
-    wire tag_eq1 = (tag_i == tag_1);
-    wire match1 = vld_1 & tag_eq1;
-    wire match0 = vld_0 & tag_eq0;
+    (* max_fanout = 8 *) wire tag_eq0 = (tag_i == tag_0);
+    (* max_fanout = 8 *) wire tag_eq1 = (tag_i == tag_1);
+    (* max_fanout = 8 *) wire match1  = vld_1 & tag_eq1;
+    (* max_fanout = 8 *) wire match0  = vld_0 & tag_eq0;
 	wire match = match0 | match1;
 	wire comp_mode = cpu_req_rd | cpu_req_wr;
     wire hit =  comp_mode & match;
@@ -200,7 +200,7 @@ module dcache_pro(
 
 	// fence.i whole-cache writeback walk state
 	reg [7:0]walk_idx;
-	(* max_fanout = 8 *) reg [7:0] non_idle_idx_r;
+	(* max_fanout = 8, equivalent_register_removal = "no" *) reg [7:0] non_idle_idx_w0, non_idle_idx_w1, non_idle_idx_d;
 	reg walk_way;
 	reg [18:0]walk_tag;
 	wire walk_dty0 = vld_0 & dty_0;
@@ -210,13 +210,17 @@ module dcache_pro(
 	always@(posedge clk or negedge rst_n)begin
 		if(!rst_n)begin
 			walk_idx <= 0;
-			non_idle_idx_r <= 8'd0;
+			non_idle_idx_w0 <= 8'd0;
+			non_idle_idx_w1 <= 8'd0;
+			non_idle_idx_d  <= 8'd0;
 			walk_way <= 0;
 			walk_tag <= 0;
 		end
 		else if(cs == IDLE)begin
 			walk_idx <= 0;
-			non_idle_idx_r <= clean_all_i ? 8'd0 : idx_i;
+			non_idle_idx_w0 <= clean_all_i ? 8'd0 : idx_i;
+			non_idle_idx_w1 <= clean_all_i ? 8'd0 : idx_i;
+			non_idle_idx_d  <= clean_all_i ? 8'd0 : idx_i;
 		end
 		else if(cs == CL_SCAN)begin
 			if(walk_dty0 | walk_dty1)begin
@@ -225,7 +229,9 @@ module dcache_pro(
 			end
 			else begin
 				walk_idx <= walk_idx + 1;
-				non_idle_idx_r <= walk_idx + 8'd1;
+				non_idle_idx_w0 <= walk_idx + 8'd1;
+				non_idle_idx_w1 <= walk_idx + 8'd1;
+				non_idle_idx_d  <= walk_idx + 8'd1;
 			end
 		end
 	end
@@ -290,7 +296,18 @@ module dcache_pro(
         endcase
     end
 
-    wire ns_is_idle_direct   = cs_is_idle ? (idle_cmo_ok | (~cmo_any & (~comp_mode | match0 | match1))) : non_idle_to_idle;
+    // Flatten ns_is_idle_direct to a single 4-to-1 LUT6 selected by {match1, match0}.
+    wire idle_stay_base = ~cmo_any & ~comp_mode;
+    wire idle_stay_hit  = ~cmo_any & comp_mode;
+    wire idle_wb_pre    = ~clean_all_i & wb_empty & writeback_i & ~flush_i;
+    wire ni_stay        = ~cs_is_idle & non_idle_to_idle;
+    wire ns_idle_m00    = ni_stay | (cs_is_idle & (idle_stay_base | idle_wb_pre));
+    wire ns_idle_m01    = ni_stay | (cs_is_idle & (idle_stay_base | idle_stay_hit | (idle_wb_pre & ~dty_0)));
+    wire ns_idle_m10    = ni_stay | (cs_is_idle & (idle_stay_base | idle_stay_hit | (idle_wb_pre & ~dty_1)));
+    wire ns_idle_m11    = ni_stay | (cs_is_idle & (idle_stay_base | idle_stay_hit | (idle_wb_pre & ~dty_0 & ~dty_1)));
+    (* max_fanout = 4 *) wire ns_is_idle_direct =
+        match1 ? (match0 ? ns_idle_m11 : ns_idle_m10)
+               : (match0 ? ns_idle_m01 : ns_idle_m00);
     wire ns_is_recomp_direct = (cs == RMEND) & rm_complete & rm_success;
 
     wire non_idle_data_vld = ((cs == WMEND) & wm_complete & (wb_cnt == 4'd1) & wm_success & (hold_wb | hold_flush)) |
@@ -605,15 +622,15 @@ module dcache_pro(
     // instance construction //
     wire data_sel_mem = (cs == RMEND) | (cs == ZFILL);
     // Per-quarter LUT5 index muxes keep each single-port RAM256X1S index bus at fo <= 20.
-    wire [7:0] cache_idx_w0_q0 = cs_is_idle_w0_q0 ? (cpu_fast_sel_i ? idx_fast : idx_slow) : non_idle_idx_r;
-    wire [7:0] cache_idx_w0_q1 = cs_is_idle_w0_q1 ? (cpu_fast_sel_i ? idx_fast : idx_slow) : non_idle_idx_r;
-    wire [7:0] cache_idx_w0_q2 = cs_is_idle_w0_q2 ? (cpu_fast_sel_i ? idx_fast : idx_slow) : non_idle_idx_r;
-    wire [7:0] cache_idx_w0_q3 = cs_is_idle_w0_q3 ? (cpu_fast_sel_i ? idx_fast : idx_slow) : non_idle_idx_r;
-    wire [7:0] cache_idx_w1_q0 = cs_is_idle_w1_q0 ? (cpu_fast_sel_i ? idx_fast : idx_slow) : non_idle_idx_r;
-    wire [7:0] cache_idx_w1_q1 = cs_is_idle_w1_q1 ? (cpu_fast_sel_i ? idx_fast : idx_slow) : non_idle_idx_r;
-    wire [7:0] cache_idx_w1_q2 = cs_is_idle_w1_q2 ? (cpu_fast_sel_i ? idx_fast : idx_slow) : non_idle_idx_r;
-    wire [7:0] cache_idx_w1_q3 = cs_is_idle_w1_q3 ? (cpu_fast_sel_i ? idx_fast : idx_slow) : non_idle_idx_r;
-    wire [7:0] cache_idx_d     = cs_is_idle_d     ? (cpu_fast_sel_i ? idx_fast : idx_slow) : non_idle_idx_r;
+    wire [7:0] cache_idx_w0_q0 = cs_is_idle_w0_q0 ? (cpu_fast_sel_i ? idx_fast : idx_slow) : non_idle_idx_w0;
+    wire [7:0] cache_idx_w0_q1 = cs_is_idle_w0_q1 ? (cpu_fast_sel_i ? idx_fast : idx_slow) : non_idle_idx_w0;
+    wire [7:0] cache_idx_w0_q2 = cs_is_idle_w0_q2 ? (cpu_fast_sel_i ? idx_fast : idx_slow) : non_idle_idx_w0;
+    wire [7:0] cache_idx_w0_q3 = cs_is_idle_w0_q3 ? (cpu_fast_sel_i ? idx_fast : idx_slow) : non_idle_idx_w0;
+    wire [7:0] cache_idx_w1_q0 = cs_is_idle_w1_q0 ? (cpu_fast_sel_i ? idx_fast : idx_slow) : non_idle_idx_w1;
+    wire [7:0] cache_idx_w1_q1 = cs_is_idle_w1_q1 ? (cpu_fast_sel_i ? idx_fast : idx_slow) : non_idle_idx_w1;
+    wire [7:0] cache_idx_w1_q2 = cs_is_idle_w1_q2 ? (cpu_fast_sel_i ? idx_fast : idx_slow) : non_idle_idx_w1;
+    wire [7:0] cache_idx_w1_q3 = cs_is_idle_w1_q3 ? (cpu_fast_sel_i ? idx_fast : idx_slow) : non_idle_idx_w1;
+    wire [7:0] cache_idx_d     = cs_is_idle_d     ? (cpu_fast_sel_i ? idx_fast : idx_slow) : non_idle_idx_d;
 
     lru_1b lru_arr(clk, do_lru, cache_idx_d, lru);
 	
@@ -621,7 +638,7 @@ module dcache_pro(
         .clk(clk),
         .idle_wr_en(idle_wr_en),
         .recomp_wr(recomp_wr0),
-        .tag_eq(tag_eq0),
+        .match_hit(match0),
         .mem_wr(mem_wr[0]),
 		.wr_vld(wr_vld[0]),
 		.wr_dty(wr_dty[0]),
@@ -651,7 +668,7 @@ module dcache_pro(
         .clk(clk),
         .idle_wr_en(idle_wr_en),
         .recomp_wr(recomp_wr1),
-        .tag_eq(tag_eq1),
+        .match_hit(match1),
         .mem_wr(mem_wr[1]),
 		.wr_vld(wr_vld[1]),
 		.wr_dty(wr_dty[1]),

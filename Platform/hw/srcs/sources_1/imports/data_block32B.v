@@ -24,8 +24,7 @@ module data_block32B(
     input clk,
     input idle_wr_en,
     input recomp_wr,
-    input vld_o,
-    input tag_eq,
+    input match_hit,
     input mem_wr,
     input [3:0]mask,
     input [7:0]index,
@@ -49,7 +48,7 @@ module data_block32B(
         for (j = 0; j < 8; j = j + 1) begin : ram_bank
             (* dont_touch = "yes" *) wire [3:0] non_tag_we  = mem_wr ? 4'hf : ((recomp_wr && word_ena[j]) ? mask : 4'b0000);
             (* dont_touch = "yes" *) wire [3:0] idle_we_pre = (idle_wr_en && word_ena[j]) ? mask : 4'b0000;
-            wire [3:0] bank_we     = non_tag_we | (idle_we_pre & {4{vld_o & tag_eq}});
+            wire [3:0] bank_we     = non_tag_we | (idle_we_pre & {4{match_hit}});
             wire [31:0] bank_din   = data_sel_mem ? mem_data_i[j*32 + 31 -: 32] : cpu_data_i;
             SDPBRAMD #(
                 .ADDR_WIDTH(8)
