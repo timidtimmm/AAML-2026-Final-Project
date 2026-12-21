@@ -339,6 +339,7 @@ module NPU (
     reg [8:0]         q_rows, q_m;
     reg [2:0]         q_groups, q_g;
     reg               qv1, qv2, qv3, qv4, qv5, qv6, qv7, qv8;
+    (* max_fanout = 8, equivalent_register_removal = "no" *) reg qv3_a0_lo, qv3_a0_hi, qv3_a1_lo, qv3_a1_hi;
     (* max_fanout = 8 *) reg [2:0] qg1;
     reg [2:0]         qg2, qg3, qg4, qg5, qg6, qg7, qg8;
     reg               q_lut_en;
@@ -444,6 +445,7 @@ module NPU (
 
     // 列總和：每 R 個結果（int8）加成一列，存進 rsum_mem（給 MEAN 用，省掉再讀一次輸出）
     reg [16:0] v_rlen;                  // R（0 = 不算）
+    reg        v_rlen_ok4_r, v_rlen_ok2_r, va_p1_r, va_h1_r, vb_p1_r, vb_h1_r;
     reg [16:0] v_rcnt;                  // 這一列已經加了幾個
     reg [8:0]  v_row;                   // 第幾列（≥ 256 就不再寫）
     reg signed [31:0] v_racc;
@@ -491,8 +493,8 @@ module NPU (
     wire [16:0] vb_rem_next  = !vb_wrap ? v_pb_rem : ((v_pb_rem == 17'd1) ? v_Pb : v_pb_rem - 17'd1);
 
     // Dual-issue address check: issue two elements when both lie in the same 32-bit word of X_mem and B_mem.
-    wire        va_p1        = (v_Pa == 17'd1);
-    wire        va_h1        = (v_Ha == 17'd1);
+    wire        va_p1        = va_p1_r;
+    wire        va_h1        = va_h1_r;
     wire        va_can2      = va_p1 || !va_wrap || (va_h1 && (|v_pa_rem[17:1]) && (v_pa[1:0] != 2'd3));
     wire        va_adv1      = !va_p1 && va_h1;
     wire [1:0]  vsa_b1       = va_adv1 ? (v_pa[1:0] + 2'd1) : v_pa[1:0];
@@ -506,8 +508,8 @@ module NPU (
                                va_h1 ? (v_pa_eq2 ? {1'b0, v_Pa} : (v_pa_rem - 18'd2)) :
                                va_wrap2 ? (v_pa_eq1 ? {1'b0, v_Pa} : (v_pa_rem - 18'd1)) : v_pa_rem;
 
-    wire        vb_p1        = (v_Pb == 17'd1);
-    wire        vb_h1        = (v_Hb == 17'd1);
+    wire        vb_p1        = vb_p1_r;
+    wire        vb_h1        = vb_h1_r;
     wire        vb_can2      = vb_p1 || !vb_wrap || (vb_h1 && (|v_pb_rem[16:1]) && (v_pb[1:0] != 2'd3));
     wire        vb_adv1      = !vb_p1 && vb_h1;
     wire [1:0]  vsb_b1       = vb_adv1 ? (v_pb[1:0] + 2'd1) : v_pb[1:0];
@@ -551,12 +553,12 @@ module NPU (
 
     wire       v_quad    = !v_ln && (v_cnt == 2'd0) &&
                            (!(v_nof || wb_active) || (|v_rem[16:2])) &&
-                           (v_rlen == 17'd0 || (v_rlen[1:0] == 2'd0)) &&
+                           v_rlen_ok4_r &&
                            va_can4 && vb_can4;
     wire       v_ln_can2 = va_h1 && !va_p1 && (|v_pa_rem[17:1]) && (v_pa[1:0] != 2'd3);
     wire       v_dual_raw = !v_cnt[0] &&
                             (!(v_nof || wb_active) || (|v_rem[16:1])) &&
-                            (v_rlen == 17'd0 || !v_rlen[0]) &&
+                            v_rlen_ok2_r &&
                             (v_ln ? v_ln_can2 : va_can2) && vb_can2;
     wire       v_dual    = !v_quad && v_dual_raw;
 
@@ -1152,8 +1154,10 @@ module NPU (
         sh_b3_r <= qv2 ? q_mult : (sbv4 ? {1'b0, sb_sc4} : (v_ln_r ? lb_m : q_mult));
     end
 
-    wire signed [31:0] sh_a0 = qv3  ? qa[0]  : va2;
-    wire signed [31:0] sh_a1 = qv3  ? qa[1]  : va2_1;
+    wire signed [31:0] sh_a0 = {qv3_a0_hi ? qa[0][31:16] : va2[31:16],
+                                qv3_a0_lo ? qa[0][15:0]  : va2[15:0]};
+    wire signed [31:0] sh_a1 = {qv3_a1_hi ? qa[1][31:16] : va2_1[31:16],
+                                qv3_a1_lo ? qa[1][15:0]  : va2_1[15:0]};
     wire signed [31:0] sh_a2 = (sh23_sel_a2 == 2'd3) ? qa[2] :
                                (sh23_sel_a2 == 2'd2) ? {1'b0, sb_e_r[30:0]} :
                                (sh23_sel_a2 == 2'd1) ? ln_ba17 : va2_2;
@@ -1298,6 +1302,7 @@ module NPU (
             wb_beats <= 5'd0;  wb_bleft <= 5'd0;  wb_ost <= 3'd0;
             to_X <= 1'b0;  to_B <= 1'b0;  rd_left <= 17'd0;  burst_beats <= 9'd0;
             v_kind <= 3'd0;  v_ln_r <= 1'b0;  v_Ha <= 17'd1;  v_Pa <= 17'd1;  v_Hb <= 17'd1;  v_Pb <= 17'd1;
+            v_rlen_ok4_r <= 1'b1;  v_rlen_ok2_r <= 1'b1;  va_p1_r <= 1'b1;  va_h1_r <= 1'b1;  vb_p1_r <= 1'b1;  vb_h1_r <= 1'b1;
             v_ha <= 17'd0;  v_ha_rem <= 17'd1;  v_pa <= 18'd0;  v_pa_rem <= 18'd1;
             v_hb <= 17'd0;  v_hb_rem <= 17'd1;  v_pb <= 17'd0;  v_pb_rem <= 17'd1;
             v_active <= 1'b0;  v_cnt <= 2'd0;  vf_wr <= 5'd0;  vf_rd <= 5'd0;  vf_cnt <= 6'd0;  vf_ne_r <= 1'b0;
@@ -1329,6 +1334,7 @@ module NPU (
             rc_m <= 9'd0;  rc_lane <= 5'd0;
             q_active <= 1'b0;  q_rows <= 9'd0;  q_m <= 9'd0;  q_groups <= 3'd0;  q_g <= 3'd0;
             qv1 <= 1'b0;  qv2 <= 1'b0;  qv3 <= 1'b0;  qv4 <= 1'b0;  qv5 <= 1'b0;  qv6 <= 1'b0;  qv7 <= 1'b0;  qg1 <= 3'd0;
+            qv3_a0_lo <= 1'b0;  qv3_a0_hi <= 1'b0;  qv3_a1_lo <= 1'b0;  qv3_a1_hi <= 1'b0;
             qv8 <= 1'b0;  qg2 <= 3'd0;  qg3 <= 3'd0;  qg4 <= 3'd0;  qg5 <= 3'd0;  qg6 <= 3'd0;  qg7 <= 3'd0;  qg8 <= 3'd0;
             q_lut_en <= 1'b0;
             q_mult <= 32'sd0;  q_left <= 5'd0;  q_right <= 5'd0;
@@ -1442,6 +1448,7 @@ module NPU (
             end
             qv1 <= q_go;  qg1 <= q_g;
             qv2 <= qv1;  qv3 <= qv2;  qv4 <= qv3;  qv5 <= qv4;  qv6 <= qv5;  qv7 <= qv6;  qv8 <= qv7;
+            qv3_a0_lo <= qv2;  qv3_a0_hi <= qv2;  qv3_a1_lo <= qv2;  qv3_a1_hi <= qv2;
             qg2 <= qg1;  qg3 <= qg2;  qg4 <= qg3;  qg5 <= qg4;  qg6 <= qg5;  qg7 <= qg6;  qg8 <= qg7;
             if (q_push) begin
                 for (qi = 0; qi < LANES; qi = qi + 1) begin
@@ -1867,6 +1874,12 @@ module NPU (
                 S_VSTART: begin
                     v_ha <= 17'd0;  v_ha_rem <= v_Ha;  v_pa <= 18'd0;  v_pa_rem <= {1'b0, v_Pa};
                     v_hb <= 17'd0;  v_hb_rem <= v_Hb;  v_pb <= 17'd0;  v_pb_rem <= v_Pb;
+                    v_rlen_ok4_r <= (v_rlen == 17'd0) || (v_rlen[1:0] == 2'd0);
+                    v_rlen_ok2_r <= (v_rlen == 17'd0) || !v_rlen[0];
+                    va_p1_r      <= (v_Pa == 17'd1);
+                    va_h1_r      <= (v_Ha == 17'd1);
+                    vb_p1_r      <= (v_Pb == 17'd1);
+                    vb_h1_r      <= (v_Hb == 17'd1);
                     run_xa <= 16'd0;
                     v_cnt  <= 2'd0;
                     vf_wr  <= 5'd0;  vf_rd <= 5'd0;  vf_cnt <= 6'd0;  vf_ne_r <= 1'b0;
