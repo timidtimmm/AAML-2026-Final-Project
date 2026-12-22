@@ -24,6 +24,7 @@ module SDPBRAMD #(
     parameter ADDR_WIDTH = 6
 )(
     input wire clk,
+    input wire mem_wr,
     input wire [3:0] we,
     input wire [ADDR_WIDTH-1:0] waddr,
     input wire [31:0] din,
@@ -55,10 +56,10 @@ module SDPBRAMD #(
         if (we[1]) ram1[addr] <= din[15:8];
         if (we[2]) ram2[addr] <= din[23:16];
         if (we[3]) ram3[addr] <= din[31:24];
-        dout[7:0]   <= we[0] ? din[7:0]   : ram0[addr];
-        dout[15:8]  <= we[1] ? din[15:8]  : ram1[addr];
-        dout[23:16] <= we[2] ? din[23:16] : ram2[addr];
-        dout[31:24] <= we[3] ? din[31:24] : ram3[addr];
+        dout[7:0]   <= mem_wr ? din[7:0]   : ram0[addr];
+        dout[15:8]  <= mem_wr ? din[15:8]  : ram1[addr];
+        dout[23:16] <= mem_wr ? din[23:16] : ram2[addr];
+        dout[31:24] <= mem_wr ? din[31:24] : ram3[addr];
     end
 
 endmodule

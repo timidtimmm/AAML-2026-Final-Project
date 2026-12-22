@@ -33,11 +33,14 @@ module icache_plus(
     wire sram_ready = ({1'b0, idx_i} == sram_working_idx);
 
     wire [19:0] tag_0, tag_1; wire vld_0, vld_1;
+    (* dont_touch = "yes" *) wire vld1_k = vld_1;
+    (* dont_touch = "yes" *) wire vld0_k = vld_0;
     wire tag_eq1 = (tag_i == tag_1);
     wire tag_eq0 = (tag_i == tag_0);
-    wire match1  = vld_1 & tag_eq1;
-    (* dont_touch = "yes" *) wire hit = ((vld_1 & tag_eq1) | (vld_0 & tag_eq0)) & sram_ready;
-    assign hit_o = hit;
+    wire match1  = vld1_k & tag_eq1;
+    (* dont_touch = "yes" *) wire hit      = ((vld1_k & tag_eq1) | (vld0_k & tag_eq0)) & sram_ready;
+    (* dont_touch = "yes" *) wire hit_idle = ((vld1_k & tag_eq1) | (vld0_k & tag_eq0)) & sram_ready & cs[0];
+    assign hit_o = hit_idle;
     
     reg invld_s, flush_s;
     assign flush_status_o = flush_s;

@@ -63,7 +63,8 @@ module data_block32B(
             SDPBRAMD #(
                 .ADDR_WIDTH(6)
             ) b (
-                .clk(clk), 
+                .clk(clk),
+                .mem_wr(mem_wr),
                 .we(bank_we), 
                 .waddr(bank_idx), 
                 .din(bank_din), 
