@@ -29,6 +29,9 @@ module tag_block19bx256(
     output [19:0]tag_o
 );
 
+    wire [9:0] tag_lo_spo, tag_hi_spo;
+    reg  [19:0] tag_o_r;
+
     DistributedRAM #(
         .DATA_WIDTH(10),
         .ADDR_WIDTH(7)
@@ -37,7 +40,7 @@ module tag_block19bx256(
         .d(tag_i[9:0]),
         .clk(clk),
         .we(write),
-        .spo(tag_o[9:0])
+        .spo(tag_lo_spo)
     );
 
     DistributedRAM #(
@@ -48,7 +51,12 @@ module tag_block19bx256(
         .d(tag_i[19:10]),
         .clk(clk),
         .we(write),
-        .spo(tag_o[19:10])
+        .spo(tag_hi_spo)
     );
+
+    always @(posedge clk) begin
+        tag_o_r <= {tag_hi_spo, tag_lo_spo};
+    end
+    assign tag_o = tag_o_r;
 
 endmodule

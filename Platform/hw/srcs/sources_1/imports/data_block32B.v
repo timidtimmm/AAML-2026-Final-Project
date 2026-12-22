@@ -22,10 +22,12 @@
 
 module data_block32B(
     input clk,
-    input idle_wr_en,
+    input sb_wr,
+    input [5:0] sb_idx,
+    input [2:0] sb_wofs,
+    input [3:0] sb_mask,
+    input [31:0] sb_data,
     input recomp_wr,
-    input vld_hit,
-    input tag_eq,
     input mem_wr,
     input [3:0]mask,
     input [23:0]index_4,
@@ -43,35 +45,29 @@ module data_block32B(
     wire [7:0] word_ena = (8'd1 << word_offset);
     wire [31:0] word_o [0:7];
 
-    // Per-bank LUT6 hit-write enables keep fanout at fo=4 directly adjacent to each ram_bank.
-    (* dont_touch = "yes" *) wire [7:0] idle_b_en = {
-        vld_hit & tag_eq & idle_wr_en & (word_offset == 3'd7),
-        vld_hit & tag_eq & idle_wr_en & (word_offset == 3'd6),
-        vld_hit & tag_eq & idle_wr_en & (word_offset == 3'd5),
-        vld_hit & tag_eq & idle_wr_en & (word_offset == 3'd4),
-        vld_hit & tag_eq & idle_wr_en & (word_offset == 3'd3),
-        vld_hit & tag_eq & idle_wr_en & (word_offset == 3'd2),
-        vld_hit & tag_eq & idle_wr_en & (word_offset == 3'd1),
-        vld_hit & tag_eq & idle_wr_en & (word_offset == 3'd0)
-    };
-
-    // Keep tag_eq and BRAM write data selection decoupled for shallow write-enable LUTs.
+    // Posted store-hit buffer drives write-enable strictly from registered state (no tag_eq path).
     genvar j;
     generate
         for (j = 0; j < 8; j = j + 1) begin : ram_bank
-            (* dont_touch = "yes" *) wire [3:0] non_tag_we = mem_wr ? 4'hf : ((recomp_wr && word_ena[j]) ? mask : 4'b0000);
-            wire [3:0] bank_we    = non_tag_we | (mask & {4{idle_b_en[j]}});
-            wire [31:0] bank_din   = data_sel_mem ? mem_data_i[j*32 + 31 -: 32] : cpu_data_i;
-            wire [5:0] bank_idx    = index_4[(j/2)*6 +: 6];
+            wire        sb_bank_hit = sb_wr && (sb_wofs == j[2:0]);
+            wire [3:0]  bank_we     = mem_wr ? 4'hf :
+                                      sb_bank_hit ? sb_mask :
+                                      (recomp_wr && word_ena[j]) ? mask : 4'b0000;
+            wire [5:0]  bank_raddr  = index_4[(j/2)*6 +: 6];
+            wire [5:0]  bank_waddr  = sb_wr ? sb_idx : bank_raddr;
+            wire [31:0] bank_din    = data_sel_mem ? mem_data_i[j*32 + 31 -: 32] :
+                                      sb_wr ? sb_data : cpu_data_i;
+            wire [3:0]  bank_fwd    = (sb_bank_hit && (sb_idx == bank_raddr)) ? sb_mask : 4'b0000;
             SDPBRAMD #(
                 .ADDR_WIDTH(6)
             ) b (
                 .clk(clk),
                 .mem_wr(mem_wr),
-                .we(bank_we), 
-                .waddr(bank_idx), 
-                .din(bank_din), 
-                .raddr(bank_idx), 
+                .fwd_mask(bank_fwd),
+                .we(bank_we),
+                .waddr(bank_waddr),
+                .din(bank_din),
+                .raddr(bank_raddr),
                 .dout(word_o[j])
             );
         end

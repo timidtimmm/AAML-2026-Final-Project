@@ -25,6 +25,7 @@ module SDPBRAMD #(
 )(
     input wire clk,
     input wire mem_wr,
+    input wire [3:0] fwd_mask,
     input wire [3:0] we,
     input wire [ADDR_WIDTH-1:0] waddr,
     input wire [31:0] din,
@@ -49,17 +50,16 @@ module SDPBRAMD #(
         end
     end
 
-    // Single-port byte-write-enable WRITE_FIRST distributed RAM (waddr == raddr in data_block32B).
-    wire [ADDR_WIDTH-1:0] addr = raddr;
+    // Simple-dual-port byte-write-enable distributed RAM (RAM64X1D) with store-buffer bypass.
     always @(posedge clk) begin
-        if (we[0]) ram0[addr] <= din[7:0];
-        if (we[1]) ram1[addr] <= din[15:8];
-        if (we[2]) ram2[addr] <= din[23:16];
-        if (we[3]) ram3[addr] <= din[31:24];
-        dout[7:0]   <= mem_wr ? din[7:0]   : ram0[addr];
-        dout[15:8]  <= mem_wr ? din[15:8]  : ram1[addr];
-        dout[23:16] <= mem_wr ? din[23:16] : ram2[addr];
-        dout[31:24] <= mem_wr ? din[31:24] : ram3[addr];
+        if (we[0]) ram0[waddr] <= din[7:0];
+        if (we[1]) ram1[waddr] <= din[15:8];
+        if (we[2]) ram2[waddr] <= din[23:16];
+        if (we[3]) ram3[waddr] <= din[31:24];
+        dout[7:0]   <= (mem_wr | fwd_mask[0]) ? din[7:0]   : ram0[raddr];
+        dout[15:8]  <= (mem_wr | fwd_mask[1]) ? din[15:8]  : ram1[raddr];
+        dout[23:16] <= (mem_wr | fwd_mask[2]) ? din[23:16] : ram2[raddr];
+        dout[31:24] <= (mem_wr | fwd_mask[3]) ? din[31:24] : ram3[raddr];
     end
 
 endmodule

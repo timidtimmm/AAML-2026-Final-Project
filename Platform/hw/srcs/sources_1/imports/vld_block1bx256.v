@@ -24,17 +24,21 @@ module vld_block1bx256(
 );
     
     reg [127:0] valid_array;
+    reg vld_r;
 
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
-            valid_array <= 128'b0;      
+            valid_array <= 128'b0;
+            vld_r       <= 1'b0;
         end else if (invalidate) begin
             valid_array <= 128'b0;
-        end else if (write) begin
-            valid_array[index] <= vld_i; 
+            vld_r       <= 1'b0;
+        end else begin
+            if (write) valid_array[index] <= vld_i;
+            vld_r <= write ? vld_i : valid_array[index];
         end
     end
 
-    assign vld_o = valid_array[index];
+    assign vld_o = vld_r;
 
 endmodule

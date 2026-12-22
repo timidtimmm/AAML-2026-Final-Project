@@ -342,6 +342,35 @@ module dcache_pro(
     end
 
     wire idle_wr_en = cs_is_idle & cpu_req_wr & ~(flush_i | writeback_i | zero_i | invalidate_i);
+    // 1-entry posted store-hit buffer decouples RAM write-enable from IDLE tag compare.
+    reg        sb_vld;
+    reg        sb_way;
+    reg [5:0]  sb_idx;
+    reg [2:0]  sb_wofs;
+    reg [3:0]  sb_mask;
+    reg [31:0] sb_data;
+    wire       sb_cap = idle_wr_en & match;
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            sb_vld  <= 1'b0;
+            sb_way  <= 1'b0;
+            sb_idx  <= 6'd0;
+            sb_wofs <= 3'd0;
+            sb_mask <= 4'd0;
+            sb_data <= 32'd0;
+        end else if (sb_cap) begin
+            sb_vld  <= 1'b1;
+            sb_way  <= match1;
+            sb_idx  <= idx_i;
+            sb_wofs <= word_ofs_i;
+            sb_mask <= mask_i;
+            sb_data <= cpu_data_i;
+        end else begin
+            sb_vld  <= 1'b0;
+        end
+    end
+    wire sb_wr0 = sb_vld & ~sb_way;
+    wire sb_wr1 = sb_vld &  sb_way;
     wire recomp_wr0 = cs_is_recomp & hold_cpu_wr & ~hold_lru;
     wire recomp_wr1 = cs_is_recomp & hold_cpu_wr &  hold_lru;
     wire [1:0] cpu_wr = {(idle_wr_en & match1) | recomp_wr1,
@@ -637,9 +666,12 @@ module dcache_pro(
 	
     way_32Bx512 way0(
         .clk(clk),
-        .idle_wr_en(idle_wr_en),
+        .sb_wr(sb_wr0),
+        .sb_idx(sb_idx),
+        .sb_wofs(sb_wofs),
+        .sb_mask(sb_mask),
+        .sb_data(sb_data),
         .recomp_wr(recomp_wr0),
-        .tag_eq(tag_eq0),
         .mem_wr(mem_wr[0]),
 		.wr_vld(wr_vld[0]),
 		.wr_dty(wr_dty[0]),
@@ -666,9 +698,12 @@ module dcache_pro(
     
     way_32Bx512 way1(
         .clk(clk),
-        .idle_wr_en(idle_wr_en),
+        .sb_wr(sb_wr1),
+        .sb_idx(sb_idx),
+        .sb_wofs(sb_wofs),
+        .sb_mask(sb_mask),
+        .sb_data(sb_data),
         .recomp_wr(recomp_wr1),
-        .tag_eq(tag_eq1),
         .mem_wr(mem_wr[1]),
 		.wr_vld(wr_vld[1]),
 		.wr_dty(wr_dty[1]),
