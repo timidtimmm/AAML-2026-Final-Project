@@ -20,7 +20,7 @@ module Fetch_ctrl(
 	output       ibus_invld_o, 
 	output [31:0] ibus_addr_o
 );
-    (* extract_enable = "no" *) reg [31:0] pc_reg;
+    (* max_fanout = 16, extract_enable = "no" *) reg [31:0] pc_reg;
 
     (* dont_touch = "yes" *) wire normal_advance = ibus_hit_i && !ibuf_almost_full_i;
     wire pc_en = redirect_valid_i || normal_advance;

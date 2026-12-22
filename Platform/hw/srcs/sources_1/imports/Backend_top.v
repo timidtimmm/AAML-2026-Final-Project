@@ -142,9 +142,24 @@ wire [31:0] control_next_pc = control_taken ? control_target : EX_pc_p4_out;
 // Conditional branches compare only the predicted and resolved directions.
 // Direct JAL targets are invariant, so a BTB hit needs no EX target compare.
 // JALR is excluded from the BTB and uses the separate RAS prediction.
+// Explicit 3-bit LUT6 equality replaces CARRY4 chain on EX_jalr_mispredicted.
+wire [9:0] jalr_eq_g = {
+    (EX_jalr_target_out[31:29] == EX_ras_predicted_pc_out[31:29]),
+    (EX_jalr_target_out[28:26] == EX_ras_predicted_pc_out[28:26]),
+    (EX_jalr_target_out[25:23] == EX_ras_predicted_pc_out[25:23]),
+    (EX_jalr_target_out[22:20] == EX_ras_predicted_pc_out[22:20]),
+    (EX_jalr_target_out[19:17] == EX_ras_predicted_pc_out[19:17]),
+    (EX_jalr_target_out[16:14] == EX_ras_predicted_pc_out[16:14]),
+    (EX_jalr_target_out[13:11] == EX_ras_predicted_pc_out[13:11]),
+    (EX_jalr_target_out[10: 8] == EX_ras_predicted_pc_out[10: 8]),
+    (EX_jalr_target_out[ 7: 5] == EX_ras_predicted_pc_out[ 7: 5]),
+    (EX_jalr_target_out[ 4: 2] == EX_ras_predicted_pc_out[ 4: 2])
+};
+wire jalr_eq_lo = &jalr_eq_g[4:0];
+wire jalr_eq_hi = &jalr_eq_g[9:5];
+wire jalr_target_match = jalr_eq_lo & jalr_eq_hi & ~(|EX_ras_predicted_pc_out[1:0]);
 wire EX_jalr_mispredicted = EX_ras_predicted_out &&
-    (!EX_jalr_target_valid_out ||
-     ({EX_jalr_target_out[31:2], 2'b0} != EX_ras_predicted_pc_out));
+    (!EX_jalr_target_valid_out || !jalr_target_match);
 wire EX_jalr_needs_flush = EX_is_jalr &&
     (!EX_ras_predicted_out || EX_jalr_mispredicted);
 wire fencei_flush = EX_start && EX_fetch_invalid_out;
