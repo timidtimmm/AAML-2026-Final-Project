@@ -43,21 +43,24 @@ module data_block32B(
     wire [7:0] word_ena = (8'd1 << word_offset);
     wire [31:0] word_o [0:7];
 
-    // Distinct quarter hit-write enables keep tag_eq/vld_hit fanout at fo=8 per bank pair.
-    (* dont_touch = "yes" *) wire [3:0] idle_q_en = {
-        vld_hit & tag_eq & idle_wr_en & (word_offset[2:1] == 2'd3),
-        vld_hit & tag_eq & idle_wr_en & (word_offset[2:1] == 2'd2),
-        vld_hit & tag_eq & idle_wr_en & (word_offset[2:1] == 2'd1),
-        vld_hit & tag_eq & idle_wr_en & (word_offset[2:1] == 2'd0)
+    // Per-bank LUT6 hit-write enables keep fanout at fo=4 directly adjacent to each ram_bank.
+    (* dont_touch = "yes" *) wire [7:0] idle_b_en = {
+        vld_hit & tag_eq & idle_wr_en & (word_offset == 3'd7),
+        vld_hit & tag_eq & idle_wr_en & (word_offset == 3'd6),
+        vld_hit & tag_eq & idle_wr_en & (word_offset == 3'd5),
+        vld_hit & tag_eq & idle_wr_en & (word_offset == 3'd4),
+        vld_hit & tag_eq & idle_wr_en & (word_offset == 3'd3),
+        vld_hit & tag_eq & idle_wr_en & (word_offset == 3'd2),
+        vld_hit & tag_eq & idle_wr_en & (word_offset == 3'd1),
+        vld_hit & tag_eq & idle_wr_en & (word_offset == 3'd0)
     };
 
     // Keep tag_eq and BRAM write data selection decoupled for shallow write-enable LUTs.
     genvar j;
     generate
         for (j = 0; j < 8; j = j + 1) begin : ram_bank
-            (* dont_touch = "yes" *) wire [3:0] non_tag_we  = mem_wr ? 4'hf : ((recomp_wr && word_ena[j]) ? mask : 4'b0000);
-            (* dont_touch = "yes" *) wire [3:0] idle_we_pre = (word_offset[0] == j[0]) ? mask : 4'b0000;
-            wire [3:0] bank_we     = non_tag_we | (idle_we_pre & {4{idle_q_en[j/2]}});
+            (* dont_touch = "yes" *) wire [3:0] non_tag_we = mem_wr ? 4'hf : ((recomp_wr && word_ena[j]) ? mask : 4'b0000);
+            wire [3:0] bank_we    = non_tag_we | (mask & {4{idle_b_en[j]}});
             wire [31:0] bank_din   = data_sel_mem ? mem_data_i[j*32 + 31 -: 32] : cpu_data_i;
             wire [5:0] bank_idx    = index_4[(j/2)*6 +: 6];
             SDPBRAMD #(

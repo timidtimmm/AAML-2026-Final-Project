@@ -192,7 +192,7 @@ wire        jalr_redirect_en  = control_resolved && EX_jalr_needs_flush;
 (* dont_touch = "yes" *) wire [31:0] redir_pc_if_br0 = flush_if_br0
     ? ((mispred_if_br0 && EX_is_j_out) ? br_jal_target : EX_pc_p4_out)
     : ras_predict_pc;
-(* dont_touch = "yes" *) wire [31:0] non_jalr_redir_pc = br_taken_pc ? redir_pc_if_br1 : redir_pc_if_br0;
+wire [31:0] non_jalr_redir_pc = br_taken_pc ? redir_pc_if_br1 : redir_pc_if_br0;
 assign redirect_pc_o = jalr_redirect_en ? control_target : non_jalr_redir_pc;
 
 assign invalidate_o = fencei_flush;

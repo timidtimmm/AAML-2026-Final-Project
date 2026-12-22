@@ -560,9 +560,10 @@ module NPU (
     wire        va_4_zero = va_p1 || (va_h1 ? v_pa_eq4 : (va_wrap4 && v_pa_eq1));
     wire        va_4_inc  = !va_p1 && (va_h1 ? !v_pa_eq4
                                               : (va_wrap4 && !v_pa_eq1 && (v_pa[1:0] == 2'd3)));
-    (* max_fanout = 4 *) wire        v_xa_zero = v_quad ? va_4_zero : (v_dual_raw ? va_2_zero : va_1_zero);
-    (* max_fanout = 4 *) wire        v_xa_inc  = v_quad ? va_4_inc  : (v_dual_raw ? va_2_inc  : va_1_inc);
-    wire [15:0] v_next_xa = v_xa_zero ? 16'd0 : (v_xa_inc ? v_pa_wp1 : v_pa[17:2]);
+    (* dont_touch = "yes" *) wire [15:0] v_xa_1 = va_1_zero ? 16'd0 : (va_1_inc ? v_pa_wp1 : v_pa[17:2]);
+    (* dont_touch = "yes" *) wire [15:0] v_xa_2 = va_2_zero ? 16'd0 : (va_2_inc ? v_pa_wp1 : v_pa[17:2]);
+    (* dont_touch = "yes" *) wire [15:0] v_xa_4 = va_4_zero ? 16'd0 : (va_4_inc ? v_pa_wp1 : v_pa[17:2]);
+    wire [15:0] v_next_xa = v_quad ? v_xa_4 : (v_dual_raw ? v_xa_2 : v_xa_1);
 
     // B_mem write controls (declared before Port A X1_lo muxing)
     reg        bw_en;
