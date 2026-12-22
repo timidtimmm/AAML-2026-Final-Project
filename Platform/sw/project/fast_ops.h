@@ -533,6 +533,11 @@ inline bool Vec(int kind, const int32_t* t1, const int32_t* t2, int32_t mult,
     clean_range(pb, Pb);
     vs.kept_valid = false;   // B_mem is loaded below
   }
+  const bool use_wb = NPU_AXI_WB && (mode == kVecNormal) &&
+                      (((uintptr_t)out & 3) == 0) && ((n & 3) == 0) && (n > 0);
+  const bool out_ov_pa = use_wb && ((uintptr_t)out < (uintptr_t)pa + Pa) &&
+                         ((uintptr_t)pa < (uintptr_t)out + n);
+  if (use_wb) inval_for_wb(out, (size_t)n);
 
   op(NPU_SET, 0x2000, (uint32_t)mult);
   op(NPU_SET, 0x2001, (uint32_t)shift);
@@ -572,21 +577,24 @@ inline bool Vec(int kind, const int32_t* t1, const int32_t* t2, int32_t mult,
     op(NPU_LOAD_X, after_mem_idle(pa, (uintptr_t)pa), (uintptr_t)((Pa + 3) / 4));
   } else {
 #if NPU_VEC_STREAM
-  // b first (synchronous), then a in the background.
-  op(NPU_LOAD_X, after_mem_idle(pb, (uintptr_t)pb),
+  // b first (synchronous), then a in the background unless out overlaps pa.
+  op(NPU_LOAD_X, use_wb ? mem_idle_barrier((uintptr_t)pb) : after_mem_idle(pb, (uintptr_t)pb),
      (uintptr_t)((Pb + 3) / 4) | 0x80000000u);
-  op(NPU_LOAD_X, (uintptr_t)pa, (uintptr_t)((Pa + 3) / 4) | 0x40000000u);
+  op(NPU_LOAD_X, (uintptr_t)pa, (uintptr_t)((Pa + 3) / 4) | (out_ov_pa ? 0u : 0x40000000u));
 #else
-  op(NPU_LOAD_X, after_mem_idle(pa, (uintptr_t)pa),
+  op(NPU_LOAD_X, use_wb ? mem_idle_barrier((uintptr_t)pa) : after_mem_idle(pa, (uintptr_t)pa),
      (uintptr_t)((Pa + 3) / 4));
   op(NPU_LOAD_X, (uintptr_t)pb, (uintptr_t)((Pb + 3) / 4) | 0x80000000u);
 #endif
   }
+  if (use_wb) wb_setup(out, 0, (uint32_t)(n / 4), 1);
   op(NPU_VEC, 0, 0);
 
-  if (mode != kVecNormal) {
-    // no-FIFO: the engine writes all n elements; STOP waits for it
+  if (mode != kVecNormal || use_wb) {
+    // no-FIFO or AXI WB: the engine/WB writes all n elements; STOP waits for it
     op(NPU_VEC, 2, 0);
+  }
+  if (mode != kVecNormal) {
 #if FASTOPS_VERIFY
     memcpy(out, npu_model_vec_last(), n);   // host check: the tensor gets the values anyway
 #else
@@ -603,7 +611,7 @@ inline bool Vec(int kind, const int32_t* t1, const int32_t* t2, int32_t mult,
       ++vs.useb;
     }
     vs.ran = true;
-  } else {
+  } else if (!use_wb) {
   int e = 0;
   if (((uintptr_t)out & 3) == 0) {
     fifo_to_words(reinterpret_cast<uint32_t*>(out), n / 4);
@@ -1004,6 +1012,8 @@ inline void LnTail(const LnTailArgs& a) {
     op(NPU_SET, 0x8000u | (uint32_t)c, (uint32_t)ts.t1[a.beta[c] + 128]);
   for (int r = 0; r < a.rows; ++r)
     op(NPU_SET, 0x9000u | (uint32_t)r, ((uint32_t)(uint8_t)a.rs[r] << 8) | (uint8_t)a.mean[r]);
+  const bool use_wb = NPU_AXI_WB && (((uintptr_t)a.out & 3) == 0) && ((n & 3) == 0);
+  if (use_wb) inval_for_wb(a.out, (size_t)n);
   npu_hw::xmem_invalidate();
   op(NPU_SET, 0x5000, 4);
   op(NPU_SET, 0x5001, 1);
@@ -1013,9 +1023,11 @@ inline void LnTail(const LnTailArgs& a) {
   op(NPU_SET, 0x5005, 0);
   op(NPU_SET, 0x5006, 0);
   op(NPU_SET, 0x5007, (uint32_t)n);
-  op(NPU_LOAD_X, after_mem_idle(pg, (uintptr_t)pg), (uintptr_t)(a.C / 4));
+  op(NPU_LOAD_X, use_wb ? mem_idle_barrier((uintptr_t)pg) : after_mem_idle(pg, (uintptr_t)pg),
+     (uintptr_t)(a.C / 4));
+  if (use_wb) wb_setup(a.out, 0, (uint32_t)(n / 4), 1);
   op(NPU_VEC, 0, 0);
-  fifo_to_words(reinterpret_cast<uint32_t*>(a.out), n / 4);
+  if (!use_wb) fifo_to_words(reinterpret_cast<uint32_t*>(a.out), n / 4);
   op(NPU_VEC, 2, 0);
   VecRows().valid = false;
   vs.kept_valid = false;

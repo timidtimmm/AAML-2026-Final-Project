@@ -15,56 +15,76 @@ module DSP_Multiplier (
     localparam MULHSU = 3'b010;
     localparam MULHU  = 3'b011;
 
-    // One 33x33 signed multiply covers all four variants: the operand that is
-    // unsigned for this opcode gets a zero top bit, the rest get their sign
-    // bit. MULHSU is signed(rs1) x unsigned(rs2), so only the multiplier side
-    // is zero-extended there.
-    //
-    // The previous version sign-extended both operands to 64 bits inside a
-    // four-way case, i.e. four independent 64x64 multiplies for the synthesiser
-    // to build and mux -- 10 DSP48 slices for what needs at most four.
     wire unsigned_a = (MUL_DIV_ctrl == MULHU);
     wire unsigned_b = (MUL_DIV_ctrl == MULHU) || (MUL_DIV_ctrl == MULHSU);
 
     wire signed [32:0] a = {unsigned_a ? 1'b0 : multiplicand[31], multiplicand};
     wire signed [32:0] b = {unsigned_b ? 1'b0 : multiplier[31],   multiplier};
 
-    // Stage 1: register sign/zero-extended operands to decouple EX forwarding
-    // from the 33x33 DSP48 cascade.
+    // 4-stage parallel partial-product pipeline (4 single DSP48E1s, zero cascade).
+    // Stage 1: register sign/zero-extended operands to decouple EX forwarding.
     reg signed [32:0] a_r, b_r;
-    reg               high_r;
-    reg               mul_v1;
+    reg               high_r, high_r2, high_r3, high;
+    reg               mul_v1, mul_v2, mul_v3;
 
-    // Stage 2: 33x33 multiply into DSP48 P register.
-    (* use_dsp = "yes" *) reg signed [65:0] dsp_p;
-    reg high;
+    wire signed [17:0] a_lo = {1'b0, a_r[16:0]};
+    wire signed [15:0] a_hi = a_r[32:17];
+    wire signed [17:0] b_lo = {1'b0, b_r[16:0]};
+    wire signed [15:0] b_hi = b_r[32:17];
+
+    // Stage 2: 4 independent single-DSP multiplies (no reset for DSP packing).
+    (* use_dsp = "yes" *) reg signed [35:0] m00;
+    (* use_dsp = "yes" *) reg signed [33:0] m01;
+    (* use_dsp = "yes" *) reg signed [33:0] m10;
+    (* use_dsp = "yes" *) reg signed [31:0] m11;
+
+    // Stage 3: fabric partial-product sum pairs.
+    reg        [16:0] lo17_r, lo17_out;
+    (* use_dsp = "no" *) reg signed [35:0] s0;
+    (* use_dsp = "no" *) reg signed [48:0] s1;
+
+    // Stage 4: final sum (held stable until next multiply finishes).
+    (* use_dsp = "no" *) reg signed [48:0] hi49;
 
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
-            a_r      <= 33'sd0;
-            b_r      <= 33'sd0;
-            high_r   <= 1'b0;
             mul_v1   <= 1'b0;
-            dsp_p    <= 66'sd0;
-            high     <= 1'b0;
+            mul_v2   <= 1'b0;
+            mul_v3   <= 1'b0;
             MUL_done <= 1'b0;
         end else begin
-            mul_v1 <= start;
-            if (start) begin
-                a_r    <= a;
-                b_r    <= b;
-                high_r <= (MUL_DIV_ctrl != MUL);
-            end
-            MUL_done <= mul_v1;
-            if (mul_v1) begin
-                dsp_p <= a_r * b_r;
-                high  <= high_r;
-            end
+            mul_v1   <= start;
+            mul_v2   <= mul_v1;
+            mul_v3   <= mul_v2;
+            MUL_done <= mul_v3;
         end
     end
 
-    // Stays readable until the next start, which Backend_top.v's admission
-    // check cannot let happen while this result is still in the MEM slot.
-    assign MUL_out = high ? dsp_p[63:32] : dsp_p[31:0];
+    always @(posedge clk) begin
+        if (start) begin
+            a_r    <= a;
+            b_r    <= b;
+            high_r <= (MUL_DIV_ctrl != MUL);
+        end
+        m00     <= a_lo * b_lo;
+        m01     <= a_lo * b_hi;
+        m10     <= a_hi * b_lo;
+        m11     <= a_hi * b_hi;
+        high_r2 <= high_r;
+
+        lo17_r  <= m00[16:0];
+        s0      <= $signed({19'd0, m00[33:17]}) + $signed({{2{m01[33]}}, m01});
+        s1      <= $signed({{15{m10[33]}}, m10}) + $signed({m11, 17'd0});
+        high_r3 <= high_r2;
+
+        if (mul_v3) begin
+            hi49     <= $signed({{13{s0[35]}}, s0}) + s1;
+            lo17_out <= lo17_r;
+            high     <= high_r3;
+        end
+    end
+
+    wire [65:0] prod66 = {hi49, lo17_out};
+    assign MUL_out = high ? prod66[63:32] : prod66[31:0];
 
 endmodule

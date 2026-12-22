@@ -1797,7 +1797,7 @@ int8_t* PvPaddedW(int rows, int depth) {
 }
 
 int8_t* BmmFusesChain(const void* out, int M, int N, int* row_stride, const uint8_t** lut) {
-  if (!NPU_QKT_CHAIN || !g_active || M <= 0 || N <= 0) return nullptr;
+  if (!NPU_QKT_CHAIN || !g_active || !NPU_AXI_WB || M <= 0 || N <= 0) return nullptr;
   const int i = g_last_idx;
   if (i < g_fin_at || O[i].code != BuiltinOperator_BATCH_MATMUL) return nullptr;
   int blk_idx = -1;

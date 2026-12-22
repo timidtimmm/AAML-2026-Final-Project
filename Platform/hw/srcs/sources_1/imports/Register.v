@@ -4,30 +4,28 @@ module Register #(parameter sp_init = 65536) (
 
     input [4:0] rs1,
     input [4:0] rs2,
-    
+
     input wr_en,
     input [4:0] rd,
     input [31:0] data_i,
-    
+
     output [31:0] rd_data1_o,
     output [31:0] rd_data2_o,
     output [31:0] x1_o,
     output [31:0] x5_o
 );
     reg [31:0] regs [0:31];
-    
-    assign rd_data1_o = regs[rs1];
-    assign rd_data2_o = regs[rs2];
-    assign x1_o = regs[1];
-    assign x5_o = regs[5];
 
-    (* max_fanout = 32 *) reg rst_n_neg;
-    always @(negedge clk) begin
-        rst_n_neg <= rst_n;
-    end
+    // Posedge write with WB->ID write-through bypass matches prior negedge
+    // timing functionally while doubling the timing budget (full cycle).
+    wire wb_valid = wr_en && (rd != 5'd0);
+    assign rd_data1_o = (wb_valid && (rd == rs1))  ? data_i : regs[rs1];
+    assign rd_data2_o = (wb_valid && (rd == rs2))  ? data_i : regs[rs2];
+    assign x1_o       = (wb_valid && (rd == 5'd1)) ? data_i : regs[1];
+    assign x5_o       = (wb_valid && (rd == 5'd5)) ? data_i : regs[5];
 
-    always @(negedge clk) begin
-        if(~rst_n_neg) begin
+    always @(posedge clk) begin
+        if (!rst_n) begin
             regs[0] <= 0; regs[1] <= 0; regs[2] <= sp_init; regs[3] <= 0;
             regs[4] <= 0; regs[5] <= 0; regs[6] <= 0; regs[7] <= 0;
             regs[8] <= 0; regs[9] <= 0; regs[10] <= 0; regs[11] <= 0;
@@ -37,7 +35,7 @@ module Register #(parameter sp_init = 65536) (
             regs[24] <= 0; regs[25] <= 0; regs[26] <= 0; regs[27] <= 0;
             regs[28] <= 0; regs[29] <= 0; regs[30] <= 0; regs[31] <= 0;
         end
-        else if(wr_en)
+        else if (wr_en)
             regs[rd] <= (rd == 0) ? 0 : data_i;
     end
 
