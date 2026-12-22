@@ -376,8 +376,8 @@ wire       next_WB_reg_wr_en = wb_reg_wr_en;
 wire [1:0] next_EX_fwd1_sel = EX_done ? fwd1_if_done1 : fwd1_if_done0;
 wire [1:0] next_EX_fwd2_sel = EX_done ? fwd2_if_done1 : fwd2_if_done0;
 
-(* max_fanout = 8 *) reg [1:0] EX_fwd1_sel_r;
-(* max_fanout = 8 *) reg [1:0] EX_fwd2_sel_r;
+(* max_fanout = 4, equivalent_register_removal = "no" *) reg [1:0] EX_fwd1_sel_r;
+(* max_fanout = 4, equivalent_register_removal = "no" *) reg [1:0] EX_fwd2_sel_r;
 always @(posedge clk or negedge rst_n) begin
     if (!rst_n) begin
         EX_fwd1_sel_r <= 2'd1;

@@ -217,18 +217,20 @@ wire [1:0] EX_fwd2_sel = EX_fwd2_sel_i;
 wire [31:0] current_fwd_data1;
 wire [31:0] current_fwd_data2;
 
-// 0 = WB, 1 = register file, 2 = MEM (see ForwardUnit.v)
-reg [31:0] fwd1_r, fwd2_r;
+// Separate forwarding copies for ALU, Branch, and general consumers cut high-fanout route delay.
+(* dont_touch = "yes" *) reg [31:0] fwd1_r, fwd2_r;
+(* dont_touch = "yes" *) reg [31:0] alu_fwd1_r, alu_fwd2_r;
+(* dont_touch = "yes" *) reg [31:0] br_fwd1_r, br_fwd2_r;
 always @(*) begin
     case (EX_fwd1_sel)
-        2'd0:    fwd1_r = wb_data_i;
-        2'd2:    fwd1_r = MEM_fwd_data_i;
-        default: fwd1_r = reg_rd_data1_o;
+        2'd0:    begin fwd1_r = wb_data_i;      alu_fwd1_r = wb_data_i;      br_fwd1_r = wb_data_i;      end
+        2'd2:    begin fwd1_r = MEM_fwd_data_i; alu_fwd1_r = MEM_fwd_data_i; br_fwd1_r = MEM_fwd_data_i; end
+        default: begin fwd1_r = reg_rd_data1_o; alu_fwd1_r = reg_rd_data1_o; br_fwd1_r = reg_rd_data1_o; end
     endcase
     case (EX_fwd2_sel)
-        2'd0:    fwd2_r = wb_data_i;
-        2'd2:    fwd2_r = MEM_fwd_data_i;
-        default: fwd2_r = reg_rd_data2_o;
+        2'd0:    begin fwd2_r = wb_data_i;      alu_fwd2_r = wb_data_i;      br_fwd2_r = wb_data_i;      end
+        2'd2:    begin fwd2_r = MEM_fwd_data_i; alu_fwd2_r = MEM_fwd_data_i; br_fwd2_r = MEM_fwd_data_i; end
+        default: begin fwd2_r = reg_rd_data2_o; alu_fwd2_r = reg_rd_data2_o; br_fwd2_r = reg_rd_data2_o; end
     endcase
 end
 assign current_fwd_data1 = fwd1_r;
@@ -283,19 +285,8 @@ assign reg_fwd_data2_o = started ? held_fwd_data2 : current_fwd_data2;
 // ====================================================================
 
 // ALU src: single-cycle ops always execute at EX_start (started == 0), so bypass held_fwd mux.
-wire [31:0] ALU_src1, ALU_src2;
-Mux2to1 #(.size(32)) m_ALU_SRC1_MUX(
-    .sel(ALU_sel1_o),
-    .s0(pc_o),
-    .s1(current_fwd_data1),
-    .out(ALU_src1)
-);
-Mux2to1 #(.size(32)) m_ALU_SRC2_MUX(
-    .sel(ALU_sel2_o),
-    .s0(current_fwd_data2),
-    .s1(imm_o),
-    .out(ALU_src2)
-);
+(* max_fanout = 8 *) wire [31:0] ALU_src1 = ALU_sel1_o ? alu_fwd1_r : pc_o;
+(* max_fanout = 8 *) wire [31:0] ALU_src2 = ALU_sel2_o ? imm_o : alu_fwd2_r;
 
 assign bypass_start = EX_start_o && (|bypass_sel_o);
 assign ALU_start = EX_start_o && (|ALU_ctrl_o);
@@ -408,8 +399,8 @@ BranchUnit m_Branch(
     .is_br(is_br_o),
     .is_j(is_j_o),
     .cmp_op(cmp_op_o),
-    .reg_rd_data1(current_fwd_data1),
-    .reg_rd_data2(current_fwd_data2),
+    .reg_rd_data1(br_fwd1_r),
+    .reg_rd_data2(br_fwd2_r),
 
     .br_taken(br_taken_o),
     .br_taken_pc(br_taken_pc_o)

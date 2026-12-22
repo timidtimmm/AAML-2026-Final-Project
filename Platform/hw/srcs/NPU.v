@@ -281,10 +281,10 @@ module NPU (
     //   （12/16 起一次送兩列：a = 第 m 列（X 的 B port），b = 第 m+1 列（X 的 A port），見 DSP 說明）
     //   oa / ob：a / b 是全 1 列　　vb：b 這列存在（要寫 C）
     reg        v1, v2, v3, v4, v5, v6, v7, v8, v9;
-    (* equivalent_register_removal = "no" *) reg [5:0] v7_g;
+    (* equivalent_register_removal = "no" *) reg [5:0] v7_g, v8_g;
     reg        f1, f2, f3, f4, f5, f6, f7;
     reg        l1, l2, l3, l4, l5, l6, l7, l8, l9;
-    (* keep = "true", equivalent_register_removal = "no" *) reg l8_0, l8_1, l8_2;
+    (* keep = "true", equivalent_register_removal = "no" *) reg [5:0] l8_g_arr;
     reg        oa1, oa2, ob1, ob2;
     reg        vb1, vb2, vb3, vb4, vb5, vb6, vb7, vb8, vb9;
     reg [8:0]  m1, m2, m3, m4, m5, m6, m7, m8, m9;
@@ -432,6 +432,7 @@ module NPU (
                                         //   否則串接的 BRAM 的 ADDR15 會接到常數，Vivado DRC REQP-1962）
     reg [17:0] v_pa_rem;                // remaining elements until v_pa wraps ({1'b0, v_Pa} - v_pa)
     reg [16:0] v_rem;                   // remaining elements until v_n (v_n - v_ecnt)
+    reg        v_rem_ge4_r, v_rem_ge2_r, v_rem_eq4_r, v_rem_eq2_r, v_rem_eq1_r;
     reg        v_active;                // 引擎在跑（START 之後、STOP 之前）
     reg [1:0]  v_cnt;                   // 下一個送出的元素在 word 裡的第幾個 byte
     reg [31:0] vfifo [0:63];            // finished results (4 int8 per entry)
@@ -460,12 +461,20 @@ module NPU (
     reg        vv12, vd12, vq12;        // stage 12: accumulate 1, 2, or 4 results into row sum
     reg signed [7:0] vo12, vo12_1, vo12_2, vo12_3;
     reg [31:0] rsum_mem [0:255];
+    reg        v_rend_r;
+    reg [7:0]  v_row_r;
+    reg signed [31:0] v_rnext_r;
     wire signed [31:0] v_rnext = v_racc + {{24{vo12[7]}}, vo12} +
                                  ((vd12 || vq12) ? {{24{vo12_1[7]}}, vo12_1} : 32'sd0) +
                                  (vq12 ? ({{24{vo12_2[7]}}, vo12_2} + {{24{vo12_3[7]}}, vo12_3}) : 32'sd0);
     wire [16:0] v_rstep = vq12 ? 17'd4 : (vd12 ? 17'd2 : 17'd1);
     wire       v_rend  = vv12 && (v_rcnt + v_rstep == v_rlen);
-    always @(posedge clk) if (v_rend && !v_row[8]) rsum_mem[v_row[7:0]] <= v_rnext;
+    always @(posedge clk) begin
+        v_rend_r  <= v_rend && !v_row[8];
+        v_row_r   <= v_row[7:0];
+        v_rnext_r <= v_rnext;
+        if (v_rend_r) rsum_mem[v_row_r] <= v_rnext_r;
+    end
 
     reg signed [31:0] vt1 [0:255], vt1_b [0:255], vt1_c [0:255], vt1_d [0:255]; // a lookup tables (four read copies)
     reg signed [31:0] vt2 [0:255], vt2_b [0:255], vt2_c [0:255], vt2_d [0:255]; // b lookup tables (four read copies)
@@ -560,12 +569,12 @@ module NPU (
                                vb_wrap4 ? ((v_pb_rem == 17'd1) ? v_Pb : (v_pb_rem - 17'd1)) : v_pb_rem;
 
     wire       v_quad    = !v_ln && (v_cnt == 2'd0) &&
-                           (!(v_nof || wb_active) || (|v_rem[16:2])) &&
+                           (!(v_nof || wb_active) || v_rem_ge4_r) &&
                            v_rlen_ok4_r &&
                            va_can4 && vb_can4;
     wire       v_ln_can2 = va_h1 && !va_p1 && (|v_pa_rem[17:1]) && (v_pa[1:0] != 2'd3);
     wire       v_dual_raw = !v_cnt[0] &&
-                            (!(v_nof || wb_active) || (|v_rem[16:1])) &&
+                            (!(v_nof || wb_active) || v_rem_ge2_r) &&
                             v_rlen_ok2_r &&
                             (v_ln ? v_ln_can2 : va_can2) && vb_can2;
     wire       v_dual    = !v_quad && v_dual_raw;
@@ -633,7 +642,7 @@ module NPU (
 
     // Final stage: add output offset, clamp in parallel using pre-registered bounds, and pack 1, 2, or 4 bytes per cycle.
     reg signed [32:0] q_min_m_off, q_max_m_off;
-    reg [31:0]        q_half_mask_r, sb_half_mask_r, lb_half_mask_r;
+    reg [31:0]        q_half_mask_r, q_rnd_sel_r, lb_half_mask_r, lb_rnd_sel_r;
     reg [4:0]         q_rshift_m1, lb_rshift_m1;
     reg               q_r_nz, lb_r_nz;
     always @(posedge clk) begin
@@ -641,6 +650,7 @@ module NPU (
         q_max_m_off   <= $signed({q_max[31], q_max}) - $signed({q_off[31], q_off});
         q_r_nz        <= (q_right != 5'd0);
         q_rshift_m1   <= (q_right == 5'd0) ? 5'd0 : (q_right - 5'd1);
+        q_rnd_sel_r   <= (q_right == 5'd0) ? 32'd0 : (32'd1 << (q_right - 5'd1));
         q_half_mask_r <= (q_right <= 5'd1) ? 32'd0 : ((32'd1 << (q_right - 5'd1)) - 32'd1);
     end
     wire signed [31:0] v_o_raw  = vr + q_off;
@@ -779,13 +789,13 @@ module NPU (
         begin : vrdbp
             reg signed [31:0] h, h1, h2, h3;
             h    = qph[0];
-            vr   <= (h >>> q_right)  + ((q_r_nz && h[q_rshift_m1]  && (!h[31]  || (|(h  & q_half_mask_r)))) ? 32'sd1 : 32'sd0);
+            vr   <= (h >>> q_right)  + (((|(h  & q_rnd_sel_r)) && (!h[31]  || (|(h  & q_half_mask_r)))) ? 32'sd1 : 32'sd0);
             h1   = qph[1];
-            vr_1 <= (h1 >>> q_right) + ((q_r_nz && h1[q_rshift_m1] && (!h1[31] || (|(h1 & q_half_mask_r)))) ? 32'sd1 : 32'sd0);
+            vr_1 <= (h1 >>> q_right) + (((|(h1 & q_rnd_sel_r)) && (!h1[31] || (|(h1 & q_half_mask_r)))) ? 32'sd1 : 32'sd0);
             h2   = qph[2];
-            vr_2 <= (h2 >>> q_right) + ((q_r_nz && h2[q_rshift_m1] && (!h2[31] || (|(h2 & q_half_mask_r)))) ? 32'sd1 : 32'sd0);
+            vr_2 <= (h2 >>> q_right) + (((|(h2 & q_rnd_sel_r)) && (!h2[31] || (|(h2 & q_half_mask_r)))) ? 32'sd1 : 32'sd0);
             h3   = qph[3];
-            vr_3 <= (h3 >>> q_right) + ((q_r_nz && h3[q_rshift_m1] && (!h3[31] || (|(h3 & q_half_mask_r)))) ? 32'sd1 : 32'sd0);
+            vr_3 <= (h3 >>> q_right) + (((|(h3 & q_rnd_sel_r)) && (!h3[31] || (|(h3 & q_half_mask_r)))) ? 32'sd1 : 32'sd0);
         end
     end
 
@@ -874,6 +884,7 @@ module NPU (
     always @(posedge clk) begin
         lb_r_nz        <= (lb_r != 5'd0);
         lb_rshift_m1   <= (lb_r == 5'd0) ? 5'd0 : (lb_r - 5'd1);
+        lb_rnd_sel_r   <= (lb_r == 5'd0) ? 32'd0 : (32'd1 << (lb_r - 5'd1));
         lb_half_mask_r <= (lb_r <= 5'd1) ? 32'd0 : ((32'd1 << (lb_r - 5'd1)) - 32'd1);
         if (v_go) begin ln_c1 <= v_pa[8:0]; ln_r1 <= v_lr; end
         // 2
@@ -929,9 +940,9 @@ module NPU (
         begin : lnb_rdbp
             reg signed [31:0] h, h1, v, v1;
             h  = qph[2];
-            ln_br20   <= (h >>> lb_r)  + ((lb_r_nz && h[lb_rshift_m1]  && (!h[31]  || (|(h  & lb_half_mask_r)))) ? 32'sd1 : 32'sd0);
+            ln_br20   <= (h >>> lb_r)  + (((|(h  & lb_rnd_sel_r)) && (!h[31]  || (|(h  & lb_half_mask_r)))) ? 32'sd1 : 32'sd0);
             h1 = qph[3];
-            ln_br20_1 <= (h1 >>> lb_r) + ((lb_r_nz && h1[lb_rshift_m1] && (!h1[31] || (|(h1 & lb_half_mask_r)))) ? 32'sd1 : 32'sd0);
+            ln_br20_1 <= (h1 >>> lb_r) + (((|(h1 & lb_rnd_sel_r)) && (!h1[31] || (|(h1 & lb_half_mask_r)))) ? 32'sd1 : 32'sd0);
             v  = ln_br20 + lb_off;
             ln_b21   <= (v < lb_min) ? lb_min[7:0] : ((v > lb_max) ? lb_max[7:0] : v[7:0]);
             v1 = ln_br20_1 + lb_off;
@@ -970,6 +981,7 @@ module NPU (
     reg [16:0] sm_rs_next;         // next row start byte address (sm_rs + sm_rstep)
     reg [8:0]  sm_c;               // 這列的第幾個元素
     reg [8:0]  sm_c_rem;           // remaining elements in row (sm_L - sm_c)
+    reg        sa_rem_ge2_r, sa_rem_ge4_r, sa_rem_hi_z_r, sb_rem_hi_z_r;
     reg [10:0] sm_r;               // 送出的元素在第幾列
     reg        sm_ph;              // pass A：0 找 max、1 加總
     reg [10:0] sm_done;            // pass A 已經寫好 sum 的列數
@@ -1023,19 +1035,19 @@ module NPU (
     wire sb_go  = sb_active && (vf_cnt < 7'd48);   // 64-entry FIFO keeps >= 16 slots headroom for WB bursts
 
     // Pass A step size: 1..4 bytes within the current word for max, 1..2 bytes for sum.
-    wire        sa_rem_ge2 = |sm_c_rem[8:1];
-    wire        sa_rem_ge4 = |sm_c_rem[8:2];
+    wire        sa_rem_ge2 = sa_rem_ge2_r;
+    wire        sa_rem_ge4 = sa_rem_ge4_r;
     wire [2:0]  sa_wrem    = 3'd4 - {1'b0, sm_ba[1:0]};
     wire [2:0]  sa_mstep   = (!sa_rem_ge4 && ({1'b0, sm_c_rem[1:0]} < sa_wrem)) ? {1'b0, sm_c_rem[1:0]} : sa_wrem;
     wire        sa_sdual   = sa_rem_ge2 && (sm_ba[1:0] != 2'd3);
     wire [2:0]  sa_step    = sm_ph ? (sa_sdual ? 3'd2 : 3'd1) : sa_mstep;
-    wire        sa_last    = !(|sm_c_rem[8:3]) && (sm_c_rem[2:0] == sa_step);
+    wire        sa_last    = sa_rem_hi_z_r && (sm_c_rem[2:0] == sa_step);
 
     // Pass B step size: 1..2 bytes when both lie in the same X_mem word and align to even output byte.
     wire        sb_dual    = sa_rem_ge2 && (sm_ba[1:0] != 2'd3) &&
                              (sm_pad4 ? !sm_c[0] : !sm_ob[0]);
     wire [1:0]  sb_step    = sb_dual ? 2'd2 : 2'd1;
-    wire        sb_row_end = !(|sm_c_rem[8:2]) && (sm_c_rem[1:0] == sb_step);
+    wire        sb_row_end = sb_rem_hi_z_r && (sm_c_rem[1:0] == sb_step);
     wire [14:0] sm_ba_wp1  = sm_ba[16:2] + 15'd1;
     wire        sa_ba_inc  = ({1'b0, sm_ba[1:0]} + sa_step == 3'd4);
     wire        sb_ba_inc  = ({1'b0, sm_ba[1:0]} + {1'b0, sb_step} == 3'd4);
@@ -1232,7 +1244,8 @@ module NPU (
             wire [31:0] w_data_g = (g < 8) ? ww_data_0 : (g < 16) ? ww_data_1 : ww_data_2;
 
             wire [7:0]  run_q_g  = (g < 8) ? run_q_0   : (g < 16) ? run_q_1   : run_q_2;
-            wire        l8_g     = (g < 8) ? l8_0      : (g < 16) ? l8_1      : l8_2;
+            wire        l8_g     = l8_g_arr[g >> 2];
+            wire        v8_l     = v8_g[g >> 2];
 
             always @(posedge clk) begin
                 if (w_en_g && w_lane_g == g && !w_row_g[0]) W_lo[{w_wb_g, w_row_g[8:1]}] <= w_data_g;
@@ -1254,10 +1267,10 @@ module NPU (
 
                 // 第 9 拍：選 a 列（第 10 拍寫 C）；第 10 拍：選 b 列（第 11 拍寫 C）
                 // 兩列不會同時：dual 時 Kw_r ≥ 2，下一列最快 2 拍後才做完
-                if (v8 && l8_g) hold_b <= acc_b;
-                cw_en   <= (v8 && l8_g) || (v9 && l9 && vb9);
-                cw_addr <= (v8 && l8_g) ? {run_cb, m8[7:0]} : {run_cb, m9[7:1], 1'b1};
-                cw_data <= (v8 && l8_g) ? acc_a : hold_b;
+                if (v8_l && l8_g) hold_b <= acc_b;
+                cw_en   <= (v8_l && l8_g) || (v9 && l9 && vb9);
+                cw_addr <= (v8_l && l8_g) ? {run_cb, m8[7:0]} : {run_cb, m9[7:1], 1'b1};
+                cw_data <= (v8_l && l8_g) ? acc_a : hold_b;
                 if (cw_en) C_mem[cw_addr] <= cw_data;
 
                 // READ_C
@@ -1288,7 +1301,7 @@ module NPU (
         f5 <= f4;  l5 <= l4;  vb5 <= vb4;  m5 <= m4;
         f6 <= f5;  l6 <= l5;  vb6 <= vb5;  m6 <= m5;
         f7 <= f6;  l7 <= l6;  vb7 <= vb6;  m7 <= m6;
-                   l8 <= l7;  l8_0 <= l7;  l8_1 <= l7;  l8_2 <= l7;  vb8 <= vb7;  m8 <= m7;
+                   l8 <= l7;  l8_g_arr <= {6{l7}};  vb8 <= vb7;  m8 <= m7;
                    l9 <= l8;  vb9 <= vb8;  m9 <= m8;
     end
 
@@ -1312,6 +1325,8 @@ module NPU (
             v_hb <= 17'd0;  v_hb_rem <= 17'd1;  v_pb <= 17'd0;  v_pb_rem <= 17'd1;
             v_active <= 1'b0;  v_cnt <= 2'd0;  vf_wr <= 6'd0;  vf_rd <= 6'd0;  vf_cnt <= 7'd0;  vf_ne_r <= 1'b0;
             v_nof <= 1'b0;  v_keep <= 1'b0;  v_n <= 17'd0;  v_ecnt <= 17'd0;  v_rem <= 17'd0;  v_kw <= 14'd0;  v_lr <= 8'd0;
+            v_rem_ge4_r <= 1'b0;  v_rem_ge2_r <= 1'b0;  v_rem_eq4_r <= 1'b0;  v_rem_eq2_r <= 1'b0;  v_rem_eq1_r <= 1'b0;
+            v_rend_r <= 1'b0;  v_row_r <= 8'd0;  v_rnext_r <= 32'sd0;
             v_rlen <= 17'd0;  v_rcnt <= 17'd0;  v_row <= 9'd0;  v_racc <= 32'sd0;  vv12 <= 1'b0;  vd12 <= 1'b0;  vq12 <= 1'b0;
             vv1 <= 1'b0; vv2 <= 1'b0; vv3 <= 1'b0; vv4 <= 1'b0; vv5 <= 1'b0;
             vv6 <= 1'b0; vv7 <= 1'b0; vv8 <= 1'b0; vv9 <= 1'b0; vv10 <= 1'b0; vv11 <= 1'b0;  lnv <= 24'd0;  lnd <= 24'd0;  lnj <= 48'd0;
@@ -1334,7 +1349,7 @@ module NPU (
             rc_b <= 1'b0;  rc_csum <= 1'b0;  cmd_pend <= 1'b0;
             M_r <= 9'd0;  ones_r <= 1'b0;  onesw_r <= 1'b0;  run_m <= 9'd0;  run_q <= 9'd0;  run_q_0 <= 8'd0;  run_q_1 <= 8'd0;  run_q_2 <= 8'd0;  run_xa <= 16'd0;
             v1 <= 1'b0; v2 <= 1'b0; v3 <= 1'b0; v4 <= 1'b0; v5 <= 1'b0;
-            v6 <= 1'b0; v7 <= 1'b0; v7_g <= 6'd0; v8 <= 1'b0; v9 <= 1'b0;
+            v6 <= 1'b0; v7 <= 1'b0; v7_g <= 6'd0; v8 <= 1'b0; v8_g <= 6'd0; v9 <= 1'b0;
             drain_cnt <= 4'd0;
             rc_m <= 9'd0;  rc_lane <= 5'd0;
             q_active <= 1'b0;  q_rows <= 9'd0;  q_m <= 9'd0;  q_groups <= 3'd0;  q_g <= 3'd0;
@@ -1347,6 +1362,7 @@ module NPU (
             q_off <= 32'sd0;  q_min <= -32'sd128;  q_max <= 32'sd127;  row_en <= 1'b0;
             sa_active <= 1'b0;  sb_active <= 1'b0;  sm_pad4 <= 1'b0;  sm_in_pad4 <= 1'b0;  sm_ob <= 2'd0;  sm_L <= 9'd1;  sm_rows <= 11'd0;
             sm_ba <= 17'd0;  sm_rs <= 17'd0;  sm_rs_next <= 17'd0;  sm_c <= 9'd0;  sm_c_rem <= 9'd1;  sm_r <= 11'd0;  sm_ph <= 1'b0;
+            sa_rem_ge2_r <= 1'b0;  sa_rem_ge4_r <= 1'b0;  sa_rem_hi_z_r <= 1'b1;  sb_rem_hi_z_r <= 1'b1;
             sm_done <= 11'd0;  sm_rd_r <= 11'd0;
             sav1 <= 1'b0; sav2 <= 1'b0; sav3 <= 1'b0; sav4 <= 1'b0; sav5 <= 1'b0;
             sam_v <= 1'b0; sa_max_wait <= 1'b0; sa_mx_wr1 <= 1'b0; sa_mx_wr <= 1'b0;
@@ -1370,7 +1386,7 @@ module NPU (
             // 只有 v（有效）接 reset；其他標籤只在 v = 1 時有意義，放在下面沒有 reset 的 always
             v1 <= (rs_state == RS_RUN);
             v2 <= v1;  v3 <= v2;  v4 <= v3;  v5 <= v4;
-            v6 <= v5;  v7 <= v6;  v7_g <= {6{v6}};  v8 <= v7;  v9 <= v8;
+            v6 <= v5;  v7 <= v6;  v7_g <= {6{v6}};  v8 <= v7;  v8_g <= {6{v7}};  v9 <= v8;
 
             // VEC pipeline tags
             vv1  <= v_go;  vd1_p <= v_dual;  vq1_p <= v_quad;  vj1 <= v_cnt;
@@ -1412,8 +1428,17 @@ module NPU (
                 v_pb_rem <= v_quad ? v_pb_rem_4 : (v_dual_raw ? v_pb_rem_2 : vb_rem_next);
                 v_cnt    <= v_cnt + (v_quad ? 2'd0 : (v_dual ? 2'd2 : 2'd1));
                 v_ecnt   <= v_ecnt + (v_quad ? 17'd4 : (v_dual ? 17'd2 : 17'd1));
-                v_rem    <= v_rem - (v_quad ? 17'd4 : (v_dual ? 17'd2 : 17'd1));
-                if ((v_nof || wb_active) && (v_rem == (v_quad ? 17'd4 : (v_dual ? 17'd2 : 17'd1)))) v_active <= 1'b0;
+                begin : vrem_upd
+                    reg [16:0] v_rem_n;
+                    v_rem_n      = v_rem - (v_quad ? 17'd4 : (v_dual ? 17'd2 : 17'd1));
+                    v_rem       <= v_rem_n;
+                    v_rem_ge4_r <= |v_rem_n[16:2];
+                    v_rem_ge2_r <= |v_rem_n[16:1];
+                    v_rem_eq4_r <= (v_rem_n == 17'd4);
+                    v_rem_eq2_r <= (v_rem_n == 17'd2);
+                    v_rem_eq1_r <= (v_rem_n == 17'd1);
+                end
+                if ((v_nof || wb_active) && (v_quad ? v_rem_eq4_r : (v_dual ? v_rem_eq2_r : v_rem_eq1_r))) v_active <= 1'b0;
                 if (v_dual ? (va_h1 ? (v_pa_rem == 18'd2) : (va_wrap2 && (v_pa_rem == 18'd1)))
                            : (va_wrap && (v_pa_rem == 18'd1)))
                     v_lr <= v_lr + 1'b1;   // a wrapped = next row (LayerNorm)
@@ -1481,7 +1506,7 @@ module NPU (
                 reg signed [31:0] h;
                 h = qph[qi];
                 qr[qi] <= (h >>> q_right) +
-                          ((q_r_nz && h[q_rshift_m1] && (!h[31] || (|(h & q_half_mask_r)))) ? 32'sd1 : 32'sd0);
+                          (((|(h & q_rnd_sel_r)) && (!h[31] || (|(h & q_half_mask_r)))) ? 32'sd1 : 32'sd0);
             end
             // ===== 指令在等資源 =====
             if (state == S_IDLE && NPU_start && !cmd_ok) cmd_pend <= 1'b1;
@@ -1599,8 +1624,12 @@ module NPU (
                 sa_be1[3] <= ({1'b0, sm_ba[1:0]} + sa_mstep == 3'd4);
                 sad1 <= sm_ph && sa_sdual;
                 if (sa_last) begin
-                    sm_c     <= 9'd0;
-                    sm_c_rem <= sm_L;
+                    sm_c          <= 9'd0;
+                    sm_c_rem      <= sm_L;
+                    sa_rem_ge2_r  <= |sm_L[8:1];
+                    sa_rem_ge4_r  <= |sm_L[8:2];
+                    sa_rem_hi_z_r <= !(|sm_L[8:3]);
+                    sb_rem_hi_z_r <= !(|sm_L[8:2]);
                     if (!sm_ph) begin                 // max done -> 1-cycle wait for sm_mx reg, then restart row for sum
                         sm_ph       <= 1'b1;
                         sa_max_wait <= 1'b1;
@@ -1616,8 +1645,16 @@ module NPU (
                         if (sm_r == sm_rows - 1'b1) sa_active <= 1'b0;
                     end
                 end else begin
+                    begin : sa_rem_upd
+                        reg [8:0] sm_rem_n;
+                        sm_rem_n       = sm_c_rem - {6'd0, sa_step};
+                        sm_c_rem      <= sm_rem_n;
+                        sa_rem_ge2_r  <= |sm_rem_n[8:1];
+                        sa_rem_ge4_r  <= |sm_rem_n[8:2];
+                        sa_rem_hi_z_r <= !(|sm_rem_n[8:3]);
+                        sb_rem_hi_z_r <= !(|sm_rem_n[8:2]);
+                    end
                     sm_c     <= sm_c + {6'd0, sa_step};
-                    sm_c_rem <= sm_c_rem - {6'd0, sa_step};
                     sm_ba    <= sm_ba + {14'd0, sa_step};
                     run_xa   <= {1'b0, sa_ba_inc ? sm_ba_wp1 : sm_ba[16:2]};
                 end
@@ -1629,8 +1666,12 @@ module NPU (
                 sm_ob  <= sm_ob + sb_step;
                 sbl1   <= sm_pad4 ? sb_row_end : ((sm_r == sm_rows - 1'b1) && sb_row_end);
                 if (sb_row_end) begin
-                    sm_c       <= 9'd0;
-                    sm_c_rem   <= sm_L;
+                    sm_c          <= 9'd0;
+                    sm_c_rem      <= sm_L;
+                    sa_rem_ge2_r  <= |sm_L[8:1];
+                    sa_rem_ge4_r  <= |sm_L[8:2];
+                    sa_rem_hi_z_r <= !(|sm_L[8:3]);
+                    sb_rem_hi_z_r <= !(|sm_L[8:2]);
                     sm_rs      <= sm_rs_next;
                     sm_rs_next <= sm_rs_next + {7'd0, sm_rstep};
                     sm_ba      <= sm_rs_next;
@@ -1638,8 +1679,16 @@ module NPU (
                     sm_r       <= sm_r + 1'b1;
                     if (sm_r == sm_rows - 1'b1) sb_active <= 1'b0;
                 end else begin
+                    begin : sb_rem_upd
+                        reg [8:0] sm_rem_n;
+                        sm_rem_n       = sm_c_rem - {7'd0, sb_step};
+                        sm_c_rem      <= sm_rem_n;
+                        sa_rem_ge2_r  <= |sm_rem_n[8:1];
+                        sa_rem_ge4_r  <= |sm_rem_n[8:2];
+                        sa_rem_hi_z_r <= !(|sm_rem_n[8:3]);
+                        sb_rem_hi_z_r <= !(|sm_rem_n[8:2]);
+                    end
                     sm_c     <= sm_c + {7'd0, sb_step};
-                    sm_c_rem <= sm_c_rem - {7'd0, sb_step};
                     sm_ba    <= sm_ba + {15'd0, sb_step};
                     run_xa   <= {1'b0, sb_ba_inc ? sm_ba_wp1 : sm_ba[16:2]};
                 end
@@ -1789,6 +1838,13 @@ module NPU (
                 npu_done_r <= 1'b1;
             end
 
+            // Decouple F3_VEC READ -> S_VPOP from cmd_ok (READ always has cmd_ok == 1).
+            if ((state == S_IDLE) && (NPU_start || cmd_pend) && (cf3 == F3_VEC) &&
+                (funct7_i[0] || (rs1_i[1:0] == 2'd1)) && (vf_cnt == 7'd0)) begin
+                state            <= S_VPOP;
+                npu_state_idle_r <= 1'b0;
+                npu_state_vpop_r <= 1'b1;
+            end
             case (state)
                 S_IDLE: if (npu_cmd) begin
                     case (funct3_i[2:0])
@@ -1824,12 +1880,7 @@ module NPU (
                         end
                         F3_SET: ;
                         F3_VEC: begin
-                            if (funct7_i[0] || rs1_i[1:0] == 2'd1) begin   // READ
-                                if (vf_cnt == 7'd0) begin
-                                    state            <= S_VPOP;
-                                    npu_state_idle_r <= 1'b0;
-                                    npu_state_vpop_r <= 1'b1;
-                                end
+                            if (funct7_i[0] || rs1_i[1:0] == 2'd1) begin   // READ handled above
                             end else case (rs1_i[1:0])
                                 2'd0: begin
                                     state            <= S_VSTART;   // START: init VEC/WB regs on next cycle off registered state
@@ -1933,6 +1984,11 @@ module NPU (
                     end
                     v_rcnt <= 17'd0;  v_row <= 9'd0;  v_racc <= 32'sd0;
                     v_ecnt <= 17'd0;  v_rem <= v_n;  v_kw <= 14'd0;  v_lr <= 8'd0;
+                    v_rem_ge4_r <= |v_n[16:2];
+                    v_rem_ge2_r <= |v_n[16:1];
+                    v_rem_eq4_r <= (v_n == 17'd4);
+                    v_rem_eq2_r <= (v_n == 17'd2);
+                    v_rem_eq1_r <= (v_n == 17'd1);
                     npu_done_r       <= 1'b1;
                     state            <= S_IDLE;
                     npu_state_idle_r <= 1'b1;
@@ -1943,6 +1999,10 @@ module NPU (
                 S_SMSTART_A: begin
                     sm_ba      <= 17'd0;  sm_rs <= 17'd0;  sm_rs_next <= {7'd0, sm_rstep};
                     sm_c       <= 9'd0;   sm_c_rem <= sm_L;  sm_r <= 11'd0;
+                    sa_rem_ge2_r  <= |sm_L[8:1];
+                    sa_rem_ge4_r  <= |sm_L[8:2];
+                    sa_rem_hi_z_r <= !(|sm_L[8:3]);
+                    sb_rem_hi_z_r <= !(|sm_L[8:2]);
                     sm_ph       <= 1'b0;
                     sa_max_wait <= 1'b0;
                     sm_done     <= 11'd0;
@@ -1957,6 +2017,10 @@ module NPU (
                 S_SMSTART_B: begin
                     sm_ba     <= 17'd0;  sm_rs <= 17'd0;  sm_rs_next <= {7'd0, sm_rstep};
                     sm_c      <= 9'd0;   sm_c_rem <= sm_L;  sm_r <= 11'd0;
+                    sa_rem_ge2_r  <= |sm_L[8:1];
+                    sa_rem_ge4_r  <= |sm_L[8:2];
+                    sa_rem_hi_z_r <= !(|sm_L[8:3]);
+                    sb_rem_hi_z_r <= !(|sm_L[8:2]);
                     sm_ob     <= 2'd0;
                     run_xa    <= 16'd0;
                     vf_wr     <= 6'd0;  vf_rd <= 6'd0;  vf_cnt <= 7'd0;  vf_ne_r <= 1'b0;

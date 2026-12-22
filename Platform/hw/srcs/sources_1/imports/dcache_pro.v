@@ -188,6 +188,8 @@ module dcache_pro(
 	wire        w_done  = wm_complete;
 	wire [26:0] rd_line = {hold_tag_i, hold_idx_i};
 	// Pre-registered hazard flag breaks the 8x27-bit compare out of FSM_onehot_cs/rm_vld.
+	// Omit combinational w_issue: an evicted dirty victim in WM can never match the missed rd_line,
+	// breaking the dcache_axiBus_bridge -> rd_hazard path.
 	wire [26:0] hz_tgt  = (cs == IDLE) ? {tag_i, idx_i} : rd_line;
 	reg         rd_hazard;
 	reg         hz_any;
@@ -195,11 +197,9 @@ module dcache_pro(
 	always @(*) begin
 		hz_any = 1'b0;
 		for (hz = 0; hz < 8; hz = hz + 1) begin : hz_chk
-			reg [26:0] ln;
-			reg        v;
-			ln = (w_issue && (wb_tail == hz[2:0])) ? mem_addr[31:5] : wb_line[hz];
-			v  = (wb_valid[hz] & ~(w_done && (wb_head == hz[2:0]))) | (w_issue && (wb_tail == hz[2:0]));
-			if (v && (ln == hz_tgt)) hz_any = 1'b1;
+			reg v;
+			v = wb_valid[hz] & ~(w_done && (wb_head == hz[2:0]));
+			if (v && (wb_line[hz] == hz_tgt)) hz_any = 1'b1;
 		end
 	end
 	wire posted = WB_POST && !(hold_wb | hold_flush);   // a miss / cbo.zero victim

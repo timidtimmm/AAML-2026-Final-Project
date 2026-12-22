@@ -8,16 +8,17 @@ module ALU_top(
     output reg [31:0] out
 );
 
-// Share one 32-bit add/sub carry chain across ADD, SUB, SLT, and SLTU.
-wire        is_sub   = (ALU_ctrl == `ALU_SUB) || (ALU_ctrl == `ALU_LESS_THAN) || (ALU_ctrl == `ALU_LESS_THAN_SIGNED);
-wire [31:0] add_sub  = is_sub ? (a - b) : (a + b);
+// Explicit single 32-bit adder/subtractor shared across ADD, SUB, SLT, and SLTU.
+wire        is_sub    = (ALU_ctrl == `ALU_SUB) || (ALU_ctrl == `ALU_LESS_THAN) || (ALU_ctrl == `ALU_LESS_THAN_SIGNED);
+wire [31:0] b_eff     = b ^ {32{is_sub}};
+wire [31:0] add_sub   = a + b_eff + {31'd0, is_sub};
 wire        sign_diff = a[31] ^ b[31];
 wire        ltu_out   = sign_diff ? b[31] : add_sub[31];
 wire        lts_out   = sign_diff ? a[31] : add_sub[31];
 wire signed [31:0] a_signed = a;
-wire [31:0] sll_out  = a << b[4:0];
-wire [31:0] srl_out  = a >> b[4:0];
-wire [31:0] sra_out  = a_signed >>> b[4:0];
+wire [31:0] sll_out   = a << b[4:0];
+wire [31:0] srl_out   = a >> b[4:0];
+wire [31:0] sra_out   = a_signed >>> b[4:0];
 
 always @(*) begin
     case (ALU_ctrl)
