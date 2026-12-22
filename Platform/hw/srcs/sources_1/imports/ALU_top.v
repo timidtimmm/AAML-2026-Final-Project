@@ -15,11 +15,27 @@ wire [31:0] add_sub   = a + b_eff + {31'd0, is_sub};
 wire        sign_diff = a[31] ^ b[31];
 wire        ltu_out   = sign_diff ? b[31] : add_sub[31];
 wire        lts_out   = sign_diff ? a[31] : add_sub[31];
-wire [31:0]        sll_out = a << b[4:0];
-// Unified 33-bit right shifter shared by SRL and SRA.
-wire signed [32:0] shr_in  = {(ALU_ctrl == `ALU_SHIFTR_ARITH) & a[31], a};
-wire signed [32:0] shr_33  = shr_in >>> b[4:0];
-wire [31:0]        shr_out = shr_33[31:0];
+// Explicit 3-stage barrel shifters (0..3 -> 0,4,8,12 -> 0,16) cut LUT depth and shamt fanout.
+wire [31:0] sll_s0 = (b[1:0] == 2'd0) ? a :
+                     (b[1:0] == 2'd1) ? {a[30:0], 1'b0} :
+                     (b[1:0] == 2'd2) ? {a[29:0], 2'b0} :
+                                        {a[28:0], 3'b0};
+wire [31:0] sll_s1 = (b[3:2] == 2'd0) ? sll_s0 :
+                     (b[3:2] == 2'd1) ? {sll_s0[27:0], 4'b0} :
+                     (b[3:2] == 2'd2) ? {sll_s0[23:0], 8'b0} :
+                                        {sll_s0[19:0], 12'b0};
+wire [31:0] sll_out = b[4] ? {sll_s1[15:0], 16'b0} : sll_s1;
+
+wire        shr_fill = (ALU_ctrl == `ALU_SHIFTR_ARITH) & a[31];
+wire [31:0] shr_s0 = (b[1:0] == 2'd0) ? a :
+                     (b[1:0] == 2'd1) ? {shr_fill, a[31:1]} :
+                     (b[1:0] == 2'd2) ? {{2{shr_fill}}, a[31:2]} :
+                                        {{3{shr_fill}}, a[31:3]};
+wire [31:0] shr_s1 = (b[3:2] == 2'd0) ? shr_s0 :
+                     (b[3:2] == 2'd1) ? {{4{shr_fill}}, shr_s0[31:4]} :
+                     (b[3:2] == 2'd2) ? {{8{shr_fill}}, shr_s0[31:8]} :
+                                        {{12{shr_fill}}, shr_s0[31:12]};
+wire [31:0] shr_out = b[4] ? {{16{shr_fill}}, shr_s1[31:16]} : shr_s1;
 
 always @(*) begin
     case (ALU_ctrl)

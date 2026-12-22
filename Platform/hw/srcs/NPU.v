@@ -1356,7 +1356,6 @@ module NPU (
             v_active <= 1'b0;  v_cnt <= 2'd0;  vf_wr <= 6'd0;  vf_rd <= 6'd0;  vf_cnt <= 7'd0;  vf_ne_r <= 1'b0;
             v_nof <= 1'b0;  v_keep <= 1'b0;  v_n <= 17'd0;  v_ecnt <= 17'd0;  v_rem <= 17'd0;  v_kw <= 14'd0;  v_lr <= 8'd0;
             v_rem_ge4_r <= 1'b0;  v_rem_ge2_r <= 1'b0;  v_rem_eq4_r <= 1'b0;  v_rem_eq2_r <= 1'b0;  v_rem_eq1_r <= 1'b0;
-            v_rend_r <= 1'b0;  v_row_r <= 8'd0;  v_rnext_r <= 32'sd0;
             v_rlen <= 17'd0;  v_rcnt <= 17'd0;  v_row <= 9'd0;  v_racc <= 32'sd0;  vv12 <= 1'b0;  vd12 <= 1'b0;  vq12 <= 1'b0;
             vv1 <= 1'b0; vv2 <= 1'b0; vv3 <= 1'b0; vv4 <= 1'b0; vv5 <= 1'b0;
             vv6 <= 1'b0; vv7 <= 1'b0; vv8 <= 1'b0; vv9 <= 1'b0; vv10 <= 1'b0; vv11 <= 1'b0;  lnv <= 24'd0;  lnd <= 24'd0;  lnj <= 48'd0;

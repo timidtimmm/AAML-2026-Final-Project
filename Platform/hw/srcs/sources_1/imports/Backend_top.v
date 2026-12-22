@@ -386,10 +386,10 @@ wire [1:0] alu2_if_done1 = ALU_sel2        ? 2'd3 : fwd2_if_done1;
 wire [1:0] next_EX_alu_src1_sel = EX_done ? alu1_if_done1 : alu1_if_done0;
 wire [1:0] next_EX_alu_src2_sel = EX_done ? alu2_if_done1 : alu2_if_done0;
 
-(* max_fanout = 8, equivalent_register_removal = "no" *) reg [1:0] EX_fwd1_sel_r;
-(* max_fanout = 8, equivalent_register_removal = "no" *) reg [1:0] EX_fwd2_sel_r;
-(* max_fanout = 8, equivalent_register_removal = "no" *) reg [1:0] EX_alu_src1_sel_r;
-(* max_fanout = 8, equivalent_register_removal = "no" *) reg [1:0] EX_alu_src2_sel_r;
+(* max_fanout = 4, equivalent_register_removal = "no" *) reg [1:0] EX_fwd1_sel_r;
+(* max_fanout = 4, equivalent_register_removal = "no" *) reg [1:0] EX_fwd2_sel_r;
+(* max_fanout = 4, equivalent_register_removal = "no" *) reg [1:0] EX_alu_src1_sel_r;
+(* max_fanout = 4, equivalent_register_removal = "no" *) reg [1:0] EX_alu_src2_sel_r;
 always @(posedge clk or negedge rst_n_ex) begin
     if (!rst_n_ex) begin
         EX_fwd1_sel_r     <= 2'd1;

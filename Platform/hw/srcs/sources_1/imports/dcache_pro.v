@@ -331,15 +331,15 @@ module dcache_pro(
         endcase
     end
 
-    // Flatten ns_is_idle_direct to a single 4-to-1 LUT6 selected by {match1, match0}.
+    // Flatten ns_is_idle_direct so late match1/match0 enter only the final LUT6.
     wire idle_stay_base = ~cmo_any & ~comp_mode;
     wire idle_stay_hit  = ~cmo_any & comp_mode;
     wire idle_wb_pre    = ~clean_all_i & wb_empty & writeback_i & ~flush_i;
     wire ni_stay        = ~cs_is_idle & non_idle_to_idle;
-    wire ns_idle_m00    = ni_stay | (cs_is_idle & (idle_stay_base | idle_wb_pre));
-    wire ns_idle_m01    = ni_stay | (cs_is_idle & (idle_stay_base | idle_stay_hit | (idle_wb_pre & ~dty_0)));
-    wire ns_idle_m10    = ni_stay | (cs_is_idle & (idle_stay_base | idle_stay_hit | (idle_wb_pre & ~dty_1)));
-    wire ns_idle_m11    = ni_stay | (cs_is_idle & (idle_stay_base | idle_stay_hit | (idle_wb_pre & ~dty_0 & ~dty_1)));
+    (* keep = "true" *) wire ns_idle_m00 = ni_stay | (cs_is_idle & (idle_stay_base | idle_wb_pre));
+    (* keep = "true" *) wire ns_idle_m01 = ni_stay | (cs_is_idle & (idle_stay_base | idle_stay_hit | (idle_wb_pre & ~dty_0)));
+    (* keep = "true" *) wire ns_idle_m10 = ni_stay | (cs_is_idle & (idle_stay_base | idle_stay_hit | (idle_wb_pre & ~dty_1)));
+    (* keep = "true" *) wire ns_idle_m11 = ni_stay | (cs_is_idle & (idle_stay_base | idle_stay_hit | (idle_wb_pre & ~dty_0 & ~dty_1)));
     wire ns_is_idle_direct =
         match1 ? (match0 ? ns_idle_m11 : ns_idle_m10)
                : (match0 ? ns_idle_m01 : ns_idle_m00);
