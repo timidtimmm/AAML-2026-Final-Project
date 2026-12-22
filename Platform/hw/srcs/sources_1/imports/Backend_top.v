@@ -133,8 +133,7 @@ wire mem_writeback_valid;
 // Branches/jumps and fence.i are always 1-cycle in EX and resolve on EX_start,
 // so do not qualify them with EX_done (which includes NPU_done).
 wire        control_resolved = EX_start && (EX_is_br_out || EX_is_j_out);
-wire        EX_is_jalr = EX_is_j_out &&
-                         ((EX_inst_out & `INST_JALR_MASK) == `INST_JALR);
+wire        EX_is_jalr;
 wire        control_taken = EX_is_j_out || (EX_is_br_out && br_taken);
 wire [31:0] control_target = {EX_mem_addr_out[31:2], 2'b00};
 wire [31:0] control_next_pc = control_taken ? control_target : EX_pc_p4_out;
@@ -345,6 +344,13 @@ Register m_Register(
 PipelineRegister #(.WIDTH(1)) m_EX_pred_taken (
     .clk(clk), .rst_n(rst_n), .clear(EX_clear), .en(EX_en),
     .data_i(ID_pred_taken_out), .data_o(EX_pred_taken_out)
+);
+
+// Pre-decode EX_is_jalr on the ID->EX edge to cut 2 LUT levels off redirect_valid_o.
+wire id_is_jalr = is_j && ((ID_inst_out & `INST_JALR_MASK) == `INST_JALR);
+PipelineRegister #(.WIDTH(1)) m_EX_is_jalr (
+    .clk(clk), .rst_n(rst_n_ex), .clear(EX_clear), .en(EX_en),
+    .data_i(id_is_jalr), .data_o(EX_is_jalr)
 );
 
 // Dedicated WB rd copy for ForwardUnit to avoid sharing m_Register's 66-fanout net.
