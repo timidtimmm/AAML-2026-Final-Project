@@ -144,11 +144,9 @@ inline bool SoftmaxInt8Fast(const SoftmaxParams& params,
     if (ok) {
       const int8_t* in_ptr = pin ? pin : input_data;
       const int in_total = pin ? in_pad4_total : total;
-      if (!pin || !NPU_AXI_WB) clean_range(in_ptr, (size_t)in_total);
+      clean_range(in_ptr, (size_t)in_total);
       xmem_invalidate();
-      const uintptr_t load_addr = (!pin || !NPU_AXI_WB)
-                                      ? after_mem_idle(in_ptr, (uintptr_t)in_ptr)
-                                      : mem_idle_barrier(reinterpret_cast<uintptr_t>(in_ptr));
+      const uintptr_t load_addr = after_mem_idle(in_ptr, (uintptr_t)in_ptr);
       op(NPU_LOAD_X, load_addr,
          (uintptr_t)((in_total + 3) / 4) | (NPU_VEC_STREAM ? 0x40000000u : 0u));
       op(NPU_SMX, NPU_SMX_START_A | (pin ? (1u << 24) : 0u) | (uint32_t)depth,
@@ -183,12 +181,10 @@ inline bool SoftmaxInt8Fast(const SoftmaxParams& params,
           // P for the next P.V BATCH_MATMUL, rows padded to Kp bytes (see
           // bert_plan.h NPU_PV_PAD); sm_pad4 pads each row to a 4-byte multiple.
           const int Kp = (depth + 7) & ~7;
-          if (NPU_AXI_WB && (((depth + 3) & ~3) == Kp) && (((uintptr_t)pp & 3) == 0)) {
-            inval_for_wb(pp, (size_t)outer_size * Kp);
-            wb_setup(reinterpret_cast<void*>(mem_idle_barrier(reinterpret_cast<uintptr_t>(pp))),
-                     0, static_cast<uint32_t>((size_t)outer_size * (Kp / 4)), 1);
+          if ((((depth + 3) & ~3) == Kp) && (((uintptr_t)pp & 3) == 0)) {
             op(NPU_SMX, NPU_SMX_START_B | 1u, 0);
-            op(NPU_VEC, 2, 0);   // drain SMX + AXI WB
+            fifo_to_words(reinterpret_cast<uint32_t*>(pp), outer_size * (Kp / 4));
+            op(NPU_VEC, 2, 0);   // STOP
           } else {
             op(NPU_SMX, NPU_SMX_START_B, 0);
             const int full = depth / 4, rem = depth % 4;
@@ -228,14 +224,6 @@ inline bool SoftmaxInt8Fast(const SoftmaxParams& params,
           for (int i = 0; i < outer_size; ++i)   // host check: the real P too
             memcpy(output_data + i * depth, pp + i * Kp, depth);
 #endif
-          return true;
-        }
-        if (NPU_AXI_WB && (((uintptr_t)output_data & 3) == 0) && ((total & 3) == 0)) {
-          inval_for_wb(output_data, (size_t)total);
-          wb_setup(reinterpret_cast<void*>(mem_idle_barrier(reinterpret_cast<uintptr_t>(output_data))),
-                   0, static_cast<uint32_t>(total / 4), 1);
-          op(NPU_SMX, NPU_SMX_START_B, 0);
-          op(NPU_VEC, 2, 0);
           return true;
         }
         op(NPU_SMX, NPU_SMX_START_B, 0);

@@ -69,14 +69,6 @@ struct WriteSlave {
   int bwait = 0;   // cycles left before the write response (SIM_WLAT)
 };
 
-struct NpuAw {
-  uint32_t addr;
-  int left;
-};
-struct NpuPendB {
-  uint64_t due;
-};
-
 int main(int argc, char** argv) {
   if (argc < 2) {
     fprintf(stderr, "usage: %s main.bin [max_cycles] [keys]\n", argv[0]);
@@ -141,8 +133,6 @@ int main(int argc, char** argv) {
   std::deque<PendAr> nq;
   const size_t npu_ost = getenv("SIM_NPU_OST") ? atoi(getenv("SIM_NPU_OST")) : 4;
   WriteSlave dw{8};
-  std::deque<NpuAw> n_awq;
-  std::deque<NpuPendB> n_bq;
   bool lw_b = false, lr_v = false;
   uint32_t lr_data = 0;
   std::deque<char> rx;
@@ -188,10 +178,10 @@ int main(int argc, char** argv) {
     t->n_rvalid = nr.busy && nr.wait == 0 && !ng;
     if (t->n_rvalid) memcpy(&t->n_rdata, mem(nr.addr), 4);
     t->n_rlast = nr.left == 1;
-    // NPU write (supports up to 4 pipelined outstanding bursts)
-    t->n_awready = ((n_awq.size() + n_bq.size()) < 4) && !gap();
-    t->n_wready = !n_awq.empty() && !gap();
-    t->n_bvalid = !n_bq.empty() && n_bq.front().due <= cyc;
+    // NPU write disabled: NPU must remain strictly read-only on AXI.
+    t->n_awready = 0;
+    t->n_wready = 0;
+    t->n_bvalid = 0;
     // AXI-lite
     t->m_awready = t->m_wready = 0;
     t->m_bvalid = lw_b;
@@ -279,29 +269,12 @@ int main(int argc, char** argv) {
         if (pw.strb >> b & 1) p[b] = pw.data[b];
       dq.pop_front();
     }
-    if (n_aw) n_awq.push_back({n_awaddr, n_awlen + 1});
-    if (n_w) {
-      if (n_awq.empty()) {
-        fprintf(stderr, "\n[sim] ERROR: NPU AXI W without AW at cycle %llu\n", (unsigned long long)cyc);
-        break;
-      }
-      NpuAw& cur = n_awq.front();
-      uint8_t* np = mem(cur.addr);
-      for (int b = 0; b < 4; ++b)
-        if (n_wstrb >> b & 1) np[b] = (uint8_t)(n_wdata >> (8 * b));
-      cur.addr += 4;
-      cur.left--;
-      if (n_wlast != (cur.left == 0)) {
-        fprintf(stderr, "\n[sim] ERROR: NPU AXI WLAST mismatch (wlast=%d left=%d) at cycle %llu\n",
-                n_wlast, cur.left, (unsigned long long)cyc);
-        break;
-      }
-      if (n_wlast) {
-        n_awq.pop_front();
-        n_bq.push_back({cyc + 1 + (uint64_t)wlat});
-      }
+    if (t->n_awvalid || t->n_wvalid) {
+      fprintf(stderr, "\n[sim] ERROR: NPU AXI write attempted at cycle %llu (aw=%d w=%d)\n",
+              (unsigned long long)cyc, (int)t->n_awvalid, (int)t->n_wvalid);
+      delete t;
+      return 1;
     }
-    if (n_b && !n_bq.empty()) n_bq.pop_front();
 
     if (l_w) {
       if (m_awaddr == 0x40005004u && tx_fifo < 16) {

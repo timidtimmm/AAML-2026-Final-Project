@@ -411,14 +411,16 @@ module tb_npu;
                         end
                         npu_op(6, 32'h2006, qlut_on, r);
                         for (l = 0; l < 24; l = l + 1) qcs_exp[l] = 0;
-                        wr_ok = 1;
-                        npu_op(6, 32'hA000, oa + tt * 24, r);           // addr
-                        npu_op(6, 32'hA001, N, r);                      // stride
-                        npu_op(6, 32'hA002, (lanes2 + 3) / 4, r);       // row_words
-                        npu_op(6, 32'hA003, M, r);                      // rows
-                        npu_op(5, M | (bk << 9), (lanes2 + 3) / 4, r);  // QSTART
-                        npu_op(7, 2, 0, r);                             // STOP (waits for QSTART + WB)
-                        wr_ok = 0;
+                        npu_op(5, M | (bk << 9), (lanes2 + 3) / 4, r);  // QSTART (CPU FIFO)
+                        for (m = 0; m < M; m = m + 1)
+                            for (g = 0; g < 6; g = g + 1)
+                                if (4 * g < lanes2) begin
+                                    npu_op(7, 1, 0, r);
+                                    for (j = 0; j < 4; j = j + 1)
+                                        if (4 * g + j < lanes2)
+                                            mem[oa + m * N + tt * 24 + 4 * g + j] = r[j*8 +: 8];
+                                end
+                        npu_op(7, 2, 0, r);                             // STOP
                         for (m = 0; m < M; m = m + 1)
                             for (j = 0; j < lanes2; j = j + 1) begin
                                 qv_exp = ref_q(sumc[j][m] + chanv[j]);
@@ -515,18 +517,11 @@ module tb_npu;
                 npu_op(1, aa, (Pa + 3) / 4, r);                 // A → X_mem
                 npu_op(1, bb, ((Pb + 3) / 4) | 32'h80000000, r);  // B → B_mem
                 nw = (n + 3) / 4;
-                vwb = (n % 4 == 0) && (vt % 2 == 1);
+                vwb = 0;
                 ob = 163840;
                 npu_op(6, 32'h5006, 0, r);
                 npu_op(6, 32'h5007, n, r);
-                if (vwb) begin
-                    mem[ob + n] = 8'h5a;  mem[ob + n + 1] = 8'h5a;  mem[ob + n + 2] = 8'h5a;  mem[ob + n + 3] = 8'h5a;
-                    wr_ok = 1;
-                    npu_op(6, 32'hA000, ob, r);  npu_op(6, 32'hA001, 0, r);
-                    npu_op(6, 32'hA002, nw, r);  npu_op(6, 32'hA003, 1, r);
-                end
                 npu_op(7, 0, 0, r);                             // START
-                if (vwb) begin npu_op(7, 2, 0, r); wr_ok = 0; end   // STOP (waits for VEC + WB)
                 for (e = 0; e < n; e = e + 1) begin
                     if (vwb) r[(e%4)*8 +: 8] = mem[ob + e];
                     else if (e % 4 == 0) begin
@@ -683,18 +678,9 @@ module tb_npu;
                 npu_op(6, 32'h5005, 0, r);  npu_op(6, 32'h5006, 0, r);  npu_op(6, 32'h5007, n, r);
                 npu_op(1, bb, (n / 4) | 32'h80000000, r);
                 npu_op(1, aa, (C / 4) | 32'h40000000, r);
-                if (lt % 2 == 1) begin
-                    wr_ok = 1;
-                    npu_op(6, 32'hA000, 163840, r);
-                    npu_op(6, 32'hA001, 0, r);
-                    npu_op(6, 32'hA002, n / 4, r);
-                    npu_op(6, 32'hA003, 1, r);
-                end
                 npu_op(7, 0, 0, r);
-                if (lt % 2 == 1) begin npu_op(7, 2, 0, r); wr_ok = 0; end
                 for (e = 0; e < n; e = e + 1) begin
-                    if (lt % 2 == 1) r[(e%4)*8 +: 8] = mem[163840 + e];
-                    else if (e % 4 == 0) begin
+                    if (e % 4 == 0) begin
                         npu_op(7, 1, 0, r);
                     end
                     c = e % C;  rr = e / C;
@@ -793,12 +779,15 @@ module tb_npu;
                     rkp = (st >= 10) ? ((L + 3) & ~3) : 0;
                     sw_words = (st >= 10) ? (R * (rkp / 4)) : (n / 4);
                     mem[133120 + sw_words * 4] = 8'h5a;
-                    wr_ok = 1;
-                    npu_op(6, 32'hA000, 133120, r);  npu_op(6, 32'hA001, 0, r);
-                    npu_op(6, 32'hA002, sw_words, r);  npu_op(6, 32'hA003, 1, r);
-                    npu_op(0, (st >= 10) ? 32'h40000001 : 32'h40000000, 0, r);   // START_B
+                    npu_op(0, (st >= 10) ? 32'h40000001 : 32'h40000000, 0, r);   // START_B (CPU FIFO)
+                    for (col = 0; col < sw_words; col = col + 1) begin
+                        npu_op(7, 1, 0, r);
+                        mem[133120 + col * 4 + 0] = r[7:0];
+                        mem[133120 + col * 4 + 1] = r[15:8];
+                        mem[133120 + col * 4 + 2] = r[23:16];
+                        mem[133120 + col * 4 + 3] = r[31:24];
+                    end
                     npu_op(7, 2, 0, r);                                          // STOP
-                    wr_ok = 0;
                     if (st >= 10) begin
                         for (rr = 0; rr < R; rr = rr + 1) begin
                             for (c = 0; c < rkp; c = c + 1) begin

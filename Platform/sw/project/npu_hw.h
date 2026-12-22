@@ -40,9 +40,6 @@
 #ifndef NPU_VEC_ROWSUM      // VEC also sums each output row; the next op's MEAN uses it (needs READ_RSUM)
 #define NPU_VEC_ROWSUM 1
 #endif
-#ifndef NPU_AXI_WB          // NPU writes GEMM/VEC/LN/SMX outputs directly to DDR via AXI4 bursts
-#define NPU_AXI_WB 1
-#endif
 
 namespace npu_hw {
 
@@ -147,56 +144,6 @@ inline uintptr_t after_mem_idle(const volatile void* p, uintptr_t v) {
   return v;
 }
 
-inline void cbo_flush_line(const volatile void* addr) {
-#if defined(__riscv)
-  register uintptr_t a0 asm("a0") = (uintptr_t)addr;
-  __asm__ volatile(".balign 4\n\t.word 0x0025200F"
-                   : "+r"(a0)
-                   :
-                   : "memory");
-#else
-  (void)addr;
-#endif
-}
-
-// Prepare [p, p + bytes) for direct NPU AXI writeback: flush partial boundary
-// cache lines so unrelated neighbors are preserved, and invalidate fully covered
-// interior lines without writing back stale data.
-inline void inval_for_wb(void* p, size_t bytes) {
-  if (bytes == 0) return;
-  const uintptr_t start = reinterpret_cast<uintptr_t>(p);
-  const uintptr_t end = start + bytes;
-  const uintptr_t first = start & ~(kLine - 1);
-  const uintptr_t last = (end - 1) & ~(kLine - 1);
-  if (first == last) {
-    if (start == first && bytes == kLine) {
-      cbo_invalidate(reinterpret_cast<const volatile void*>(first));
-    } else {
-      cbo_flush_line(reinterpret_cast<const volatile void*>(first));
-    }
-    return;
-  }
-  uintptr_t a = first;
-  if (start != first) {
-    cbo_flush_line(reinterpret_cast<const volatile void*>(a));
-    a += kLine;
-  }
-  const bool tail_partial = (end & (kLine - 1)) != 0;
-  const uintptr_t end_inval = tail_partial ? last : (last + kLine);
-  for (; a + 4 * kLine <= end_inval; a += 4 * kLine) {
-    cbo_invalidate(reinterpret_cast<const volatile void*>(a));
-    cbo_invalidate(reinterpret_cast<const volatile void*>(a + kLine));
-    cbo_invalidate(reinterpret_cast<const volatile void*>(a + 2 * kLine));
-    cbo_invalidate(reinterpret_cast<const volatile void*>(a + 3 * kLine));
-  }
-  for (; a < end_inval; a += kLine) {
-    cbo_invalidate(reinterpret_cast<const volatile void*>(a));
-  }
-  if (tail_partial) {
-    cbo_flush_line(reinterpret_cast<const volatile void*>(last));
-  }
-}
-
 // Tracks the resident X_mem slice so back-to-back GEMMs sharing X (e.g. Q -> K)
 // can skip clean_range + NPU_LOAD_X.
 struct XmemCache {
@@ -209,24 +156,6 @@ inline XmemCache& xmem_cache() {
   return c;
 }
 inline void xmem_invalidate() { xmem_cache().valid = false; }
-
-// Wait for preceding CBOs/stores to drain without reading (and reallocating)
-// the invalidated output buffer.
-inline uintptr_t mem_idle_barrier(uintptr_t v) {
-#if defined(__riscv)
-  volatile uint32_t dummy = 0;
-  uint32_t t = dummy;
-  __asm__ volatile("and %0, %0, zero\n\tor %1, %1, %0" : "+r"(t), "+r"(v));
-#endif
-  return v;
-}
-
-inline void wb_setup(void* addr, uint32_t stride_bytes, uint32_t row_words, uint32_t rows) {
-  op(NPU_SET, 0xA000, reinterpret_cast<uintptr_t>(addr));
-  op(NPU_SET, 0xA001, stride_bytes);
-  op(NPU_SET, 0xA002, row_words);
-  op(NPU_SET, 0xA003, rows);
-}
 
 }  // namespace npu_hw
 

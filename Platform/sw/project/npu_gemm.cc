@@ -97,14 +97,7 @@ GemmColSums& gemm_colsums() {
 }
 
 namespace {
-// x ^ 0x80 per byte, split into the even / odd byte lanes
 bool g_padded;   // npu_gemm_s8_padded: rows already Kp bytes, padding zero
-
-inline void colsum_add(uint32_t w, uint32_t& e, uint32_t& o) {
-  const uint32_t u = w ^ 0x80808080u;
-  e += u & 0x00ff00ffu;
-  o += (u >> 8) & 0x00ff00ffu;
-}
 }  // namespace
 
 static bool npu_gemm_impl(const int8_t* W, int N, const int8_t* X, int M, int K,
@@ -208,9 +201,6 @@ static bool npu_gemm_impl(const int8_t* W, int N, const int8_t* X, int M, int K,
   };
   const int32_t kxw = K * w_off * x_off;
   const uint32_t ones = (x_off != 0) ? 1u : 0u;   // need sum_k W[n][k]
-  const bool use_wb = NPU_AXI_WB && (fused_chain || (N % 4 == 0)) && (ors % 4 == 0) &&
-                      (ohs % 4 == 0) && (fused_chain || (oD % 4 == 0)) &&
-                      (((uintptr_t)obase & 3) == 0);
   if (x_ok && (w_off == 0) && (M <= m_step) && w_const) {
     const size_t obytes = fused ? ((size_t)(N / oD - 1) * ohs + (size_t)M * oD)
                                 : ((size_t)(M - 1) * ors + N);
@@ -303,25 +293,6 @@ static bool npu_gemm_impl(const int8_t* W, int N, const int8_t* X, int M, int K,
     load_w(0);
     run(0);
 #endif
-    if (m0 == 0 && use_wb) {
-      if (!fused && !fused_bmm) {
-        npu_hw::inval_for_wb(obase, (size_t)M * ors);
-      } else if (fused) {
-        for (int h = 0; h < N / oD; ++h)
-          npu_hw::inval_for_wb(obase + (size_t)h * ohs, (size_t)M * oD);
-      } else if ((((uintptr_t)obase & 31) == 0) && ((ors & 31) == 0) && ((N & 31) == 0)) {
-        const size_t n_lines = (size_t)N / 32;
-        uint8_t* row_p = reinterpret_cast<uint8_t*>(obase);
-        for (int m = 0; m < M; ++m, row_p += ors) {
-          for (size_t l = 0; l < n_lines; ++l)
-            cbo_invalidate(row_p + l * 32);
-        }
-      } else {
-        for (int m = 0; m < M; ++m)
-          npu_hw::inval_for_wb(obase + (size_t)m * ors, (size_t)N);
-      }
-      (void)npu(NPU_SET, 0xA001, npu_hw::mem_idle_barrier((uintptr_t)ors));
-    }
     for (int t = 0; t < tiles; ++t) {
       const int n0 = tile_n0[t];
       const int nl = tile_nl[t];
@@ -341,47 +312,27 @@ static bool npu_gemm_impl(const int8_t* W, int N, const int8_t* X, int M, int K,
         npu(NPU_SET, (uint32_t)l, (uint32_t)c);
       }
 
-      // the NPU requantizes row by row into its FIFO; stream to DDR via AXI4 WB
-      // when aligned, else read 4 int8 per instruction over CPU FIFO.
+      // the NPU requantizes row by row into its FIFO; read 4 int8 per instruction.
       const int groups = (nl + 3) >> 2;
-      if (use_wb) {
-        npu_hw::wb_setup(obase + (size_t)m0 * ors + tile_off[t], (uint32_t)ors, (uint32_t)groups, (uint32_t)mc);
-        npu(NPU_READ_Q, (uintptr_t)mc | bank, (uintptr_t)groups);
-        npu(NPU_VEC, 2, 0);   // drain QSTART + AXI WB while RUN(t+1) / LOAD_W(t+2) run
-        if (cs) {
-          cs->direct = true;
-          for (int l = 0; l < nl; ++l)
-            cs->sum[n0 + l] += (int32_t)npu(NPU_READ_C, 1u << 10, (uintptr_t)l);
-        }
-        continue;
-      }
       npu(NPU_READ_Q, (uintptr_t)mc | bank, (uintptr_t)groups);   // QSTART
       if (cs) {   // G2: N is a multiple of 4 (nl is also a multiple of 4)
-        uint32_t ev[6] = {0}, od[6] = {0};
         const bool al = (((uintptr_t)(out + (size_t)m0 * N + n0)) & 3) == 0;
         for (int m = 0; m < mc; ++m) {
           int8_t* o = out + (size_t)(m0 + m) * N + n0;
           if (al) {
             uint32_t* q = reinterpret_cast<uint32_t*>(o);
-            for (int g = 0; g < groups; ++g) {
-              const uint32_t w = npu(NPU_VEC, 1, 0);
-              q[g] = w;
-              colsum_add(w, ev[g], od[g]);
-            }
+            for (int g = 0; g < groups; ++g) q[g] = npu(NPU_VEC, 1, 0);
           } else {
             for (int g = 0; g < groups; ++g) {
               const uint32_t w = npu(NPU_VEC, 1, 0);
               for (int j = 0; j < 4; ++j) o[4 * g + j] = (int8_t)(w >> (8 * j));
-              colsum_add(w, ev[g], od[g]);
             }
           }
         }
-        const int wi = n0 / 4;
-        for (int g = 0; g < groups; ++g) {
-          cs->ev[wi + g] += ev[g];
-          cs->od[wi + g] += od[g];
-        }
         npu(NPU_VEC, 2, 0);   // STOP
+        cs->direct = true;
+        for (int l = 0; l < nl; ++l)
+          cs->sum[n0 + l] += (int32_t)npu(NPU_READ_C, 1u << 10, (uintptr_t)l);
         continue;
       }
       for (int m = 0; m < mc; ++m) {
