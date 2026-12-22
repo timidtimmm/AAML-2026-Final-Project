@@ -634,11 +634,12 @@ module NPU (
     wire       v_push = (v_wdone && !v_nof) || q_push || s_push;
     // Single-cycle combinational handshake using dedicated 1-bit shadow regs for NPU_done timing.
     (* max_fanout = 4 *) reg npu_state_idle_r, npu_state_vpop_r, vf_ne_r;
-    wire       fast_vread = npu_state_idle_r && NPU_start && (funct3_i[2:0] == F3_VEC) && funct7_i[0] && vf_ne_r;
-    wire       fast_vpop  = npu_state_vpop_r && vf_ne_r;
-    wire       fast_set   = npu_state_idle_r && NPU_start && (funct3_i[2:0] == F3_SET) && funct7_i[0];
-    assign     NPU_done   = npu_done_r || fast_vread || fast_vpop || fast_set;
-    assign     NPU_out    = (fast_vread || fast_vpop) ? vfifo[vf_rd] : npu_out_r;
+    wire       fast_vread      = npu_state_idle_r && NPU_start && (funct3_i[2:0] == F3_VEC) && funct7_i[0] && vf_ne_r;
+    (* dont_touch = "yes" *) wire fast_vread_done = npu_state_idle_r && NPU_start && (funct3_i[2:0] == F3_VEC) && funct7_i[0] && vf_ne_r;
+    wire       fast_vpop       = npu_state_vpop_r && vf_ne_r;
+    wire       fast_set        = npu_state_idle_r && NPU_start && (funct3_i[2:0] == F3_SET) && funct7_i[0];
+    assign     NPU_done        = npu_done_r || fast_vread_done || fast_vpop || fast_set;
+    assign     NPU_out         = (fast_vread || fast_vpop) ? vfifo[vf_rd] : npu_out_r;
 
     // VEC READ pop (decoupled from cmd_ok since READ always has cmd_ok == 1)
     wire       v_rd_now = (state == S_IDLE) && (NPU_start || cmd_pend) && (cf3 == F3_VEC) && (funct7_i[0] || (rs1_i[1:0] == 2'd1));

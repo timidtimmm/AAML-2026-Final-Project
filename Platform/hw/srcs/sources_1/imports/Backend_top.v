@@ -96,6 +96,8 @@ wire [4:0]  MEM_rd;
 
 wire ID_reads_pending_load;
 wire mem_pending_now_or_soon, buffer_valid, buffer_pending_now_or_soon;
+wire mem_busy;
+wire mem_writeback_valid;
 
 // A RAS-predicted jalr (see RAS.v) only needs the real EX-verified flush
 // when the prediction was actually wrong. A non-predicted jal/jalr
@@ -346,19 +348,33 @@ PipelineRegister #(.WIDTH(1)) m_EX_pred_taken (
 // Dedicated WB rd copy for ForwardUnit to avoid sharing m_Register's 66-fanout net.
 (* DONT_TOUCH = "true" *) reg [4:0] WB_fwd_rd_r;
 
-// Pre-compute EX forwarding selects one cycle ahead to keep WB_Reg -> ForwardUnit
-// off the BranchUnit -> redirect_valid critical path.
-wire [4:0] next_EX_rs1        = EX_en ? decode_rs1 : EX_rs1_out;
-wire [4:0] next_EX_rs2        = EX_en ? decode_rs2 : EX_rs2_out;
-wire [4:0] next_MEM_rd        = MEM_en ? (MEM_clear ? 5'd0 : (buffer_valid ? pending_rd : EX_rd_out)) : MEM_rd;
-wire       next_MEM_reg_wr_en = MEM_en ? (MEM_clear ? 1'b0 : (buffer_valid ? pending_reg_wr_en : EX_live_reg_wr_en)) : MEM_reg_wr_en;
-wire [4:0] next_WB_rd         = wb_rd;
-wire       next_WB_reg_wr_en  = wb_reg_wr_en;
+// Pre-compute EX forwarding selects for EX_done=0 and EX_done=1 in parallel so
+// late EX_done (NPU_done) only drives the final 2-to-1 mux.
+wire       fwd_mem_hold    = mem_busy & ~mem_writeback_valid;
+wire       fwd_mem_en_0    = buffer_valid & ~fwd_mem_hold;
+wire [4:0] fwd_mem_rd_0    = fwd_mem_en_0 ? pending_rd        : MEM_rd;
+wire       fwd_mem_we_0    = fwd_mem_en_0 ? pending_reg_wr_en : MEM_reg_wr_en;
 
-wire [1:0] next_EX_fwd1_sel = (next_MEM_reg_wr_en && (next_MEM_rd == next_EX_rs1)) ? 2'd2 :
-                              (next_WB_reg_wr_en  && (next_WB_rd  == next_EX_rs1)) ? 2'd0 : 2'd1;
-wire [1:0] next_EX_fwd2_sel = (next_MEM_reg_wr_en && (next_MEM_rd == next_EX_rs2)) ? 2'd2 :
-                              (next_WB_reg_wr_en  && (next_WB_rd  == next_EX_rs2)) ? 2'd0 : 2'd1;
+wire       fwd_ex_has_res1 = EX_pc_valid_out & EX_is_impl_out;
+wire       fwd_mem_en_1    = ~fwd_mem_hold;
+wire       fwd_mem_clr_1   = buffer_valid ? 1'b0 : ~fwd_ex_has_res1;
+wire [4:0] fwd_mem_rd_1    = fwd_mem_en_1 ? (fwd_mem_clr_1 ? 5'd0 : (buffer_valid ? pending_rd        : EX_rd_out))         : MEM_rd;
+wire       fwd_mem_we_1    = fwd_mem_en_1 ? (fwd_mem_clr_1 ? 1'b0 : (buffer_valid ? pending_reg_wr_en : EX_live_reg_wr_en)) : MEM_reg_wr_en;
+
+wire [4:0] next_WB_rd        = wb_rd;
+wire       next_WB_reg_wr_en = wb_reg_wr_en;
+
+(* dont_touch = "yes" *) wire [1:0] fwd1_if_done0 = (fwd_mem_we_0 && (fwd_mem_rd_0 == EX_rs1_out)) ? 2'd2 :
+                                                    (next_WB_reg_wr_en && (next_WB_rd == EX_rs1_out)) ? 2'd0 : 2'd1;
+(* dont_touch = "yes" *) wire [1:0] fwd1_if_done1 = (fwd_mem_we_1 && (fwd_mem_rd_1 == decode_rs1)) ? 2'd2 :
+                                                    (next_WB_reg_wr_en && (next_WB_rd == decode_rs1)) ? 2'd0 : 2'd1;
+(* dont_touch = "yes" *) wire [1:0] fwd2_if_done0 = (fwd_mem_we_0 && (fwd_mem_rd_0 == EX_rs2_out)) ? 2'd2 :
+                                                    (next_WB_reg_wr_en && (next_WB_rd == EX_rs2_out)) ? 2'd0 : 2'd1;
+(* dont_touch = "yes" *) wire [1:0] fwd2_if_done1 = (fwd_mem_we_1 && (fwd_mem_rd_1 == decode_rs2)) ? 2'd2 :
+                                                    (next_WB_reg_wr_en && (next_WB_rd == decode_rs2)) ? 2'd0 : 2'd1;
+
+wire [1:0] next_EX_fwd1_sel = EX_done ? fwd1_if_done1 : fwd1_if_done0;
+wire [1:0] next_EX_fwd2_sel = EX_done ? fwd2_if_done1 : fwd2_if_done0;
 
 (* max_fanout = 8 *) reg [1:0] EX_fwd1_sel_r;
 (* max_fanout = 8 *) reg [1:0] EX_fwd2_sel_r;
@@ -625,14 +641,12 @@ wire        mem_dcache_req_rd, mem_dcache_req_wr;
 wire        mem_dcache_flush, mem_dcache_invalidate, mem_dcache_writeback, mem_dcache_clean_all;
 wire        mem_dcache_zero;
 wire [31:0] mem_writeback_value;
-wire        mem_writeback_valid;
 
 // MEM.v's own occupancy -- valid for however long a dispatched access is
 // still in flight, since EX itself no longer waits. Retirement info (rd/
 // is_impl/pc_valid/pc_p4) no longer needs a shadow copy of its own: it's read
 // straight off EX_MEM_Reg's own held output (MEM_rd/MEM_is_impl/...) instead,
 // since EX_MEM_Reg now stays frozen on that same info for the whole window.
-wire        mem_busy;
 
 // High while the in-flight access is a fast-path op confirmed to be a cache
 // hit -- lets PipelineCtrl.v admit a second mem op back-to-back instead of
