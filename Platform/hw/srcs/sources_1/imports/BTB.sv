@@ -40,12 +40,12 @@ localparam logic [1:0] WEAKLY_NOT_TAKEN   = 2'b01;
 localparam logic [1:0] WEAKLY_TAKEN       = 2'b10;
 localparam logic [1:0] STRONGLY_TAKEN     = 2'b11;
 
-logic                 valid_array  [0:ENTRY_NUM-1];
-logic                 is_jump_array[0:ENTRY_NUM-1];
-logic [TAG_WIDTH-1:0] tag_array    [0:ENTRY_NUM-1];
-logic [31:0]          target_array [0:ENTRY_NUM-1];
-logic [1:0]           counter_array[0:ENTRY_NUM-1];
-logic [1:0]           update_counter_d;
+logic                              valid_array  [0:ENTRY_NUM-1];
+logic                              is_jump_array[0:ENTRY_NUM-1];
+(* ram_style = "distributed" *) logic [TAG_WIDTH-1:0] tag_array    [0:ENTRY_NUM-1];
+(* ram_style = "distributed" *) logic [31:0]          target_array [0:ENTRY_NUM-1];
+logic [1:0]                        counter_array[0:ENTRY_NUM-1];
+logic [1:0]                        update_counter_d;
 
 wire [INDEX_WIDTH-1:0] lookup_index =
     lookup_pc_i[INDEX_WIDTH+1:2];
@@ -83,15 +83,39 @@ wire update_entry_matches = valid_array[update_index] &&
                             (tag_array[update_index] == update_tag) &&
                             !is_jump_array[update_index];
 
+wire [TAG_WIDTH-1:0] rd_lookup_tag = tag_array[lookup_index];
+logic                lookup_tag_eq;
+
+generate
+    if (TAG_WIDTH == 26) begin : g_tag26_eq
+        wire [8:0] btb_eq_g = {
+            (rd_lookup_tag[25:23] == lookup_tag[25:23]),
+            (rd_lookup_tag[22:20] == lookup_tag[22:20]),
+            (rd_lookup_tag[19:17] == lookup_tag[19:17]),
+            (rd_lookup_tag[16:14] == lookup_tag[16:14]),
+            (rd_lookup_tag[13:11] == lookup_tag[13:11]),
+            (rd_lookup_tag[10: 8] == lookup_tag[10: 8]),
+            (rd_lookup_tag[ 7: 5] == lookup_tag[ 7: 5]),
+            (rd_lookup_tag[ 4: 2] == lookup_tag[ 4: 2]),
+            (rd_lookup_tag[ 1: 0] == lookup_tag[ 1: 0])
+        };
+        wire btb_eq_lo = &btb_eq_g[4:0];
+        wire btb_eq_hi = &btb_eq_g[8:5];
+        assign lookup_tag_eq = btb_eq_lo & btb_eq_hi;
+    end else begin : g_tag_eq_generic
+        assign lookup_tag_eq = (rd_lookup_tag == lookup_tag);
+    end
+endgenerate
+
 always_comb begin
     lookup_hit_o    = valid_array[lookup_index] &&
-                      (tag_array[lookup_index] == lookup_tag) &&
+                      lookup_tag_eq &&
                       (lookup_pc_i[1:0] == 2'b00);
     lookup_is_jump_o = lookup_hit_o && is_jump_array[lookup_index];
     lookup_predict_taken_o = lookup_hit_o &&
                              (is_jump_array[lookup_index] ||
                               counter_array[lookup_index][1]);
-    lookup_target_o = lookup_hit_o ? target_array[lookup_index] : 32'b0;
+    lookup_target_o = target_array[lookup_index];
 end
 
 always_comb begin
