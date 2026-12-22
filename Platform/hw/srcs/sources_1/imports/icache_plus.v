@@ -131,7 +131,8 @@ module icache_plus(
         end
     end
     
-    fifo_block1bx256 f0(.clk(clk), .en(fifo_en), .index(cache_idx), .fifo(fifo));    
+    // fifo is only read in UPDATE (cs[2]) and written in RECOMP (cs[3]); mem_addr holds the line index there.
+    fifo_block1bx256 f0(.clk(clk), .en(fifo_en), .index(mem_addr[11:5]), .fifo(fifo));    
     way_32Bx256 w0(.clk(clk), .rst_n(rst_n), .invalidate(invalidate_i), .write(wr0), .wr_vld(wr_vld0), .tag_i(cache_tag), .index(cache_idx_w0_lo), .index_hi(cache_idx_w0_hi), .vld_index(cache_idx_v0), .data_index(cache_idx_d), .word_offset(cache_ofs[4:2]), .mem_data(mem_data), .vld_i(vld_i), .tag_o(tag_0), .cpu_inst_o(cpu_inst_0), .vld_o(vld_0));
     way_32Bx256 w1(.clk(clk), .rst_n(rst_n), .invalidate(invalidate_i), .write(wr1), .wr_vld(wr_vld1), .tag_i(cache_tag), .index(cache_idx_w1_lo), .index_hi(cache_idx_w1_hi), .vld_index(cache_idx_v1), .data_index(cache_idx_d), .word_offset(cache_ofs[4:2]), .mem_data(mem_data), .vld_i(vld_i), .tag_o(tag_1), .cpu_inst_o(cpu_inst_1), .vld_o(vld_1));
 endmodule

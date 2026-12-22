@@ -142,24 +142,8 @@ wire [31:0] control_next_pc = control_taken ? control_target : EX_pc_p4_out;
 // Conditional branches compare only the predicted and resolved directions.
 // Direct JAL targets are invariant, so a BTB hit needs no EX target compare.
 // JALR is excluded from the BTB and uses the separate RAS prediction.
-// Explicit 3-bit LUT6 equality replaces CARRY4 chain on EX_jalr_mispredicted.
-wire [9:0] jalr_eq_g = {
-    (EX_jalr_target_out[31:29] == EX_ras_predicted_pc_out[31:29]),
-    (EX_jalr_target_out[28:26] == EX_ras_predicted_pc_out[28:26]),
-    (EX_jalr_target_out[25:23] == EX_ras_predicted_pc_out[25:23]),
-    (EX_jalr_target_out[22:20] == EX_ras_predicted_pc_out[22:20]),
-    (EX_jalr_target_out[19:17] == EX_ras_predicted_pc_out[19:17]),
-    (EX_jalr_target_out[16:14] == EX_ras_predicted_pc_out[16:14]),
-    (EX_jalr_target_out[13:11] == EX_ras_predicted_pc_out[13:11]),
-    (EX_jalr_target_out[10: 8] == EX_ras_predicted_pc_out[10: 8]),
-    (EX_jalr_target_out[ 7: 5] == EX_ras_predicted_pc_out[ 7: 5]),
-    (EX_jalr_target_out[ 4: 2] == EX_ras_predicted_pc_out[ 4: 2])
-};
-wire jalr_eq_lo = &jalr_eq_g[4:0];
-wire jalr_eq_hi = &jalr_eq_g[9:5];
-wire jalr_target_match = jalr_eq_lo & jalr_eq_hi & ~(|EX_ras_predicted_pc_out[1:0]);
-wire EX_jalr_mispredicted = EX_ras_predicted_out &&
-    (!EX_jalr_target_valid_out || !jalr_target_match);
+// Target equality is pre-computed in ID and folded into EX_jalr_target_valid_out.
+wire EX_jalr_mispredicted = EX_ras_predicted_out && !EX_jalr_target_valid_out;
 wire EX_jalr_needs_flush = EX_is_jalr &&
     (!EX_ras_predicted_out || EX_jalr_mispredicted);
 wire fencei_flush = EX_start && EX_fetch_invalid_out;
@@ -523,7 +507,20 @@ wire id_rs1_hazard = (decode_rs1 != 5'd0) &
 // the dedicated link register output directly to avoid a 32-to-1 regfile mux
 // and 32-bit adder on the negedge-to-posedge half-cycle path.
 wire [31:0] id_jalr_target = decode_rs1[2] ? reg_x5_out : reg_x1_out;
-wire        id_jalr_target_valid = ~id_rs1_hazard & (ID_inst_out[31:20] == 12'd0);
+wire [9:0] id_jalr_eq_g = {
+    (id_jalr_target[31:29] == ras_predict_pc[31:29]),
+    (id_jalr_target[28:26] == ras_predict_pc[28:26]),
+    (id_jalr_target[25:23] == ras_predict_pc[25:23]),
+    (id_jalr_target[22:20] == ras_predict_pc[22:20]),
+    (id_jalr_target[19:17] == ras_predict_pc[19:17]),
+    (id_jalr_target[16:14] == ras_predict_pc[16:14]),
+    (id_jalr_target[13:11] == ras_predict_pc[13:11]),
+    (id_jalr_target[10: 8] == ras_predict_pc[10: 8]),
+    (id_jalr_target[ 7: 5] == ras_predict_pc[ 7: 5]),
+    (id_jalr_target[ 4: 2] == ras_predict_pc[ 4: 2])
+};
+wire        id_jalr_match = (&id_jalr_eq_g[4:0]) & (&id_jalr_eq_g[9:5]) & ~(|ras_predict_pc[1:0]);
+wire        id_jalr_target_valid = ~id_rs1_hazard & (ID_inst_out[31:20] == 12'd0) & id_jalr_match;
 
 // EX's own live-signal-derived reg_wr_en, shared by both the pending buffer
 // (below) and the direct/normal path -- ~EX_is_mem_op: a load/store/CBO/
