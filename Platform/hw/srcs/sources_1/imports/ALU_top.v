@@ -8,9 +8,12 @@ module ALU_top(
     output reg [31:0] out
 );
 
-// Single add/sub carry chain instead of computing (~b + 1) in a separate adder.
-wire        is_sub   = (ALU_ctrl == `ALU_SUB);
+// Share one 32-bit add/sub carry chain across ADD, SUB, SLT, and SLTU.
+wire        is_sub   = (ALU_ctrl == `ALU_SUB) || (ALU_ctrl == `ALU_LESS_THAN) || (ALU_ctrl == `ALU_LESS_THAN_SIGNED);
 wire [31:0] add_sub  = is_sub ? (a - b) : (a + b);
+wire        sign_diff = a[31] ^ b[31];
+wire        ltu_out   = sign_diff ? b[31] : add_sub[31];
+wire        lts_out   = sign_diff ? a[31] : add_sub[31];
 wire signed [31:0] a_signed = a;
 wire [31:0] sll_out  = a << b[4:0];
 wire [31:0] srl_out  = a >> b[4:0];
@@ -26,8 +29,8 @@ always @(*) begin
         `ALU_SHIFTL:           out = sll_out;
         `ALU_SHIFTR:           out = srl_out;
         `ALU_SHIFTR_ARITH:     out = sra_out;
-        `ALU_LESS_THAN:        out = {31'b0, a < b};
-        `ALU_LESS_THAN_SIGNED: out = {31'b0, $signed(a) < $signed(b)};
+        `ALU_LESS_THAN:        out = {31'b0, ltu_out};
+        `ALU_LESS_THAN_SIGNED: out = {31'b0, lts_out};
         default:               out = 32'b0;
     endcase
 end

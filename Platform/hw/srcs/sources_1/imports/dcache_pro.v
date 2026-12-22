@@ -123,10 +123,25 @@ module dcache_pro(
     // hit_miss & replacement policy //
     (* max_fanout = 8 *) reg data_o_sel;
 	wire vld_0,vld_1;
-    wire tag_eq0 = (tag_i == tag_0);
-    wire tag_eq1 = (tag_i == tag_1);
-    (* dont_touch = "yes" *) wire match1 = vld_1 & tag_eq1;
-    (* dont_touch = "yes" *) wire match0 = vld_0 & tag_eq0;
+    // Explicit 3-bit chunk LUT6 equality eliminates CARRY4 chains on the critical hit_o path.
+    (* dont_touch = "yes" *) wire [6:0] eq0_g = {
+        (tag_i[20:18] == tag_0[20:18]), (tag_i[17:15] == tag_0[17:15]),
+        (tag_i[14:12] == tag_0[14:12]), (tag_i[11: 9] == tag_0[11: 9]),
+        (tag_i[ 8: 6] == tag_0[ 8: 6]), (tag_i[ 5: 3] == tag_0[ 5: 3]),
+        (tag_i[ 2: 0] == tag_0[ 2: 0])
+    };
+    (* dont_touch = "yes" *) wire [6:0] eq1_g = {
+        (tag_i[20:18] == tag_1[20:18]), (tag_i[17:15] == tag_1[17:15]),
+        (tag_i[14:12] == tag_1[14:12]), (tag_i[11: 9] == tag_1[11: 9]),
+        (tag_i[ 8: 6] == tag_1[ 8: 6]), (tag_i[ 5: 3] == tag_1[ 5: 3]),
+        (tag_i[ 2: 0] == tag_1[ 2: 0])
+    };
+    (* dont_touch = "yes" *) wire eq0_lo = &eq0_g[3:0];
+    (* dont_touch = "yes" *) wire eq0_hi = vld_0 & (&eq0_g[6:4]);
+    (* dont_touch = "yes" *) wire eq1_lo = &eq1_g[3:0];
+    (* dont_touch = "yes" *) wire eq1_hi = vld_1 & (&eq1_g[6:4]);
+    (* dont_touch = "yes" *) wire match1 = eq1_lo & eq1_hi;
+    (* dont_touch = "yes" *) wire match0 = eq0_lo & eq0_hi;
 	wire match = match0 | match1;
 	wire comp_mode = cpu_req_rd | cpu_req_wr;
     wire hit =  comp_mode & match;
@@ -166,26 +181,35 @@ module dcache_pro(
 	localparam WB_MAX = 8;
 	reg  [3:0]  wb_cnt;
 	reg  [2:0]  wb_head, wb_tail;
+	reg  [7:0]  wb_valid;
 	reg  [26:0] wb_line [0:7];
 	wire        wb_ok   = (wb_cnt < WB_MAX);
 	wire        w_issue = wm_vld;             // wm_vld is only raised with wm_rdy
 	wire        w_done  = wm_complete;
 	wire [26:0] rd_line = {hold_tag_i, hold_idx_i};
-	// entry k is outstanding when its distance from the head is below the count
-	reg rd_hazard;
-	integer hz;
+	// Pre-registered hazard flag breaks the 8x27-bit compare out of FSM_onehot_cs/rm_vld.
+	wire [26:0] hz_tgt  = (cs == IDLE) ? {tag_i, idx_i} : rd_line;
+	reg         rd_hazard;
+	reg         hz_any;
+	integer     hz;
 	always @(*) begin
-		rd_hazard = 1'b0;
-		for (hz = 0; hz < 8; hz = hz + 1)
-			if ({1'b0, hz[2:0] - wb_head} < wb_cnt && wb_line[hz] == rd_line)
-				rd_hazard = 1'b1;
+		hz_any = 1'b0;
+		for (hz = 0; hz < 8; hz = hz + 1) begin : hz_chk
+			reg [26:0] ln;
+			reg        v;
+			ln = (w_issue && (wb_tail == hz[2:0])) ? mem_addr[31:5] : wb_line[hz];
+			v  = (wb_valid[hz] & ~(w_done && (wb_head == hz[2:0]))) | (w_issue && (wb_tail == hz[2:0]));
+			if (v && (ln == hz_tgt)) hz_any = 1'b1;
+		end
 	end
 	wire posted = WB_POST && !(hold_wb | hold_flush);   // a miss / cbo.zero victim
 	always@(posedge clk or negedge rst_n)begin
 		if(!rst_n)begin
-			wb_cnt  <= 0;
-			wb_head <= 0;
-			wb_tail <= 0;
+			wb_cnt    <= 0;
+			wb_head   <= 0;
+			wb_tail   <= 0;
+			wb_valid  <= 8'd0;
+			rd_hazard <= 1'b0;
 		end
 		else begin
 			if(w_issue)begin
@@ -194,7 +218,14 @@ module dcache_pro(
 			end
 			if(w_done)
 				wb_head <= wb_head + 1'b1;
-			wb_cnt <= wb_cnt + {3'b0, w_issue} - {3'b0, w_done};
+			case ({w_issue, w_done})
+				2'b10: wb_valid <= wb_valid | (8'd1 << wb_tail);
+				2'b01: wb_valid <= wb_valid & ~(8'd1 << wb_head);
+				2'b11: wb_valid <= (wb_valid & ~(8'd1 << wb_head)) | (8'd1 << wb_tail);
+				default: ;
+			endcase
+			wb_cnt    <= wb_cnt + {3'b0, w_issue} - {3'b0, w_done};
+			rd_hazard <= hz_any;
 		end
 	end
 

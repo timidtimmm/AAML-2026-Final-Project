@@ -151,7 +151,8 @@ wire admit_stall     = stall_no_hit | (mem_wait_hit & ~mem_confirmed_hit_i);
 // mem_busy_i: EX must NOT bubble merely because mem is busy any more, since
 // an admitted independent instruction has to be free to keep computing.
 (* dont_touch = "yes" *) wire ex_clear_pre = redirect_flush | mem_stall_other;
-assign EX_clear = ex_clear_pre | (mem_wait_hit & ~mem_confirmed_hit_i);
+(* max_fanout = 16 *) wire ex_clear_w = ex_clear_pre | (mem_wait_hit & ~mem_confirmed_hit_i);
+assign EX_clear = ex_clear_w;
 
 // RAS-only clear: a pessimistic (never-less-restrictive) version of EX_clear
 // that drops the ~mem_confirmed_hit_i qualifier. mem_confirmed_hit_i only
