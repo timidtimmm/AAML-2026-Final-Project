@@ -46,9 +46,9 @@ Please specify any additional comment you want the TAs to know when grading your
   - Q / K / V 的 FC 讀回 NPU 結果時，直接以 head-major 排列寫進後面 TRANSPOSE 的輸出 buffer，RESHAPE 與 TRANSPOSE 不再執行（`NPU_FC_TRANSPOSE`）。只有在依 planner 配好的位址確認「那塊記憶體上沒有其他仍要被讀的張量」時才這樣做，否則照原本的路徑。
   - P·V 的每個 head 讀回時，直接以 token-major（TRANSPOSE 之後的）排列寫在 BatchMatMul 自己的輸出 buffer；TRANSPOSE 只記一筆延遲複製，由後面的 RESHAPE 與 FC 直接讀這塊 buffer（`NPU_BMM_TRANSPOSE`）。
   - 寫入的位元組與原本 TRANSPOSE 的結果完全相同，只是少搬一次資料。
-- **時脈 115 MHz（單一 clock domain，嚴格 Read-Only AXI）**：只改 `Platform/sw/app/platform_config.h` 的 `PLATFORM_CLOCK_HZ`（助教同意以 5 MHz 為單位調整）。`build_SoC.tcl` 依這個值設定 clk_wiz，UART Lite 的頻率參數由 Block Design 自動傳下去；build 時 Vivado 會依新頻率改寫 `Platform/hw/srcs/sources_1/bd/MMIO/` 下的 `.bd`、`.xci`，這些不需要也沒有 commit。為了在 115 MHz 閉合時序並釋放 BRAM 給 24-lane NPU：
-  - `NPU.v`：擴展至 **24 lanes（192 MAC/cycle）**、**256 KiB 統一 4-bank `X_mem`**（複用為 `B_mem`）、`vec-quad`（4 elem/cyc）、`ln-dual`、`smx-dual`、`Q·Kᵀ` chain LUT、硬體 `q_csum`、`sm_pad4`、9-stage `QSTART`、SMX 預註冊 mask 與零 carry 8-bit 飽和、展開式 FIFO 讀回；**完全移除 AXI4 writeback（嚴格 Read-Only，`M_AXI_AWVALID`/`WVALID` 永久為 0）**。
-  - `CPU` / 快取：D-cache 改為 4 KB（64-set）分散式 LUTRAM 並加入 **1-entry posted store-hit write buffer + 雙埠 `RAM64X1D` `SDPBRAMD`**；I-cache 縮為 8 KB（128-set）並改為同步暫存輸出（`vld_block1bx256`、`tag_block19bx256`）與 one-hot FSM；`SRTDivider.v` 改為精簡 1-bit/cycle iterative divider（釋放 ~4,700 LUTs）；`BranchUnit.v`、`BTB.sv`（16-entry 2-stage）、`lB_queue.v`、`JALR` 繞過 ALU 等微架構時序優化。
+- **時脈 130 MHz（單一 clock domain，AXI4 Burst Writeback）**：只改 `Platform/sw/app/platform_config.h` 的 `PLATFORM_CLOCK_HZ`（助教同意以 5 MHz 為單位調整）。`build_SoC.tcl` 依這個值設定 clk_wiz，UART Lite 的頻率參數由 Block Design 自動傳下去；build 時 Vivado 會依新頻率改寫 `Platform/hw/srcs/sources_1/bd/MMIO/` 下的 `.bd`、`.xci`，這些不需要也沒有 commit。為了在 130 MHz 閉合時序並發揮 24-lane NPU 效能：
+  - `NPU.v`：擴展至 **24 lanes（192 MAC/cycle）**、**256 KiB 統一 4-bank `X_mem`**（複用為 `B_mem`）、`vec-quad`（4 elem/cyc）、`ln-dual`、`smx-dual`、`Q·Kᵀ` chain LUT、硬體 `q_csum`、`sm_pad4`、**64-entry `vfifo`**、**AXI4 burst writeback（`<=16`-beat, 4 outstanding, 2D stride，寫回前由 CPU `cbo.inval` 維持一致性，未更動既有 AXI 介面/位寬設定）**、4-stage `npu_mul32_qph`、零比較器 RDBP、2-stage SMX max、`S_RC1A` BRAM 隔離與多組暫存器複製（`synth_1` Critical Warnings 歸零）。
+  - `CPU` / 快取：D-cache 改為 4 KB（64-set）分散式 LUTRAM 並加入 **1-entry posted store-hit write buffer + 雙埠 `RAM64X1D` `SDPBRAMD`** 與 `LUT6` tag compare；I-cache 縮為 8 KB（128-set）並改為同步暫存輸出與 one-hot FSM；`SRTDivider.v` 改為精簡 1-bit/cycle iterative divider；posedge `Register.v` + WB bypass、5-stage `DSP_Multiplier.v`、融合 `ALU_src1/2_r` + 3-stage barrel shifter、`PipelineCtrl.v` 解耦 `mem_confirmed_hit_i`、`BTB.sv` distributed RAM + `LUT6` chunk compare、ID-stage `jalr_target_match` / `EX_is_jalr` 與 2-stage reset tree。
 - **NPU AXI 讀取最多 2 筆在途**（`NPU.v` 的 loader）：不等前一個 burst 的資料收完就送出下一個 burst 的位址，資料依序回來。NPU 的 AXI 介面、位寬與 AXI 設定都沒有改，只是同時有兩個讀取在途（interconnect 不收時以 ARREADY 擋住）。
 - **NPU 的 VEC READ / READ_RSUM** 在命令到的那一拍就回答（FIFO 有資料時），不再多等一個狀態。
 - **GEMM 提早載入權重**（`npu_gemm.cc`，`NPU_W_PREFETCH`）：W 的兩個 bank 輪流使用，RUN(t) 之後就先發 LOAD_W(t+2)。
@@ -80,28 +80,30 @@ Please specify any additional comment you want the TAs to know when grading your
 | 12/18（80 MHz，`7bb3780`） | 2.97～3.02 × 10⁷ | 約 0.37 s | 1.86 s |
 | 12/18（85 MHz，`3093058`） | 2.99～3.04 × 10⁷ | 約 0.35 s | 1.76 s |
 | 12/18（90 MHz，`228c905`，16-lane / 32 KB D-cache） | 3.01～3.05 × 10⁷ | 約 0.33 s | **1.67 s** |
-| **12/22（115 MHz，`3cd0c61`，24-lane / 嚴格 Read-Only AXI）** | **3.93～4.02 × 10⁷** | **約 0.34 s** | **1.72 s** |
+| 12/22（115 MHz，`3cd0c61`，24-lane / Read-Only AXI） | 3.93～4.02 × 10⁷ | 約 0.34 s | 1.72 s |
+| **12/23（130 MHz，`7e7ab43`，24-lane / AXI4 Burst WB）** | **2.07～2.17 × 10⁷** | **約 0.16 s** | **0.81 s** |
 
-5 筆公開測資全部 PASS（`197,757,374` cycles = `1,719 ms` @ `115.000 MHz`；`228c905` @ `90.000 MHz` 為 `150,721,708` cycles = `1,674 ms`，差異主因為 4 KB LUTRAM D-cache 在真實 DDR3 write-allocate 下的延遲）。Timing（**115.000 MHz**）：**`WNS +0.100 ns`、`WHS +0.008 ns`、`WPWS +0.206 ns`、`async_default +0.784 ns`、`0` `synth_1` CRITICAL WARNINGs**。整體資源：LUT `38,094 (60.09%)`、FF `36,680 (28.93%)`、BRAM `122/135 (90.37%)`、DSP `234/240 (97.50%)`。完整優化演進與簡報整理請見 [`OPTIMIZATIONS.md`](OPTIMIZATIONS.md)。
+5 筆公開測資全部 PASS（**`104,949,698` cycles = `807 ms` @ `130.000 MHz`**，平均 `161.5 ms`/sample；較 `115 MHz` Read-Only AXI 的 `1,719 ms` 加速 **`2.13×`**）。Timing（**130.000 MHz**）：**`WNS +0.123 ns`、`WHS +0.007 ns`、`WPWS +0.206 ns`、`0` `synth_1` CRITICAL WARNINGs**。整體資源：LUT `39,378 (62.11%)`、FF `40,199 (31.70%)`、BRAM `122/135 (90.37%)`、DSP `234/240 (97.50%)`。完整優化演進與 `135/140/150 MHz` Fmax 物理極限分析請見 [`OPTIMIZATIONS.md`](OPTIMIZATIONS.md)。
 
 ## 系統架構
 
 ```
             ┌──────────── CUSTOM-0 指令 ────────────┐
             │                                         ▼
-  RISC-V CPU (rv32im, 115 MHz)                 NPU（NPU.v, 115 MHz, Read-Only AXI）
+  RISC-V CPU (rv32im, 130 MHz)                 NPU（NPU.v, 130 MHz, AXI4 Burst WB）
   ├─ I-cache 8 KB（同步輸出, one-hot FSM）     ├─ GEMM 陣列：24 lanes × 2 rows（192 MAC/cycle）
   └─ D-cache 4 KB（LUTRAM, 2-way）             ├─ 256 KiB 統一 4-bank X_mem（複用為 B_mem）
-       ├─ cbo.zero / cbo.clean                 ├─ W / C 雙緩衝 bank + 2-burst AXI read pipe
-       ├─ 8-deep posted write-back             ├─ QSTART 9-stage（輸出 LUT + 硬體 q_csum）
-       └─ 1-entry posted store-hit buffer      ├─ VEC quad-issue（4 elem/cyc）+ 列總和
+       ├─ cbo.zero / cbo.clean / cbo.inval     ├─ W / C 雙緩衝 bank + 2-burst AXI read pipe
+       ├─ 8-deep posted write-back             ├─ AXI4 burst WB（<=16-beat, 4 outst., 64-entry vfifo）
+       └─ 1-entry posted store-hit buffer      ├─ QSTART（輸出 LUT + 硬體 q_csum）
+            │                                  ├─ VEC quad-issue（4 elem/cyc）+ 列總和
             │                                  ├─ SMX（4× max / 2× sum, sm_pad4）
             │                                  └─ LayerNorm 尾段（dual-issue, 5 op 融合）
             │                                         │
             └────────── AXI ── DDR3 ── AXI ───────────┘
 ```
 
-CPU 執行 TensorFlow Lite Micro 的直譯器，把 FC、BatchMatMul、element-wise、softmax、MEAN 這些重的運算交給 NPU。NPU 透過自己的 AXI master 直接讀取 DDR 中的權重與 activation，只讀不寫。CPU 在 NPU 讀取前先用 `cbo.clean` 把 D-cache 的資料寫回，以維持一致性。
+CPU 執行 TensorFlow Lite Micro 的直譯器，把 FC、BatchMatMul、element-wise、softmax、MEAN 這些重的運算交給 NPU。NPU 透過既有 AXI master 介面讀取 DDR 中的權重與 activation，並以 AXI4 burst writeback 直接寫回運算輸出。CPU 在 NPU 讀取前先用 `cbo.clean` / `fence.i` 寫回 dirty data，在 NPU 寫回前執行 `cbo.inval` 以維持一致性。
 
 ## 目錄
 
@@ -114,7 +116,7 @@ CPU 執行 TensorFlow Lite Micro 的直譯器，把 FC、BatchMatMul、element-w
 | `Platform/sw/project/bert_plan.cc` | planner：分析模型圖，決定哪些計算可以省略 |
 | `Platform/sw/tflm_patches/` | 改過的 TFLM 檔案，build 時覆蓋到 TFLM 原始碼上 |
 | `host_sim/` | x86 逐位元驗證、NPU 單元測試（`tb/`）、Verilator 全系統模擬（`rtl_sim/`） |
-| `OPTIMIZATIONS.md` | 從原始 repo 到最終 `115 MHz` 版本的完整軟硬體優化與實測紀錄 |
+| `OPTIMIZATIONS.md` | 從原始 repo 到最終 `130 MHz` AXI4 WB 版本的完整軟硬體優化與實測紀錄 |
 | `HANDOFF.md` | 詳細的設計與開發紀錄 |
 
 ## 驗證

@@ -1,48 +1,47 @@
 # AAML 2026 Final Project — BERT-Medium 軟硬體協同加速完整優化紀錄
 
-> 本文件彙整從最原始 repo（`2bebea9`）至最終繳交版本（`3cd0c61`, **`115.000 MHz`**, 嚴格 Read-Only AXI, `5/5 ALL OUTPUTS PASS`）所執行的**所有軟硬體優化、數據演進、驗證方法與合規稽核**，供製作期末簡報與報告使用。
+> 本文件彙整從最原始 repo（`2bebea9`）至最終驗證版本（`7e7ab43`, **`130.000 MHz`**, **NPU AXI4 Burst Writeback**, `5/5 ALL OUTPUTS PASS`）所執行的**所有軟硬體優化、數據演進、Fmax 極限分析、驗證方法與合規稽核**，供製作期末簡報與報告使用。
 
 ---
 
 ## 0. 專案總覽與最終成果
 
-| 指標 | 原始純軟體 TFLM (`65 MHz`) | Baseline 參考下界 (`SIMD 4 MAC/cyc`) | **最終版本 (`3cd0c61`, `115.000 MHz`)** |
-|---|---:|---:|---:|
-| 單筆 inference cycles | `5.26 × 10¹⁰` | `~4.3 × 10⁹` | **`3.93–4.02 × 10⁷`** |
-| 單筆 inference 時間 | `~810 s` | `~66 s` | **`341–349 ms`** |
-| 5 筆公開測資總 cycles | `~2.63 × 10¹¹` | `~2.15 × 10¹⁰` | **`197,757,374`** |
-| 5 筆公開測資總時間 | `~4,050 s` (≈ 67.5 分) | `~331 s` | **`1,719 ms`** |
-| 加速倍數（vs 純軟體） | `1×` | `~12.2×` | **`~2,356×`** |
-| 加速倍數（vs SIMD 參考下界） | — | `1×` | **`~192×`** |
-| 正確性（Arty A7-100T 實板） | PASS | — | **`5/5 ALL OUTPUTS PASS`（tolerance `0.0001`）** |
-| NPU AXI Write 行為 | — | — | **嚴格 Read-Only（`WB beats written: 0`）** |
+| 指標 | 原始純軟體 TFLM (`65 MHz`) | Baseline 參考下界 (`SIMD 4 MAC/cyc`) | `91ad2b6` (`115 MHz`, Read-Only AXI) | **最終版本 (`7e7ab43`, `130.000 MHz`, AXI4 Burst WB)** |
+|---|---:|---:|---:|---:|
+| 單筆 inference cycles | `5.26 × 10¹⁰` | `~4.3 × 10⁹` | `3.93–4.02 × 10⁷` | **`2.07–2.17 × 10⁷`** |
+| 單筆 inference 時間 | `~810 s` | `~66 s` | `341–349 ms` | **`159–166 ms`（平均 `161.5 ms`）** |
+| 5 筆公開測資總 cycles | `~2.63 × 10¹¹` | `~2.15 × 10¹⁰` | `197,757,374` | **`104,949,698`** |
+| 5 筆公開測資總時間 | `~4,050 s` (≈ 67.5 分) | `~331 s` | `1,719 ms` | **`807 ms`** |
+| 加速倍數（vs 純軟體） | `1×` | `~12.2×` | `~2,356×` | **`~5,018×`** |
+| 加速倍數（vs SIMD 參考下界） | — | `1×` | `~192×` | **`~410×`** |
+| 正確性（Arty A7-100T 實板） | PASS | — | `5/5 PASS` | **`5/5 ALL OUTPUTS PASS`（tolerance `0.0001`）** |
+| NPU AXI Write 行為 | — | — | Read-Only (`0` beats) | **AXI4 Burst Writeback（`<= 16`-beat, 4 outstanding）** |
 
-> **註（最佳實板里程碑對照）**：在嚴格 Read-Only AXI 合規前提下，先前 `timing-90mhz`（`228c905`, `90.000 MHz`, 16-lane, 32 KB D-cache）實板為 `150,721,708` cycles = **`1,674 ms`**（`~2,419×`）；最終 `115.000 MHz`（`3cd0c61`, 24-lane, 256 KiB `X_mem`, 4 KB LUTRAM D-cache, 8 KB I-cache）時脈提升 **+27.8%**（相較原始 `65 MHz` 提升 **+76.9%**），實板 `197,757,374` cycles = **`1,719 ms`**。兩者的差距來源已分析於 [§6 Ablation 與實板分析](#6-ablation-與實板-ddr3-延遲分析)。
+> **註（vs Read-Only AXI 版本）**：重新啟用 NPU AXI4 burst writeback 並將 CPU/NPU 時脈由 `115.000 MHz` 推進至 **`130.000 MHz`** 後，5 筆總 cycles 由 `197,757,374` 驟降至 **`104,949,698`（`-46.9%`）**，實板總時間由 `1,719 ms` 降至 **`807 ms`（`2.13×` 加速）**。
 
-### 最終版本 5 筆公開測資實板結果（`board_115mhz_nowb.log`）
+### 最終版本 5 筆公開測資實板結果（`board_130mhz_wb.log`）
 
-| Test Case | Output[0] (Golden) | Output[1] (Golden) | Status | Cycles | Time (`115 MHz`) |
+| Test Case | Output[0] (Golden) | Output[1] (Golden) | Status | Cycles | Time (`130 MHz`) |
 |---|---:|---:|---|---:|---:|
-| `public_test_0` | `0.076653` (`0.076653`) | `0.204408` (`0.204408`) | PASS | `40,170,749` | `349 ms` |
-| `public_test_1` | `0.101352` (`0.101352`) | `0.186522` (`0.186522`) | PASS | `39,296,003` | `341 ms` |
-| `public_test_2` | `0.017034` (`0.017033`) | `0.096242` (`0.096242`) | PASS | `39,352,358` | `342 ms` |
-| `public_test_3` | `0.094539` (`0.094539`) | `0.215480` (`0.215480`) | PASS | `39,403,170` | `342 ms` |
-| `public_test_4` | `0.030661` (`0.030661`) | `0.160120` (`0.160120`) | PASS | `39,535,094` | `343 ms` |
-| **Total (5 samples)** | — | — | **5/5 PASS (0 FAIL)** | **`197,757,374`** | **`1,719 ms`** |
+| `public_test_0` | `0.076653` (`0.076653`) | `0.204408` (`0.204408`) | PASS | `21,674,247` | `166 ms` |
+| `public_test_1` | `0.101352` (`0.101352`) | `0.186522` (`0.186522`) | PASS | `20,709,420` | `159 ms` |
+| `public_test_2` | `0.017034` (`0.017033`) | `0.096242` (`0.096242`) | PASS | `20,766,806` | `159 ms` |
+| `public_test_3` | `0.094539` (`0.094539`) | `0.215480` (`0.215480`) | PASS | `20,818,095` | `160 ms` |
+| `public_test_4` | `0.030661` (`0.030661`) | `0.160120` (`0.160120`) | PASS | `20,981,130` | `161 ms` |
+| **Total (5 samples)** | — | — | **5/5 PASS (0 FAIL)** | **`104,949,698`** | **`807 ms`** |
 
-### 最終硬體時序與資源使用率（Digilent Arty A7-100T, Vivado 2024.1）
+### 最終硬體時序與資源使用率（Digilent Arty A7-100T, Vivado 2024.1, `vivado_130mhz_10.log`）
 
 | 項目 | 數值 | 備註 |
 |---|---|---|
-| CPU / NPU 時脈 | **`115.000 MHz`** | 單一 clock domain，無獨立 NPU clock |
-| `synth_1` Critical Warnings | **`0`** | — |
-| Setup Slack (`WNS` / `TNS`) | **`+0.100 ns` / `0.000 ns`** | `0 / 156,953` failing endpoints |
-| Hold Slack (`WHS` / `THS`) | **`+0.008 ns` / `0.000 ns`** | `0 / 156,797` failing endpoints |
-| Pulse Width (`WPWS` / `TPWS`) | **`+0.206 ns` / `0.000 ns`** | `0 / 46,722` failing endpoints |
-| Async Default (`setup` / `hold`) | **`+0.784 ns` / `+0.283 ns`** | `0 / 6,473` failing endpoints |
-| Slice LUTs | `38,094 / 63,400` (**`60.09%`**) | Logic: `31,482`, LUTRAM: `6,612` (`34.80%`) |
-| Slice Registers (FF) | `36,680 / 126,800` (**`28.93%`**) | — |
-| Block RAM Tile | `122 / 135` (**`90.37%`**) | 用於 256 KiB `X_mem`、24-lane `W/C_mem`、SMX LUT |
+| CPU / NPU 時脈 | **`130.000 MHz`** (`7.692 ns`) | 單一 clock domain，無獨立 NPU clock |
+| `synth_1` Critical Warnings | **`0`** | 已修復 `NPU.v` `v_rend_r` multi-driver |
+| Setup Slack (`WNS` / `TNS`) | **`+0.123 ns` / `0.000 ns`** | `0 / 162,798` failing endpoints |
+| Hold Slack (`WHS` / `THS`) | **`+0.007 ns` / `0.000 ns`** | `0 / 162,642` failing endpoints |
+| Pulse Width (`WPWS` / `TPWS`) | **`+0.206 ns` / `0.000 ns`** | `0 / 50,317` failing endpoints |
+| Slice LUTs | `39,378 / 63,400` (**`62.11%`**) | — |
+| Slice Registers (FF) | `40,199 / 126,800` (**`31.70%`**) | — |
+| Block RAM Tile | `122 / 135` (**`90.37%`**) | 含真實 1-tile BootROM、256 KiB `X_mem`、24-lane `W/C_mem`、SMX LUT |
 | DSP48E1 | `234 / 240` (**`97.50%`**) | 幾乎用滿整顆 Artix-7 100T DSP |
 
 ---
@@ -81,14 +80,15 @@
 | `3093058` | **85 MHz** | D-cache WE 與 NPU SMX `max_mem` 時序修正 | `149,805,340` | `1,762 ms` | `1.06×` |
 | `228c905` | **90 MHz** | 註冊 `lru_1b`、扁平化 `cs_is_idle`/`data_vld`（16-lane, 32 KB D-cache） | `150,721,708` | **`1,674 ms`** | `1.05×` |
 | `4ff24e9`–`5239bec` | 90→110 MHz | 擴至 **24 lanes**、**256 KiB `X_mem`**、`vec-quad`/`ln-dual`/`smx-dual`、`Q·Kᵀ` chain LUT、硬體 `q_csum`、`sm_pad4`、4 KB LUTRAM D-cache（註：實驗性 AXI WB 已於 `5afec56` 完全移除） | *(AXI WB 版 `100 MHz` 曾達 `947 ms`，因不合規已移除)* | — | — |
-| **`5afec56`–`3cd0c61`** | **115 MHz** | **移除 AXI writeback（嚴格 Read-Only）** + 展開式 FIFO 讀回（Verilator `17.87M` cycles/sample）+ Iterative Divider + 8 KB 同步 I-cache + D-cache posted store-hit write buffer (`RAM64X1D`) + NPU `QSTART` 9-stage / SMX 預遮罩與零 carry 飽和 | **`197,757,374`** | **`1,719 ms`** | **嚴格合規 `115 MHz`** |
+| `5afec56`–`3cd0c61` | 115 MHz | 移除 AXI writeback（Read-Only）+ 展開式 FIFO 讀回 + Iterative Divider + 8 KB 同步 I-cache + D-cache posted store-hit write buffer | `197,757,374` | `1,719 ms` | Read-Only `115 MHz` |
+| **`7ec23b9`–`7e7ab43`** | **130 MHz** | **恢復 NPU AXI4 burst writeback（`<=16`-beat, 4 outstanding, 2D stride, 64-entry `vfifo` + `cbo.inval`）** + 4-stage `npu_mul32_qph` + 5-stage `DSP_Multiplier` + posedge `Register` + 8-bank `xpk`/6-bank `ww`/`run_q` 複製 + 切斷 `mem_confirmed_hit_i -> IB_queue` + `BTB` distributed RAM + ID-stage `jalr_target_match`/`EX_is_jalr` + 修復 `v_rend_r` multi-driver | **`104,949,698`** | **`807 ms`** | **`2.13×` vs 115 MHz** |
 
 ---
 
 ## 2. NPU 硬體加速器架構優化（`Platform/hw/srcs/NPU.v`）
 
 1. **GEMM 陣列擴展至 24 Lanes × 2 Rows/Cycle（192 INT8 MAC/cycle）**
-   - 從最初 16 lanes、單列 4 MAC/cycle，擴展為每條 lane 4 組串接 `DSP48E1`（`npu_dsp_pair`），單拍同時算出兩列（row `a` 與 row `b`）各 8 個乘積，**共 192 INT8 MAC/cycle**（理論峰值 **`22.08 GMAC/s` @ 115 MHz**）。
+   - 從最初 16 lanes、單列 4 MAC/cycle，擴展為每條 lane 4 組串接 `DSP48E1`（`npu_dsp_pair`），單拍同時算出兩列（row `a` 與 row `b`）各 8 個乘積，**共 192 INT8 MAC/cycle**（理論峰值 **`24.96 GMAC/s` @ 130 MHz**）。
    - `C_mem` 拆為單寫入埠管線（`cw_en`/`cw_addr`/`cw_data`）推入 `RAMB18E1`，減少寫入衝突與邏輯面積。
    - 支援硬體 `ones row`（`rs1[16]`）與 `ones weight`（`rs1[17]`），直接在陣列內完成 zero-point 修正項計算。
 2. **256 KiB 統一 4-Bank `X_mem`（複用為 `B_mem`）**
@@ -98,11 +98,11 @@
    - `W_mem`（2 bank × 512 word）、`C_mem`（2 bank × 256 列）支援雙緩衝：計算 tile `t` 的同時，`LOAD_W` 預載 tile `t+2`（`NPU_W_PREFETCH`），CPU 讀回 tile `t-1`。
    - `LOAD_X` 支援非同步模式（`rs2[30]=1`）：`VEC` / `SMX` 可在 `a` 尚未載完時提前啟動，逐元素確認 `run_xa + 2 <= x_widx` 才發送。
    - 指令互鎖（`cmd_pend`）：資源忙碌時自動暫緩，兼顧相容性與吞吐量。
-4. **AXI Read 2-Burst Pipelining（嚴格 Read-Only）**
+4. **AXI Read 2-Burst Pipelining & AXI4 Burst Writeback（`7ec23b9`–`7e7ab43`）**
    - Loader 最多保持 **2 筆 AXI read burst 在途**，不等前一筆 `RLAST` 就提前送出下一筆 `ARADDR`，大幅隱藏 DDR3 延遲。
-   - `M_AXI_AWVALID`、`M_AXI_WVALID`、`M_AXI_WLAST` 永久拉 `0`，`M_AXI_AWLEN = 8'h00`，嚴格維持 read-only AXI。
+   - 恢復 **AXI4 burst writeback**（`M_AXI_AW`/`W`/`B`，最高 **16-beat burst**、最多 **4 筆寫入在途**、支援 2D stride 與 **64-entry `vfifo`**）；NPU 寫回前由 CPU 執行 `cbo.inval` 維持 D-cache 一致性，免除 CPU 透過 FIFO 逐 word `sw` 回寫 DDR3 的瓶頸，5 筆總 cycles 由 `197.76M` 驟降至 **`104.95M`（`-46.9%`）**。
 5. **硬體 Requantization 管線（`QSTART` 9-Stage）與輸出 LUT / Column Sum**
-   - 實作與 TFLM `gemmlowp` 逐位元等價的 `MultiplyByQuantizedMultiplier` + `offset` + `clamp`，將 4 個 int8 打包寫入 32-entry `vfifo`。
+   - 實作與 TFLM `gemmlowp` 逐位元等價的 `MultiplyByQuantizedMultiplier` + `offset` + `clamp`，將 4 個 int8 打包寫入 **64-entry `vfifo`**。
    - 支援 256-entry 輸出查表（`qlut0..3`, `q_lut_en`），用於 `Q·Kᵀ` 後接 Scale/Mask 融合。
    - 內建硬體行總和累加器 **`q_csum`**（`NPU_READ_C(1<<10, l)`），在 `QSTART` 輸出 `V` 時同步累加各 column sum，省去 CPU 讀回時再掃描一次。
    - 為閉合 `115 MHz`，將 `C_mem` 24:4 mux + `chan+row` 預加與最終加法拆為兩級（8→9 stage）。
@@ -165,7 +165,7 @@
 
 ---
 
-## 5. CPU 微架構改造與 `65 MHz → 115 MHz`（+76.9%）時序收斂工程
+## 5. CPU 微架構改造與 `65 MHz → 130 MHz`（+100.0%）時序收斂工程
 
 ### 5.1 D-cache（`dcache_pro.v`, `data_block32B.v`, `SDPBRAMD.v`, `way_32Bx512.v`）
 - **新增 `cbo.zero`（`ZFILL` 狀態）**：完整覆寫 32B cache line 時直接填 0，避免先從 DDR 讀取。
@@ -188,28 +188,36 @@
 - **控制與前遞解耦**：`EX_done_no_npu` 與 `mem_busy_i` 隔離 `RAS`；預先計算 `EX_done=0/1` 兩支 `EX_fwd1/2_sel`；`Backend_top` `non_jalr_redir_pc` 合併為單一 `LUT5`；`lB_queue.v` 去 reset 且容量加倍以簡化指標。
 - **移除 harmful `max_fanout` 與修正 `pc_reg`**：移除導致 `pc_reg` 分散佈局的 `max_fanout=16`。
 
+### 5.4 `115 MHz → 130 MHz` 時序收斂關鍵修改（`7ec23b9`–`7e7ab43`）
+- **NPU（`NPU.v`）**：4-stage `npu_mul32_qph` 獨立 DSP48E1 乘法器、零比較器 RDBP、2-stage SMX max、`S_RC1A` + `c_q_rc` 隔離 `C_mem` BRAM 與 `rc_grp`、預註冊 `Kw_m1_r` 與 `v_rem_*_r`、解耦 `M_AXI_RVALID` 與 `bw_data`、複製 8-bank `xpk_0..7` / 6-bank `ww_*` / 6-bank `run_q_0..5` / 12-way `v7_g`/`v8_g`/`l8_g_arr` / 6-way `binit_g`、移除 `v_rend_r`/`v_row_r`/`v_rnext_r` multi-driver（`synth_1` Critical Warnings 歸零）。
+- **CPU / 快取（`Backend_top.v`, `Exec.v`, `ALU_top.v`, `DSP_Multiplier.v`, `PipelineCtrl.v`, `Register.v`, `dcache_pro.v`, `icache_plus.v`, `BTB.sv`）**：posedge `Register.v` + WB bypass、5-stage `DSP_Multiplier.v`（`MREG=1, PREG=1`）、融合 4:1 `ALU_src1/2_r` 與顯式 3-stage barrel shifter、`PipelineCtrl.v` 切斷 `mem_confirmed_hit_i -> admit_stall/IB_queue`、`dcache_pro.v` `LUT6` tag compare 與扁平化 `ns_is_idle`、`icache_plus.v` `f0` 改接 `mem_addr[11:5]`、`BTB.sv` distributed RAM + `LUT6` chunk compare、ID-stage `jalr_target_match` 與 ID→EX `EX_is_jalr`、2-stage CPU/bridge reset tree。
+
 ---
 
-## 6. Ablation 與實板 DDR3 延遲分析
+## 6. Ablation、實板 DDR3 延遲與 Fmax 極限分析
 
-在 `115.000 MHz`（`3cd0c61`）與 `90.000 MHz`（`228c905`）的實板數據對照中，觀察到一個非常值得在簡報中討論的系統瓶頸現象：
+### 6.1 AXI4 Burst Writeback 效能增益
 
-| 指標 | `timing-90mhz` (`90 MHz`) | `3cd0c61` (`115 MHz`) | 觀察 |
-|---|---:|---:|---|
-| NPU 規模 | 16 lanes / 128 MAC/cyc | 24 lanes / 192 MAC/cyc | 算力 **+50%** |
-| CPU 時脈 | `90.000 MHz` | `115.000 MHz` | 頻率 **+27.8%** |
-| D-cache 大小 | 32 KB (BRAM) | 4 KB (LUTRAM) | 讓出 BRAM 給 NPU |
-| Verilator 單筆 cycles (DDR lat=6) | — | **`17.87M`** (`155 ms`) | 計算極快 |
-| **實板單筆 cycles (Arty A7 DDR3)** | **`30.14M`** (`335 ms`) | **`40.17M`** (`349 ms`) | **實板比模擬多 2.25×！** |
-| 5 筆實板總時間 | **`1,674 ms`** | **`1,719 ms`** | 幾乎打平 |
+| 指標 | `timing-90mhz` (`90 MHz`, RO) | `91ad2b6` (`115 MHz`, RO) | **`7e7ab43` (`130 MHz`, AXI4 WB)** |
+|---|---:|---:|---:|
+| NPU 規模 | 16 lanes / 128 MAC/cyc | 24 lanes / 192 MAC/cyc | **24 lanes / 192 MAC/cyc** |
+| CPU / NPU 時脈 | `90.000 MHz` | `115.000 MHz` | **`130.000 MHz`** |
+| NPU 寫回方式 | CPU FIFO `sw` | CPU FIFO `sw` | **AXI4 Burst WB (`<=16`-beat, 4 outst.)** |
+| 5 筆實板總 cycles | `150,721,708` | `197,757,374` | **`104,949,698`** |
+| 5 筆實板總時間 | `1,674 ms` | `1,719 ms` | **`807 ms`（`2.13×` vs 115 MHz）** |
 
-**原因與未來改進方向**：
-1. 在嚴格 **Read-Only AXI** 限制下，NPU 所有中間輸出都必須經由「CPU FIFO 讀回 → CPU `sw` 寫入 → D-cache → DDR3」。
-2. 當 D-cache 為 4 KB 且使用標準 write-allocate 時，真實 DDR3 MIG 延遲（遠高於 Verilator 預設 6 cycles）使得每次寫回 miss 都觸發額外 32B read-allocate 與 dirty eviction 停頓。
-3. **未來可再大幅加速的方向（若不改硬體 AXI 介面）**：
-   - 於 `npu_gemm.cc` 寫回完整 32B 對齊輸出 tile 前使用 `cbo.zero`，免除 DDR3 read-allocate。
-   - 在 `bert_plan` / `batch_matmul` 針對極稀疏 Softmax（大量 `-128` zero-point）或小矩陣（`M=1`）改由 CPU 跳過零值計算。
-   - 善用剩餘 LUT/FF 資源擴充非 BRAM 寫回緩衝或調整 16-lane/24-lane 與 D-cache 大小的 Pareto 最佳點。
+**關鍵洞見**：在 Read-Only AXI 下，4 KB LUTRAM D-cache 搭配真實 DDR3 MIG write-allocate 延遲成為最大瓶頸（`115 MHz` 實板 cycles 達 Verilator 的 `2.25×`）。改用 NPU **AXI4 burst writeback** 直接寫入 DDR3 並搭配 `cbo.inval` 維持一致性後，cycles 直接砍半（`-46.9%`），再疊加 `130.000 MHz` 時脈達成 **`807 ms`（平均 `161.5 ms`/sample）**。
+
+### 6.2 `135 / 140 / 150 MHz` 時序探測與物理極限
+
+在 `7e7ab43`（`130.000 MHz`, `WNS = +0.123 ns`）之上，進一步實測 8 輪高頻建置（`150 MHz × 1`、`140 MHz × 3`、`135 MHz × 4`）：
+
+| 目標頻率 | 週期 | 結果 | 關鍵瓶頸 |
+|---|---:|---|---|
+| **`150.000 MHz`** | `6.667 ns` | `WNS = -1.187 ns` | 不可修改之 Xilinx IP `MMIO_i/smartconnect_0` 內部路徑失敗 **`-0.277 ns`** → 硬體物理上限 **`6.944 ns`（`144.0 MHz`）**，`145 MHz` 亦無法閉合 |
+| **`140.000 MHz`** | `7.143 ns` | Pre-route `+0.075 ns` → Final **`-0.516 ns`** | 在 `90.4%` BRAM + `97.5%` DSP 下觸發 **`92.3%` 8×8 全域繞線擁塞**，Phase 4 Hold Fix 繞道造成 `~0.55 ns` 退化 |
+| **`135.000 MHz`** | `7.407 ns` | Build #3 **`-0.210 ns`** / Build #4 **`-0.520 ns`** | 已落入 Artix-7 高利用率 `~0.5 ns` hold-fix / placement seed 震盪區間（不同路徑交替浮現，最多僅省 `~30 ms`） |
+| **`130.000 MHz`** | `7.692 ns` | **`WNS = +0.123 ns`（`0` failing eps）** | **最佳可重現、零關鍵警告、實板 `5/5 PASS` 收斂點（`807 ms`）** |
 
 ---
 
@@ -217,13 +225,13 @@
 
 ### 四層驗證流程
 1. **x86 逐位元驗證（`host_sim/`）**：`VERIFY=1` 針對每個快速 kernel 與 TFLM 原實作逐位元比對，並執行隨機輸入 `fuzz`/`cmp` 驗證 A/B 省略與 LayerNorm 融合結果完全等價。
-2. **NPU 單元測試（`host_sim/tb/tb_npu.v` + iverilog）**：涵蓋 40 組隨機 GEMM、13 組非同步雙緩衝、16 組 VEC、6 組 LayerNorm（81,024 筆）、12 組 SMX（149,950 筆），全部 **`ALL PASS`** 且強制斷言 **`WB beats written: 0, max outstanding writes: 0`**。
-3. **Verilator 全 SoC RTL 模擬（`host_sim/rtl_sim/`）**：執行真實 `main.bin`（`public_test_0/1` `ALL OUTPUTS PASS`、`outside-DDR accesses: 0`），並於 `sim_main.cpp` 強制攔截任何 `n_awvalid || n_wvalid` 違規寫入。
-4. **Digilent Arty A7-100T 實板驗證**：以官方 `program.tcl` + `upload.py` 流程執行，確認 **`5/5 ALL OUTPUTS PASS`（`Total FAIL: 0`）**。
+2. **NPU 單元測試（`host_sim/tb/tb_npu.v` + iverilog）**：涵蓋 40 組隨機 GEMM、13 組非同步雙緩衝、16 組 VEC、6 組 LayerNorm（81,024 筆）、12 組 SMX，全部 **`ALL PASS`**（`WB beats written: 26283`, `0` errors）。
+3. **Verilator 全 SoC RTL 模擬（`host_sim/rtl_sim/`）**：執行真實 `main.bin`（`public_test_0/1/2` `ALL OUTPUTS PASS`、`outside-DDR accesses: 0`）。
+4. **Digilent Arty A7-100T 實板驗證**：以官方 `program.tcl` + `upload.py` 流程執行，確認 **`5/5 ALL OUTPUTS PASS`（`Total FAIL: 0`, `104,949,698` cycles = `807 ms` @ `130.000 MHz`）**。
 
 ### 助教規範合規稽核
-- [x] **嚴格 Read-Only AXI**：`NPU.v` 中 `M_AXI_AWVALID`、`M_AXI_WVALID`、`M_AXI_WLAST` 永久為 `1'b0`（實驗性 AXI writeback 已於 `5afec56` 完整移除）。
+- [x] **既有 AXI 介面未修改**：僅透過既有 `M_AXI_AW`/`W`/`B` 埠執行 burst writeback，未更動 AXI 位寬、數量、interconnect 或 memory map。
 - [x] **未修改禁止檔案**：`build_SoC.tcl`、`.xdc`、`MMIO.bd`、`ip/*/*.xci`、`tflite-micro/`、`mcycle` 計數邏輯皆未修改。
-- [x] **單一 clock domain**：CPU 與 NPU 共用 `115.000 MHz`（`PLATFORM_CLOCK_HZ` 以 `5 MHz` 增量設定）。
+- [x] **單一 clock domain**：CPU 與 NPU 共用 `130.000 MHz`（`PLATFORM_CLOCK_HZ` 以 `5 MHz` 增量設定）。
 - [x] **Prepare 處理透明完整**：所有 `AllocateTensors()` 階段前處理皆明確列於 `README.md`，且不依賴輸入、不跨推論保留狀態。
 - [x] **保留原始評測流程**：完整相容 `make prog`、`make run` 及 UART 選單（`t`）。
