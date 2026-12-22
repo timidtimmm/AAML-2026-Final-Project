@@ -110,6 +110,7 @@ module Exec(
     ,output wire [31:0] ALU_o
     // Branch
     ,output wire        br_taken_o
+    ,output wire        br_taken_pc_o
 
     // load/store address + mask + rotated store-data, computed here instead of lsu.v (Phase 1 roadmap)
     ,output wire [31:0] mem_addr_o
@@ -410,7 +411,8 @@ BranchUnit m_Branch(
     .reg_rd_data1(current_fwd_data1),
     .reg_rd_data2(current_fwd_data2),
 
-    .br_taken(br_taken_o)
+    .br_taken(br_taken_o),
+    .br_taken_pc(br_taken_pc_o)
 );
 assign Br_done = Br_start;
 

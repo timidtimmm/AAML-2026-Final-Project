@@ -66,7 +66,7 @@ module Backend_top (
 	output [31:0] funct7_o
 );
 
-wire EX_done, EX_done_no_npu, EX_pc_valid_out, EX_is_br_out, EX_is_j_out, br_taken, EX_fetch_invalid_out;
+wire EX_done, EX_done_no_npu, EX_pc_valid_out, EX_is_br_out, EX_is_j_out, br_taken, br_taken_pc, EX_fetch_invalid_out;
 wire [31:0] ALU_out, EX_pc_out, EX_pc_p4_out;
 wire        ID_pred_taken_out, EX_pred_taken_out;
 wire EX_ras_predicted_out;
@@ -190,7 +190,7 @@ wire        jalr_redirect_en  = control_resolved && EX_jalr_needs_flush;
 (* dont_touch = "yes" *) wire [31:0] redir_pc_if_br0 = flush_if_br0
     ? ((mispred_if_br0 && EX_is_j_out) ? br_jal_target : EX_pc_p4_out)
     : ras_predict_pc;
-(* dont_touch = "yes" *) wire [31:0] non_jalr_redir_pc = br_taken ? redir_pc_if_br1 : redir_pc_if_br0;
+(* dont_touch = "yes" *) wire [31:0] non_jalr_redir_pc = br_taken_pc ? redir_pc_if_br1 : redir_pc_if_br0;
 assign redirect_pc_o = jalr_redirect_en ? control_target : non_jalr_redir_pc;
 
 assign invalidate_o = fencei_flush;
@@ -398,7 +398,7 @@ Exec m_EX(
     .mem_ctrl_o       (EX_mem_ctrl_out), .is_j_o           (EX_is_j_out), .is_br_o          (EX_is_br_out),
     .ras_predicted_o  (EX_ras_predicted_out), .ras_predicted_pc_o (EX_ras_predicted_pc_out),
     .jalr_target_valid_o (EX_jalr_target_valid_out), .jalr_target_o (EX_jalr_target_out),
-    .br_taken_o       (br_taken), .ALU_ctrl_o       (EX_ALU_ctrl_out), .ALU_o            (ALU_out),
+    .br_taken_o       (br_taken), .br_taken_pc_o    (br_taken_pc), .ALU_ctrl_o       (EX_ALU_ctrl_out), .ALU_o            (ALU_out),
     .is_MUL_DIV_o     (EX_is_MUL_DIV_out), .MUL_DIV_ctrl_o   (EX_MUL_DIV_ctrl_out), .csr_rd_data_o    (csr_rd_data),
     .is_npu_o         (EX_is_npu_out), .bypass_sel_o     (EX_bypass_sel_out), .bypass_o         (bypass_out),
     .fetch_invalid_o  (EX_fetch_invalid_out),

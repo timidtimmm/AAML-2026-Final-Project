@@ -6,16 +6,19 @@ module BranchUnit (
     input signed [31:0] reg_rd_data1,
     input signed [31:0] reg_rd_data2,
 
-    output br_taken // inst br taken
+    output br_taken, // inst br taken
+    output br_taken_pc
 );
 // 0 beq, 1 bne, 2 blt, 3 bge, 4 bltu, 5 bgeu
 wire [31:0] u1 = reg_rd_data1;
 wire [31:0] u2 = reg_rd_data2;
-wire eq      = (u1 == u2);
-wire u_lt    = (u1 < u2);
-wire s_lt    = (u1[31] ^ u2[31]) ? u1[31] : u_lt;
-wire cmp_raw = (cmp_op[2:1] == 2'b00) ? eq : (cmp_op[2] ? u_lt : s_lt);
-
-assign br_taken = cmp_raw ^ cmp_op[0];
+wire        eq = (u1 == u2);
+wire [31:0] cmp_a = {u1[31] ^ ~cmp_op[2], u1[30:0]};
+wire [31:0] cmp_b = {u2[31] ^ ~cmp_op[2], u2[30:0]};
+wire        lt = (cmp_a < cmp_b);
+(* dont_touch = "yes" *) wire br_taken_ctrl = ((cmp_op[2:1] == 2'b00) ? eq : lt) ^ cmp_op[0];
+(* dont_touch = "yes" *) wire br_taken_pc_w = ((cmp_op[2:1] == 2'b00) ? eq : lt) ^ cmp_op[0];
+assign br_taken    = br_taken_ctrl;
+assign br_taken_pc = br_taken_pc_w;
 
 endmodule

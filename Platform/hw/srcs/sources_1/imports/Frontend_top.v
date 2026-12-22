@@ -51,7 +51,7 @@ wire        btb_lookup_is_jump;
 wire [31:0] btb_lookup_target;
 wire        prediction_taken = btb_lookup_predict_taken;
 
-BTB #(.ENTRY_NUM(32)) m_btb (
+BTB #(.ENTRY_NUM(16)) m_btb (
     .clk               (clk),
     .rst_n             (rst_n),
     .lookup_pc_i       (fetch_addr),
