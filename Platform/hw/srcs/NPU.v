@@ -243,6 +243,7 @@ module NPU (
     reg        onesw_r;       // W 當成全 1（算 X 每列的總和）
     reg [8:0]  run_m;         // 目前送的是第幾列
     reg [8:0]  run_q;         // 這列的第幾個 word
+    (* keep = "true", equivalent_register_removal = "no" *) reg [7:0] run_q_0, run_q_1, run_q_2;
     reg [15:0] run_xa;        // X_mem 位址（= m*Kw + q，照順序 +1）
     // RUN 自己一個狀態機：CPU 下完 RUN 就繼續（例如讀上一塊的結果），NPU 在背景算
     localparam RS_IDLE  = 2'd0;
@@ -263,6 +264,7 @@ module NPU (
     (* equivalent_register_removal = "no" *) reg [5:0] v7_g;
     reg        f1, f2, f3, f4, f5, f6, f7;
     reg        l1, l2, l3, l4, l5, l6, l7, l8, l9;
+    (* keep = "true", equivalent_register_removal = "no" *) reg l8_0, l8_1, l8_2;
     reg        oa1, oa2, ob1, ob2;
     reg        vb1, vb2, vb3, vb4, vb5, vb6, vb7, vb8, vb9;
     reg [8:0]  m1, m2, m3, m4, m5, m6, m7, m8, m9;
@@ -350,10 +352,10 @@ module NPU (
     wire [63:0] x_use  = oa2 ? 64'h0101010101010101 : {xh2, xl2};     // a 列
     wire [63:0] x_useb = ob2 ? 64'h0101010101010101 : (vb2 ? {xha2, xla2} : 64'd0);   // b 列
     // Pack two rows per k as 25-bit signed: xa * 2^16 + xb, replicated across four 6-lane banks.
-    (* equivalent_register_removal = "no" *) reg signed [24:0] xpk_0 [0:7];
-    (* equivalent_register_removal = "no" *) reg signed [24:0] xpk_1 [0:7];
-    (* equivalent_register_removal = "no" *) reg signed [24:0] xpk_2 [0:7];
-    (* equivalent_register_removal = "no" *) reg signed [24:0] xpk_3 [0:7];
+    (* keep = "true", equivalent_register_removal = "no" *) reg signed [24:0] xpk_0 [0:7];
+    (* keep = "true", equivalent_register_removal = "no" *) reg signed [24:0] xpk_1 [0:7];
+    (* keep = "true", equivalent_register_removal = "no" *) reg signed [24:0] xpk_2 [0:7];
+    (* keep = "true", equivalent_register_removal = "no" *) reg signed [24:0] xpk_3 [0:7];
     integer pk;
     always @(posedge clk)
         for (pk = 0; pk < 8; pk = pk + 1) begin
@@ -1209,11 +1211,14 @@ module NPU (
             wire [8:0]  w_row_g  = (g < 8) ? ww_row_0  : (g < 16) ? ww_row_1  : ww_row_2;
             wire [31:0] w_data_g = (g < 8) ? ww_data_0 : (g < 16) ? ww_data_1 : ww_data_2;
 
+            wire [7:0]  run_q_g  = (g < 8) ? run_q_0   : (g < 16) ? run_q_1   : run_q_2;
+            wire        l8_g     = (g < 8) ? l8_0      : (g < 16) ? l8_1      : l8_2;
+
             always @(posedge clk) begin
                 if (w_en_g && w_lane_g == g && !w_row_g[0]) W_lo[{w_wb_g, w_row_g[8:1]}] <= w_data_g;
                 if (w_en_g && w_lane_g == g &&  w_row_g[0]) W_hi[{w_wb_g, w_row_g[8:1]}] <= w_data_g;
-                wl1 <= W_lo[{run_wb, run_q[7:0]}];
-                wh1 <= W_hi[{run_wb, run_q[7:0]}];
+                wl1 <= W_lo[{run_wb, run_q_g}];
+                wh1 <= W_hi[{run_wb, run_q_g}];
                 wl2 <= wl1;
                 wh2 <= wh1;
 
@@ -1229,10 +1234,10 @@ module NPU (
 
                 // 第 9 拍：選 a 列（第 10 拍寫 C）；第 10 拍：選 b 列（第 11 拍寫 C）
                 // 兩列不會同時：dual 時 Kw_r ≥ 2，下一列最快 2 拍後才做完
-                if (v8 && l8) hold_b <= acc_b;
-                cw_en   <= (v8 && l8) || (v9 && l9 && vb9);
-                cw_addr <= (v8 && l8) ? {run_cb, m8[7:0]} : {run_cb, m9[7:1], 1'b1};
-                cw_data <= (v8 && l8) ? acc_a : hold_b;
+                if (v8 && l8_g) hold_b <= acc_b;
+                cw_en   <= (v8 && l8_g) || (v9 && l9 && vb9);
+                cw_addr <= (v8 && l8_g) ? {run_cb, m8[7:0]} : {run_cb, m9[7:1], 1'b1};
+                cw_data <= (v8 && l8_g) ? acc_a : hold_b;
                 if (cw_en) C_mem[cw_addr] <= cw_data;
 
                 // READ_C
@@ -1263,7 +1268,7 @@ module NPU (
         f5 <= f4;  l5 <= l4;  vb5 <= vb4;  m5 <= m4;
         f6 <= f5;  l6 <= l5;  vb6 <= vb5;  m6 <= m5;
         f7 <= f6;  l7 <= l6;  vb7 <= vb6;  m7 <= m6;
-                   l8 <= l7;  vb8 <= vb7;  m8 <= m7;
+                   l8 <= l7;  l8_0 <= l7;  l8_1 <= l7;  l8_2 <= l7;  vb8 <= vb7;  m8 <= m7;
                    l9 <= l8;  vb9 <= vb8;  m9 <= m8;
     end
 
@@ -1302,7 +1307,7 @@ module NPU (
             r_left <= 17'd0;  r_busy <= 1'b0;  ld_ost <= 2'd0;
             rs_state <= RS_IDLE;  run_pend <= 1'b0;  run_wb <= 1'b0;  run_cb <= 1'b0;
             rc_b <= 1'b0;  rc_csum <= 1'b0;  cmd_pend <= 1'b0;
-            M_r <= 9'd0;  ones_r <= 1'b0;  onesw_r <= 1'b0;  run_m <= 9'd0;  run_q <= 9'd0;  run_xa <= 16'd0;
+            M_r <= 9'd0;  ones_r <= 1'b0;  onesw_r <= 1'b0;  run_m <= 9'd0;  run_q <= 9'd0;  run_q_0 <= 8'd0;  run_q_1 <= 8'd0;  run_q_2 <= 8'd0;  run_xa <= 16'd0;
             v1 <= 1'b0; v2 <= 1'b0; v3 <= 1'b0; v4 <= 1'b0; v5 <= 1'b0;
             v6 <= 1'b0; v7 <= 1'b0; v7_g <= 6'd0; v8 <= 1'b0; v9 <= 1'b0;
             drain_cnt <= 4'd0;
@@ -1499,6 +1504,9 @@ module NPU (
                     run_pend <= 1'b0;
                     run_m    <= 9'd0;
                     run_q    <= 9'd0;
+                    run_q_0  <= 8'd0;
+                    run_q_1  <= 8'd0;
+                    run_q_2  <= 8'd0;
                     run_xa   <= 16'd0;
                     // b 列（第 m+1 列）從 A port 讀：位址 = a 列 + Kw（word）。RUN 時 loader 不寫 X，x_widx 空著
                     x_widx   <= {5'd0, Kw_r, 1'b0};
@@ -1507,6 +1515,9 @@ module NPU (
                 RS_RUN: begin
                     if (run_q == Kw_r - 1'b1) begin
                         run_q  <= 9'd0;
+                        run_q_0 <= 8'd0;
+                        run_q_1 <= 8'd0;
+                        run_q_2 <= 8'd0;
                         // 換下一列（dual：跳過 b 列，下一對）
                         run_xa <= run_xa + run_inc;
                         x_widx <= x_widx + run_inc;
@@ -1517,6 +1528,9 @@ module NPU (
                         end
                     end else begin
                         run_q  <= run_q + 1'b1;
+                        run_q_0 <= run_q[7:0] + 8'd1;
+                        run_q_1 <= run_q[7:0] + 8'd1;
+                        run_q_2 <= run_q[7:0] + 8'd1;
                         run_xa <= run_xa + 2'd2;   // 一拍一對 word（X_lo / X_hi 同一個位址）
                         x_widx <= x_widx + 2'd2;
                     end

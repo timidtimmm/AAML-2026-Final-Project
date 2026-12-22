@@ -44,18 +44,20 @@ module icache_plus(
     // Explicit one-hot encoding keeps flush_i to a single final LUT into cs.
     localparam [3:0] IDLE = 4'b0001, RM = 4'b0010, UPDATE = 4'b0100, RECOMP = 4'b1000;
     (* fsm_encoding = "none" *) reg [3:0] cs;
+    (* equivalent_register_removal = "no" *) reg cs0_w0_lo, cs0_w0_hi, cs0_w1_lo, cs0_w1_hi;
     wire idle_miss_nf = cs[0] & fetch_vld & sram_ready & ~hit & ~invalidate_i;
     wire start_rm     = idle_miss_nf & ~flush_i;
     wire idle_hit_ok  = cs[0] & fetch_vld & sram_ready & hit & ~invalidate_i & ~flush_i;
+    wire next_cs0     = (cs[0] & ~start_rm) | (cs[2] & rm_complete & ~rm_success) | cs[3];
 
     assign icache_rdy_o = cs[0] && (!fetch_vld || hit || invalidate_i);
 
     assign cache_tag = cs[0] ? tag_i : mem_addr[31:13];
-    (* dont_touch = "yes" *) wire [7:0] cache_idx_w0_lo = cs[0] ? idx_i : mem_addr[12:5];
-    (* dont_touch = "yes" *) wire [7:0] cache_idx_w0_hi = cs[0] ? idx_i : mem_addr[12:5];
-    (* dont_touch = "yes" *) wire [7:0] cache_idx_w1_lo = cs[0] ? idx_i : mem_addr[12:5];
-    (* dont_touch = "yes" *) wire [7:0] cache_idx_w1_hi = cs[0] ? idx_i : mem_addr[12:5];
-    (* dont_touch = "yes" *) wire [7:0] cache_idx_d     = cs[0] ? idx_i : mem_addr[12:5];
+    wire [7:0] cache_idx_w0_lo = cs0_w0_lo ? idx_i : mem_addr[12:5];
+    wire [7:0] cache_idx_w0_hi = cs0_w0_hi ? idx_i : mem_addr[12:5];
+    wire [7:0] cache_idx_w1_lo = cs0_w1_lo ? idx_i : mem_addr[12:5];
+    wire [7:0] cache_idx_w1_hi = cs0_w1_hi ? idx_i : mem_addr[12:5];
+    wire [7:0] cache_idx_d     = cs[0]     ? idx_i : mem_addr[12:5];
     assign cache_idx = cache_idx_d;
     assign cache_ofs = cs[0] ? ofs_i : mem_addr[4:0];
     
@@ -63,12 +65,17 @@ module icache_plus(
     
     always @(posedge clk or negedge rst_n) begin
         if(!rst_n) begin
-            cs <= IDLE; vld_out_inst <= 0; req_rm <= 0; fifo_en <= 0;
+            cs <= IDLE;
+            cs0_w0_lo <= 1'b1; cs0_w0_hi <= 1'b1;
+            cs0_w1_lo <= 1'b1; cs0_w1_hi <= 1'b1;
+            vld_out_inst <= 0; req_rm <= 0; fifo_en <= 0;
             {wr_vld1, wr_vld0} <= 2'b00; vld_i <= 0; i_exception <= 0;
             mem_addr <= 0; icache_vld_o <= 0; invld_s <= 0; flush_s <= 0;
             cpu_inst_o <= 32'h00000013; // NOP
         end else begin
-            cs[0] <= (cs[0] & ~start_rm) | (cs[2] & rm_complete & ~rm_success) | cs[3];
+            cs[0] <= next_cs0;
+            cs0_w0_lo <= next_cs0; cs0_w0_hi <= next_cs0;
+            cs0_w1_lo <= next_cs0; cs0_w1_hi <= next_cs0;
             cs[1] <= (cs[0] &  start_rm) | (cs[1] & ~rm_rdy);
             cs[2] <= (cs[1] &  rm_rdy)   | (cs[2] & ~rm_complete);
             cs[3] <= (cs[2] &  rm_complete & rm_success);

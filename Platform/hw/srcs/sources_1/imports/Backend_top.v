@@ -131,7 +131,7 @@ wire        control_resolved = EX_start && (EX_is_br_out || EX_is_j_out);
 wire        EX_is_jalr = EX_is_j_out &&
                          ((EX_inst_out & `INST_JALR_MASK) == `INST_JALR);
 wire        control_taken = EX_is_j_out || (EX_is_br_out && br_taken);
-wire [31:0] control_target = {ALU_out[31:2], 2'b00};
+wire [31:0] control_target = {EX_mem_addr_out[31:2], 2'b00};
 wire [31:0] control_next_pc = control_taken ? control_target : EX_pc_p4_out;
 
 // Conditional branches compare only the predicted and resolved directions.

@@ -316,13 +316,25 @@ static bool npu_gemm_impl(const int8_t* W, int N, const int8_t* X, int M, int K,
       const int groups = (nl + 3) >> 2;
       npu(NPU_READ_Q, (uintptr_t)mc | bank, (uintptr_t)groups);   // QSTART
       if (cs) {   // G2: N is a multiple of 4 (nl is also a multiple of 4)
-        const bool al = (((uintptr_t)(out + (size_t)m0 * N + n0)) & 3) == 0;
-        for (int m = 0; m < mc; ++m) {
-          int8_t* o = out + (size_t)(m0 + m) * N + n0;
-          if (al) {
+        const bool al = ((((uintptr_t)(out + (size_t)m0 * N + n0)) & 3) == 0) && ((N & 3) == 0);
+        int8_t* o = out + (size_t)m0 * N + n0;
+        if (al && groups == 6) {
+          for (int m = 0; m < mc; ++m, o += N) {
+            uint32_t* q = reinterpret_cast<uint32_t*>(o);
+            q[0] = npu(NPU_VEC, 1, 0);
+            q[1] = npu(NPU_VEC, 1, 0);
+            q[2] = npu(NPU_VEC, 1, 0);
+            q[3] = npu(NPU_VEC, 1, 0);
+            q[4] = npu(NPU_VEC, 1, 0);
+            q[5] = npu(NPU_VEC, 1, 0);
+          }
+        } else if (al) {
+          for (int m = 0; m < mc; ++m, o += N) {
             uint32_t* q = reinterpret_cast<uint32_t*>(o);
             for (int g = 0; g < groups; ++g) q[g] = npu(NPU_VEC, 1, 0);
-          } else {
+          }
+        } else {
+          for (int m = 0; m < mc; ++m, o += N) {
             for (int g = 0; g < groups; ++g) {
               const uint32_t w = npu(NPU_VEC, 1, 0);
               for (int j = 0; j < 4; ++j) o[4 * g + j] = (int8_t)(w >> (8 * j));
@@ -335,16 +347,34 @@ static bool npu_gemm_impl(const int8_t* W, int N, const int8_t* X, int M, int K,
           cs->sum[n0 + l] += (int32_t)npu(NPU_READ_C, 1u << 10, (uintptr_t)l);
         continue;
       }
-      for (int m = 0; m < mc; ++m) {
-        int8_t* o = at(m0 + m, n0);
-        for (int g = 0; g < groups; ++g) {
-          const uint32_t w = npu(NPU_VEC, 1, 0);
-          int8_t* q = o + 4 * g;
-          if (4 * g + 4 <= nl && ((uintptr_t)q & 3) == 0) {
-            *reinterpret_cast<uint32_t*>(q) = w;
-          } else {
-            const int cnt = nl - 4 * g < 4 ? nl - 4 * g : 4;
-            for (int j = 0; j < cnt; ++j) q[j] = (int8_t)(w >> (8 * j));
+      int8_t* o = obase + (size_t)m0 * ors + tile_off[t];
+      const bool al = (((uintptr_t)o & 3) == 0) && ((ors & 3) == 0);
+      if (al && nl == 24) {
+        for (int m = 0; m < mc; ++m, o += ors) {
+          uint32_t* q = reinterpret_cast<uint32_t*>(o);
+          q[0] = npu(NPU_VEC, 1, 0);
+          q[1] = npu(NPU_VEC, 1, 0);
+          q[2] = npu(NPU_VEC, 1, 0);
+          q[3] = npu(NPU_VEC, 1, 0);
+          q[4] = npu(NPU_VEC, 1, 0);
+          q[5] = npu(NPU_VEC, 1, 0);
+        }
+      } else if (al && ((nl & 3) == 0)) {
+        for (int m = 0; m < mc; ++m, o += ors) {
+          uint32_t* q = reinterpret_cast<uint32_t*>(o);
+          for (int g = 0; g < groups; ++g) q[g] = npu(NPU_VEC, 1, 0);
+        }
+      } else {
+        for (int m = 0; m < mc; ++m, o += ors) {
+          for (int g = 0; g < groups; ++g) {
+            const uint32_t w = npu(NPU_VEC, 1, 0);
+            int8_t* q = o + 4 * g;
+            if (4 * g + 4 <= nl && ((uintptr_t)q & 3) == 0) {
+              *reinterpret_cast<uint32_t*>(q) = w;
+            } else {
+              const int cnt = nl - 4 * g < 4 ? nl - 4 * g : 4;
+              for (int j = 0; j < cnt; ++j) q[j] = (int8_t)(w >> (8 * j));
+            }
           }
         }
       }
