@@ -7,6 +7,8 @@ module Exec(
     ,input clear
     ,input wire [1:0] EX_fwd1_sel_i
     ,input wire [1:0] EX_fwd2_sel_i
+    ,input wire [1:0] EX_alu_src1_sel_i
+    ,input wire [1:0] EX_alu_src2_sel_i
     
     ,input is_impl_i
     ,input pc_valid_i
@@ -106,6 +108,8 @@ module Exec(
     ,output wire        jalr_target_valid_o
     ,output wire [31:0] jalr_target_o
     // ALU
+    ,output wire        ALU_sel1_o
+    ,output wire        ALU_sel2_o
     ,output wire [3:0]  ALU_ctrl_o
     ,output wire [31:0] ALU_o
     // Branch
@@ -150,9 +154,6 @@ module Exec(
 );
 wire [31:0] reg_rd_data1_o;
 wire [31:0] reg_rd_data2_o;
-
-wire ALU_sel1_o;
-wire ALU_sel2_o;
 
 wire [2:0] cmp_op_o;
 wire [11:0] csr_addr_o;
@@ -210,31 +211,41 @@ PipelineRegister #(.WIDTH(2))  reg_bypass_sel (.clk(clk), .rst_n(rst_n), .clear(
 PipelineRegister #(.WIDTH(1))  reg_fetch_invalid (.clk(clk), .rst_n(rst_n), .clear(clear), .en(en),  .data_i(fetch_invalid_i), .data_o(fetch_invalid_o));
 
 
-// Forwarding selects are pre-registered in Backend_top.v.
+// Forwarding and ALU source selects are pre-registered in Backend_top.v.
 wire [1:0] EX_fwd1_sel = EX_fwd1_sel_i;
 wire [1:0] EX_fwd2_sel = EX_fwd2_sel_i;
 
-wire [31:0] current_fwd_data1;
-wire [31:0] current_fwd_data2;
-
-// Separate forwarding copies for ALU, Branch, and general consumers cut high-fanout route delay.
-(* dont_touch = "yes" *) reg [31:0] fwd1_r, fwd2_r;
-(* dont_touch = "yes" *) reg [31:0] alu_fwd1_r, alu_fwd2_r;
-(* dont_touch = "yes" *) reg [31:0] br_fwd1_r, br_fwd2_r;
+reg [31:0] current_fwd_data1;
+reg [31:0] current_fwd_data2;
 always @(*) begin
     case (EX_fwd1_sel)
-        2'd0:    begin fwd1_r = wb_data_i;      alu_fwd1_r = wb_data_i;      br_fwd1_r = wb_data_i;      end
-        2'd2:    begin fwd1_r = MEM_fwd_data_i; alu_fwd1_r = MEM_fwd_data_i; br_fwd1_r = MEM_fwd_data_i; end
-        default: begin fwd1_r = reg_rd_data1_o; alu_fwd1_r = reg_rd_data1_o; br_fwd1_r = reg_rd_data1_o; end
+        2'd0:    current_fwd_data1 = wb_data_i;
+        2'd2:    current_fwd_data1 = MEM_fwd_data_i;
+        default: current_fwd_data1 = reg_rd_data1_o;
     endcase
     case (EX_fwd2_sel)
-        2'd0:    begin fwd2_r = wb_data_i;      alu_fwd2_r = wb_data_i;      br_fwd2_r = wb_data_i;      end
-        2'd2:    begin fwd2_r = MEM_fwd_data_i; alu_fwd2_r = MEM_fwd_data_i; br_fwd2_r = MEM_fwd_data_i; end
-        default: begin fwd2_r = reg_rd_data2_o; alu_fwd2_r = reg_rd_data2_o; br_fwd2_r = reg_rd_data2_o; end
+        2'd0:    current_fwd_data2 = wb_data_i;
+        2'd2:    current_fwd_data2 = MEM_fwd_data_i;
+        default: current_fwd_data2 = reg_rd_data2_o;
     endcase
 end
-assign current_fwd_data1 = fwd1_r;
-assign current_fwd_data2 = fwd2_r;
+
+// Single-stage 4-to-1 ALU operand mux fusing forwarding with pc/imm select.
+reg [31:0] ALU_src1_r, ALU_src2_r;
+always @(*) begin
+    case (EX_alu_src1_sel_i)
+        2'd0:    ALU_src1_r = wb_data_i;
+        2'd2:    ALU_src1_r = MEM_fwd_data_i;
+        2'd3:    ALU_src1_r = pc_o;
+        default: ALU_src1_r = reg_rd_data1_o;
+    endcase
+    case (EX_alu_src2_sel_i)
+        2'd0:    ALU_src2_r = wb_data_i;
+        2'd2:    ALU_src2_r = MEM_fwd_data_i;
+        2'd3:    ALU_src2_r = imm_o;
+        default: ALU_src2_r = reg_rd_data2_o;
+    endcase
+end
 
 // EX start control
 wire bypass_start;
@@ -284,9 +295,7 @@ assign reg_fwd_data1_o = started ? held_fwd_data1 : current_fwd_data1;
 assign reg_fwd_data2_o = started ? held_fwd_data2 : current_fwd_data2;
 // ====================================================================
 
-// ALU src: single-cycle ops always execute at EX_start (started == 0), so bypass held_fwd mux.
-(* max_fanout = 8 *) wire [31:0] ALU_src1 = ALU_sel1_o ? alu_fwd1_r : pc_o;
-(* max_fanout = 8 *) wire [31:0] ALU_src2 = ALU_sel2_o ? imm_o : alu_fwd2_r;
+// ALU src uses the fused 4-to-1 muxes ALU_src1_r / ALU_src2_r above.
 
 assign bypass_start = EX_start_o && (|bypass_sel_o);
 assign ALU_start = EX_start_o && (|ALU_ctrl_o);
@@ -375,8 +384,8 @@ assign mem_data_wr_o = mem_data_wr_r;
 wire ALU_done;
 ALU_top m_ALU(
     .ALU_ctrl(ALU_ctrl_o),
-    .a(ALU_src1),
-    .b(ALU_src2),
+    .a(ALU_src1_r),
+    .b(ALU_src2_r),
     .is_imm_i(ALU_sel2_o),
     
     .out(ALU_o)
@@ -399,8 +408,8 @@ BranchUnit m_Branch(
     .is_br(is_br_o),
     .is_j(is_j_o),
     .cmp_op(cmp_op_o),
-    .reg_rd_data1(br_fwd1_r),
-    .reg_rd_data2(br_fwd2_r),
+    .reg_rd_data1(current_fwd_data1),
+    .reg_rd_data2(current_fwd_data2),
 
     .br_taken(br_taken_o),
     .br_taken_pc(br_taken_pc_o)

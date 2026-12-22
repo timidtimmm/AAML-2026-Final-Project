@@ -84,22 +84,34 @@ module CPU(
     wire [31:0] cpu_resolve_pc;
     wire [31:0] cpu_resolve_target;
 
-    // Local reset tree registers to relieve async_default recovery slack.
+    // 2-stage local reset tree registers (split backend domains) to relieve async_default recovery slack.
     (* max_fanout = 64 *) reg rst_n_fe_r;
     (* max_fanout = 64 *) reg rst_n_be_r;
+    (* max_fanout = 64, equivalent_register_removal = "no" *) reg rst_n_fe_r2;
+    (* max_fanout = 64, equivalent_register_removal = "no" *) reg rst_n_be_ex_r;
+    (* max_fanout = 64, equivalent_register_removal = "no" *) reg rst_n_be_mem_r;
+    (* max_fanout = 64, equivalent_register_removal = "no" *) reg rst_n_be_misc_r;
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
-            rst_n_fe_r <= 1'b0;
-            rst_n_be_r <= 1'b0;
+            rst_n_fe_r      <= 1'b0;
+            rst_n_be_r      <= 1'b0;
+            rst_n_fe_r2     <= 1'b0;
+            rst_n_be_ex_r   <= 1'b0;
+            rst_n_be_mem_r  <= 1'b0;
+            rst_n_be_misc_r <= 1'b0;
         end else begin
-            rst_n_fe_r <= 1'b1;
-            rst_n_be_r <= 1'b1;
+            rst_n_fe_r      <= 1'b1;
+            rst_n_be_r      <= 1'b1;
+            rst_n_fe_r2     <= rst_n_fe_r;
+            rst_n_be_ex_r   <= rst_n_be_r;
+            rst_n_be_mem_r  <= rst_n_be_r;
+            rst_n_be_misc_r <= rst_n_be_r;
         end
     end
 
     Frontend_top u_Frontend (
         .clk              (clk),
-        .rst_n            (rst_n_fe_r),
+        .rst_n            (rst_n_fe_r2),
 
         .redirect_valid_i (cpu_redirect_valid),
         .redirect_pc_i    (cpu_redirect_pc),
@@ -128,7 +140,9 @@ module CPU(
 
     Backend_top u_Backend (
         .clk              (clk),
-        .rst_n            (rst_n_be_r),
+        .rst_n            (rst_n_be_misc_r),
+        .rst_n_ex         (rst_n_be_ex_r),
+        .rst_n_mem        (rst_n_be_mem_r),
 
         .inst_rdy_i       (cpu_inst_rdy),
         .inst_pc_i        (cpu_inst_pc),

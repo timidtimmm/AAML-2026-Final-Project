@@ -189,6 +189,7 @@ module NPU (
     localparam S_RC1    = 4'd7;   // READ_C：C_mem 讀出中
     localparam S_RC2    = 4'd8;   // READ_C：選 lane
     localparam S_RC1B   = 5'd25;  // READ_C: 4x6 group mux pipeline stage
+    localparam S_RC1A   = 5'd26;  // READ_C: extra flop isolating C_mem BRAM from rc_grp mux
     localparam S_DONE   = 4'd9;
     localparam S_Q1     = 4'd10;  // READ_Q：C_mem / row 讀出中
     localparam S_Q2     = 4'd11;  // v = C + chan + row，左移
@@ -235,11 +236,11 @@ module NPU (
     reg [16:0] r_left;        // words still to receive
     reg        r_busy;        // r_left != 0
     reg [1:0]  ld_ost;        // bursts requested but not finished
-    (* keep = "true" *) reg        ww_en_0, ww_en_1, ww_en_2;
-    (* keep = "true" *) reg        ww_wb_0, ww_wb_1, ww_wb_2;
-    (* keep = "true" *) reg [4:0]  ww_lane_0, ww_lane_1, ww_lane_2;
-    (* keep = "true" *) reg [8:0]  ww_row_0, ww_row_1, ww_row_2;
-    (* keep = "true" *) reg [31:0] ww_data_0, ww_data_1, ww_data_2;
+    (* keep = "true" *) reg        ww_en_0, ww_en_1, ww_en_2, ww_en_3, ww_en_4, ww_en_5;
+    (* keep = "true" *) reg        ww_wb_0, ww_wb_1, ww_wb_2, ww_wb_3, ww_wb_4, ww_wb_5;
+    (* keep = "true" *) reg [4:0]  ww_lane_0, ww_lane_1, ww_lane_2, ww_lane_3, ww_lane_4, ww_lane_5;
+    (* keep = "true" *) reg [8:0]  ww_row_0, ww_row_1, ww_row_2, ww_row_3, ww_row_4, ww_row_5;
+    (* keep = "true" *) reg [31:0] ww_data_0, ww_data_1, ww_data_2, ww_data_3, ww_data_4, ww_data_5;
     reg        xw_en;
     reg [15:0] xw_idx;
     reg [31:0] xw_data;
@@ -263,7 +264,7 @@ module NPU (
     reg        onesw_r;       // W 當成全 1（算 X 每列的總和）
     reg [8:0]  run_m;         // 目前送的是第幾列
     reg [8:0]  run_q;         // 這列的第幾個 word
-    (* keep = "true", equivalent_register_removal = "no" *) reg [7:0] run_q_0, run_q_1, run_q_2;
+    (* keep = "true", equivalent_register_removal = "no" *) reg [7:0] run_q_0, run_q_1, run_q_2, run_q_3, run_q_4, run_q_5;
     reg [15:0] run_xa;        // X_mem 位址（= m*Kw + q，照順序 +1）
     // RUN 自己一個狀態機：CPU 下完 RUN 就繼續（例如讀上一塊的結果），NPU 在背景算
     localparam RS_IDLE  = 2'd0;
@@ -281,17 +282,18 @@ module NPU (
     //   （12/16 起一次送兩列：a = 第 m 列（X 的 B port），b = 第 m+1 列（X 的 A port），見 DSP 說明）
     //   oa / ob：a / b 是全 1 列　　vb：b 這列存在（要寫 C）
     reg        v1, v2, v3, v4, v5, v6, v7, v8, v9;
-    (* equivalent_register_removal = "no" *) reg [5:0] v7_g, v8_g;
+    (* equivalent_register_removal = "no" *) reg [11:0] v7_g, v8_g;
     reg        f1, f2, f3, f4, f5, f6, f7;
     reg        l1, l2, l3, l4, l5, l6, l7, l8, l9;
-    (* keep = "true", equivalent_register_removal = "no" *) reg [5:0] l8_g_arr;
+    (* keep = "true", equivalent_register_removal = "no" *) reg [11:0] l8_g_arr;
     reg        oa1, oa2, ob1, ob2;
     reg        vb1, vb2, vb3, vb4, vb5, vb6, vb7, vb8, vb9;
     reg [8:0]  m1, m2, m3, m4, m5, m6, m7, m8, m9;
     reg [3:0]  drain_cnt;
     reg        dual_r;        // 這次 RUN 一次算兩列（Kw_r ≥ 2 才用：兩列的 C 要分兩拍寫）
     reg [15:0] run_inc;       // 一列（或一對列）做完時位址要加多少：dual ? Kw + 2 : 2（word）
-    reg signed [31:0] binit;  // b 列累加器的起始值：扣掉 DSP 加的偏移 BETA（每拍 4 個）
+    reg [8:0]  Kw_m1_r;       // pre-registered Kw_r - 1
+    (* keep = "true", equivalent_register_removal = "no" *) reg signed [31:0] binit_g [0:5];  // b 列累加器的起始值：扣掉 DSP 加的偏移 BETA（每拍 4 個），4 lanes/copy
 
     // ===================== ③ READ_C / READ_Q =====================
     reg [8:0]  rc_m;
@@ -375,11 +377,15 @@ module NPU (
     reg [31:0] xr2, br2;
     wire [63:0] x_use  = oa2 ? 64'h0101010101010101 : {xh2, xl2};     // a 列
     wire [63:0] x_useb = ob2 ? 64'h0101010101010101 : (vb2 ? {xha2, xla2} : 64'd0);   // b 列
-    // Pack two rows per k as 25-bit signed: xa * 2^16 + xb, replicated across four 6-lane banks.
+    // Pack two rows per k as 25-bit signed: xa * 2^16 + xb, replicated across eight 3-lane banks.
     (* keep = "true", equivalent_register_removal = "no" *) reg signed [24:0] xpk_0 [0:7];
     (* keep = "true", equivalent_register_removal = "no" *) reg signed [24:0] xpk_1 [0:7];
     (* keep = "true", equivalent_register_removal = "no" *) reg signed [24:0] xpk_2 [0:7];
     (* keep = "true", equivalent_register_removal = "no" *) reg signed [24:0] xpk_3 [0:7];
+    (* keep = "true", equivalent_register_removal = "no" *) reg signed [24:0] xpk_4 [0:7];
+    (* keep = "true", equivalent_register_removal = "no" *) reg signed [24:0] xpk_5 [0:7];
+    (* keep = "true", equivalent_register_removal = "no" *) reg signed [24:0] xpk_6 [0:7];
+    (* keep = "true", equivalent_register_removal = "no" *) reg signed [24:0] xpk_7 [0:7];
     integer pk;
     always @(posedge clk)
         for (pk = 0; pk < 8; pk = pk + 1) begin
@@ -387,6 +393,10 @@ module NPU (
             xpk_1[pk] <= ($signed(x_use[pk*8 +: 8]) * 25'sd65536) + $signed(x_useb[pk*8 +: 8]);
             xpk_2[pk] <= ($signed(x_use[pk*8 +: 8]) * 25'sd65536) + $signed(x_useb[pk*8 +: 8]);
             xpk_3[pk] <= ($signed(x_use[pk*8 +: 8]) * 25'sd65536) + $signed(x_useb[pk*8 +: 8]);
+            xpk_4[pk] <= ($signed(x_use[pk*8 +: 8]) * 25'sd65536) + $signed(x_useb[pk*8 +: 8]);
+            xpk_5[pk] <= ($signed(x_use[pk*8 +: 8]) * 25'sd65536) + $signed(x_useb[pk*8 +: 8]);
+            xpk_6[pk] <= ($signed(x_use[pk*8 +: 8]) * 25'sd65536) + $signed(x_useb[pk*8 +: 8]);
+            xpk_7[pk] <= ($signed(x_use[pk*8 +: 8]) * 25'sd65536) + $signed(x_useb[pk*8 +: 8]);
         end
 
     wire x_we = M_AXI_RVALID && M_AXI_RREADY && to_X && !to_B;
@@ -400,31 +410,34 @@ module NPU (
         else        npu_rst_n_r <= 1'b1;
     end
 
-    // Register AXI R writes by 1 cycle across 3 lane-bank groups to ease long routing.
+    // Register AXI R writes by 1 cycle across 6 lane-bank groups (4 lanes/copy) to ease long routing.
     always @(posedge clk or negedge npu_rst_n_r) begin
         if (!npu_rst_n_r) begin
-            ww_en_0 <= 1'b0;
-            ww_en_1 <= 1'b0;
-            ww_en_2 <= 1'b0;
+            ww_en_0 <= 1'b0; ww_en_1 <= 1'b0; ww_en_2 <= 1'b0;
+            ww_en_3 <= 1'b0; ww_en_4 <= 1'b0; ww_en_5 <= 1'b0;
             xw_en   <= 1'b0;
         end else begin
-            ww_en_0 <= w_we;
-            ww_en_1 <= w_we;
-            ww_en_2 <= w_we;
+            ww_en_0 <= w_we; ww_en_1 <= w_we; ww_en_2 <= w_we;
+            ww_en_3 <= w_we; ww_en_4 <= w_we; ww_en_5 <= w_we;
             xw_en   <= x_we;
         end
     end
     always @(posedge clk) begin
         ww_wb_0   <= ld_wb;       ww_wb_1   <= ld_wb;       ww_wb_2   <= ld_wb;
+        ww_wb_3   <= ld_wb;       ww_wb_4   <= ld_wb;       ww_wb_5   <= ld_wb;
         ww_lane_0 <= w_lane;      ww_lane_1 <= w_lane;      ww_lane_2 <= w_lane;
+        ww_lane_3 <= w_lane;      ww_lane_4 <= w_lane;      ww_lane_5 <= w_lane;
         ww_row_0  <= w_row;       ww_row_1  <= w_row;       ww_row_2  <= w_row;
+        ww_row_3  <= w_row;       ww_row_4  <= w_row;       ww_row_5  <= w_row;
         ww_data_0 <= M_AXI_RDATA; ww_data_1 <= M_AXI_RDATA; ww_data_2 <= M_AXI_RDATA;
+        ww_data_3 <= M_AXI_RDATA; ww_data_4 <= M_AXI_RDATA; ww_data_5 <= M_AXI_RDATA;
         xw_idx    <= x_widx;
         xw_data   <= M_AXI_RDATA;
     end
 
     // ===================== ④ VEC：逐元素運算 =====================
     reg [2:0]  v_kind;                  // 0 add, 1 sub, 2 mul, 3 squared diff, 4 LayerNorm tail
+    (* equivalent_register_removal = "no" *) reg [3:0] v_is_mul_r;
     reg [16:0] v_Ha, v_Pa, v_Hb, v_Pb;  // 第 e 個元素：a 用 (e/Ha)%Pa、b 用 (e/Hb)%Pb
     reg [16:0] v_ha, v_hb, v_pb;        // 位址產生器：hold 計數、目前索引
     reg [16:0] v_ha_rem, v_hb_rem, v_pb_rem; // countdowns ({v_Ha}-v_ha, {v_Hb}-v_hb, {v_Pb}-v_pb)
@@ -713,7 +726,7 @@ module NPU (
     always @(posedge clk) begin
         bw_en   <= b_we || (v_wdone && v_keep);
         bw_addr <= b_we ? x_widx[13:0] : v_kw;
-        bw_data <= b_we ? M_AXI_RDATA : v_word_out;
+        bw_data <= to_B ? M_AXI_RDATA : v_word_out;
     end
 
     wire signed [7:0] v_a  = xr2[{vsa2, 3'b000} +: 8];
@@ -743,14 +756,14 @@ module NPU (
     end
 
     // All 4 VEC lanes stage-5 products fit in 18x18 (1 DSP48E1 each) for all valid int8 MUL/SQDIFF.
-    wire signed [17:0] vm0_a = (v_kind == 3'd2) ? vta_d[17:0]  : vd[17:0];
-    wire signed [17:0] vm0_b = (v_kind == 3'd2) ? vtb_d[17:0]  : vd[17:0];
-    wire signed [17:0] vm1_a = (v_kind == 3'd2) ? vta1_d[17:0] : vd1[17:0];
-    wire signed [17:0] vm1_b = (v_kind == 3'd2) ? vtb1_d[17:0] : vd1[17:0];
-    wire signed [17:0] vm2_a = (v_kind == 3'd2) ? vta2_d[17:0] : vd2[17:0];
-    wire signed [17:0] vm2_b = (v_kind == 3'd2) ? vtb2_d[17:0] : vd2[17:0];
-    wire signed [17:0] vm3_a = (v_kind == 3'd2) ? vta3_d[17:0] : vd3[17:0];
-    wire signed [17:0] vm3_b = (v_kind == 3'd2) ? vtb3_d[17:0] : vd3[17:0];
+    wire signed [17:0] vm0_a = v_is_mul_r[0] ? vta_d[17:0]  : vd[17:0];
+    wire signed [17:0] vm0_b = v_is_mul_r[0] ? vtb_d[17:0]  : vd[17:0];
+    wire signed [17:0] vm1_a = v_is_mul_r[1] ? vta1_d[17:0] : vd1[17:0];
+    wire signed [17:0] vm1_b = v_is_mul_r[1] ? vtb1_d[17:0] : vd1[17:0];
+    wire signed [17:0] vm2_a = v_is_mul_r[2] ? vta2_d[17:0] : vd2[17:0];
+    wire signed [17:0] vm2_b = v_is_mul_r[2] ? vtb2_d[17:0] : vd2[17:0];
+    wire signed [17:0] vm3_a = v_is_mul_r[3] ? vta3_d[17:0] : vd3[17:0];
+    wire signed [17:0] vm3_b = v_is_mul_r[3] ? vtb3_d[17:0] : vd3[17:0];
     wire signed [35:0] vp0_raw = vm0_a * vm0_b;
     wire signed [35:0] vp1_raw = vm1_a * vm1_b;
     wire signed [35:0] vp2_raw = vm2_a * vm2_b;
@@ -1196,15 +1209,18 @@ module NPU (
 
     // 每條 lane 自己的 W_mem、乘法、累加、C_mem
     wire [31:0]        c_rd       [0:LANES-1];
+    wire [31:0]        c_rd_rc    [0:LANES-1];
     wire [31:0]        c_rd_ext   [0:31];
+    wire [31:0]        c_rd_rc_ext[0:31];
     wire [31:0]        q_csum_ext [0:31];
     wire signed [31:0] chan_ext   [0:31];
     genvar ge;
     generate
         for (ge = 0; ge < 32; ge = ge + 1) begin : g_ext
-            assign c_rd_ext[ge]   = (ge < LANES) ? c_rd[ge] : 32'd0;
-            assign q_csum_ext[ge] = (ge < LANES) ? {{15{q_csum[ge][16]}}, q_csum[ge]} : 32'd0;
-            assign chan_ext[ge]   = (ge < LANES) ? chan[ge] : 32'sd0;
+            assign c_rd_ext[ge]    = (ge < LANES) ? c_rd[ge] : 32'd0;
+            assign c_rd_rc_ext[ge] = (ge < LANES) ? c_rd_rc[ge] : 32'd0;
+            assign q_csum_ext[ge]  = (ge < LANES) ? {{15{q_csum[ge][16]}}, q_csum[ge]} : 32'd0;
+            assign chan_ext[ge]    = (ge < LANES) ? chan[ge] : 32'sd0;
         end
     endgenerate
 
@@ -1225,27 +1241,35 @@ module NPU (
             reg  [8:0] cw_addr;
             reg [31:0] cw_data;
             reg [31:0] C_mem [0:511];     // 2 個 bank × 256 列（和原本一樣是 512 格，BRAM 數量不變）
-            reg [31:0] c_q;
+            reg [31:0] c_q, c_q_rc;
 
             // 8 個 DSP48E1（4 組，每組 2 個串接）：每個 DSP 一個 k，同時算 a、b 兩列的乘積
             genvar j;
             for (j = 0; j < 4; j = j + 1) begin : dp
                 npu_dsp_pair u (
                     .clk(clk),
-                    .a0((g < 6) ? xpk_0[j]     : (g < 12) ? xpk_1[j]     : (g < 18) ? xpk_2[j]     : xpk_3[j]),     .b0(w_use[j*8 +: 8]),
-                    .a1((g < 6) ? xpk_0[j + 4] : (g < 12) ? xpk_1[j + 4] : (g < 18) ? xpk_2[j + 4] : xpk_3[j + 4]), .b1(w_use[(j+4)*8 +: 8]),
+                    .a0((g < 3)  ? xpk_0[j]     : (g < 6)  ? xpk_1[j]     : (g < 9)  ? xpk_2[j]     : (g < 12) ? xpk_3[j]     :
+                        (g < 15) ? xpk_4[j]     : (g < 18) ? xpk_5[j]     : (g < 21) ? xpk_6[j]     : xpk_7[j]),     .b0(w_use[j*8 +: 8]),
+                    .a1((g < 3)  ? xpk_0[j + 4] : (g < 6)  ? xpk_1[j + 4] : (g < 9)  ? xpk_2[j + 4] : (g < 12) ? xpk_3[j + 4] :
+                        (g < 15) ? xpk_4[j + 4] : (g < 18) ? xpk_5[j + 4] : (g < 21) ? xpk_6[j + 4] : xpk_7[j + 4]), .b1(w_use[(j+4)*8 +: 8]),
                     .p(pp[j]));
             end
 
-            wire        w_en_g   = (g < 8) ? ww_en_0   : (g < 16) ? ww_en_1   : ww_en_2;
-            wire        w_wb_g   = (g < 8) ? ww_wb_0   : (g < 16) ? ww_wb_1   : ww_wb_2;
-            wire [4:0]  w_lane_g = (g < 8) ? ww_lane_0 : (g < 16) ? ww_lane_1 : ww_lane_2;
-            wire [8:0]  w_row_g  = (g < 8) ? ww_row_0  : (g < 16) ? ww_row_1  : ww_row_2;
-            wire [31:0] w_data_g = (g < 8) ? ww_data_0 : (g < 16) ? ww_data_1 : ww_data_2;
+            wire        w_en_g   = (g < 4) ? ww_en_0   : (g < 8) ? ww_en_1   : (g < 12) ? ww_en_2   :
+                                   (g < 16) ? ww_en_3  : (g < 20) ? ww_en_4  : ww_en_5;
+            wire        w_wb_g   = (g < 4) ? ww_wb_0   : (g < 8) ? ww_wb_1   : (g < 12) ? ww_wb_2   :
+                                   (g < 16) ? ww_wb_3  : (g < 20) ? ww_wb_4  : ww_wb_5;
+            wire [4:0]  w_lane_g = (g < 4) ? ww_lane_0 : (g < 8) ? ww_lane_1 : (g < 12) ? ww_lane_2 :
+                                   (g < 16) ? ww_lane_3 : (g < 20) ? ww_lane_4 : ww_lane_5;
+            wire [8:0]  w_row_g  = (g < 4) ? ww_row_0  : (g < 8) ? ww_row_1  : (g < 12) ? ww_row_2  :
+                                   (g < 16) ? ww_row_3  : (g < 20) ? ww_row_4  : ww_row_5;
+            wire [31:0] w_data_g = (g < 4) ? ww_data_0 : (g < 8) ? ww_data_1 : (g < 12) ? ww_data_2 :
+                                   (g < 16) ? ww_data_3 : (g < 20) ? ww_data_4 : ww_data_5;
 
-            wire [7:0]  run_q_g  = (g < 8) ? run_q_0   : (g < 16) ? run_q_1   : run_q_2;
-            wire        l8_g     = l8_g_arr[g >> 2];
-            wire        v8_l     = v8_g[g >> 2];
+            wire [7:0]  run_q_g  = (g < 4) ? run_q_0   : (g < 8) ? run_q_1   : (g < 12) ? run_q_2   :
+                                   (g < 16) ? run_q_3   : (g < 20) ? run_q_4   : run_q_5;
+            wire        l8_g     = l8_g_arr[g >> 1];
+            wire        v8_l     = v8_g[g >> 1];
 
             always @(posedge clk) begin
                 if (w_en_g && w_lane_g == g && !w_row_g[0]) W_lo[{w_wb_g, w_row_g[8:1]}] <= w_data_g;
@@ -1260,9 +1284,9 @@ module NPU (
                 sb <= pp[0][15:0] + pp[1][15:0] + pp[2][15:0] + pp[3][15:0];
 
                 // 第 8 拍：累加（b 列從 binit 開始，抵銷 BETA）
-                if (v7_g[g >> 2]) begin
+                if (v7_g[g >> 1]) begin
                     acc_a <= (f7 ? 32'sd0 : acc_a) + sa;
-                    acc_b <= (f7 ? binit : acc_b) + $signed({14'd0, sb});
+                    acc_b <= (f7 ? binit_g[g >> 2] : acc_b) + $signed({14'd0, sb});
                 end
 
                 // 第 9 拍：選 a 列（第 10 拍寫 C）；第 10 拍：選 b 列（第 11 拍寫 C）
@@ -1274,9 +1298,11 @@ module NPU (
                 if (cw_en) C_mem[cw_addr] <= cw_data;
 
                 // READ_C
-                c_q <= C_mem[{rc_b, rc_m[7:0]}];
+                c_q    <= C_mem[{rc_b, rc_m[7:0]}];
+                c_q_rc <= c_q;
             end
-            assign c_rd[g] = c_q;
+            assign c_rd[g]    = c_q;
+            assign c_rd_rc[g] = c_q_rc;
         end
     endgenerate
 
@@ -1284,13 +1310,17 @@ module NPU (
     integer qi;
     // RUN 管線的標籤（v 以外）和每次 RUN 的常數：不接 reset（v 有 reset，只有 v = 1 時才會用到這些）
     // dual_r / run_inc / binit 只跟著 Kw_r：Kw_r 在 RUN 指令收下時設定，RS_IDLE → RS_RUN 至少晚一拍，RUN 中不變
+    integer bi;
+    wire [9:0] kw_m1_w = Kw_r - 10'd1;
     always @(posedge clk) begin
         dual_r  <= (Kw_r != 10'd1);
         run_inc <= (Kw_r != 10'd1) ? {5'd0, Kw_r, 1'b0} + 16'd2 : 16'd2;
+        Kw_m1_r <= kw_m1_w[8:0];
         // 每拍 4 個 BETA，每列 Kw_r 拍：binit = -4 * BETA * Kw_r = Kw_r * 2^9 - Kw_r * 2^17
-        binit   <= $signed({13'd0, Kw_r, 9'd0}) - $signed({5'd0, Kw_r, 17'd0});
+        for (bi = 0; bi < 6; bi = bi + 1)
+            binit_g[bi] <= $signed({13'd0, Kw_r, 9'd0}) - $signed({5'd0, Kw_r, 17'd0});
         f1  <= (run_q == 9'd0);
-        l1  <= (run_q == Kw_r - 1'b1);
+        l1  <= (run_q == Kw_m1_r);
         oa1 <= ones_r && (run_m == M_r - 1'b1);
         ob1 <= ones_r && (run_m + 1'b1 == M_r - 1'b1);
         vb1 <= dual_r && (run_m + 1'b1 < M_r);
@@ -1301,7 +1331,7 @@ module NPU (
         f5 <= f4;  l5 <= l4;  vb5 <= vb4;  m5 <= m4;
         f6 <= f5;  l6 <= l5;  vb6 <= vb5;  m6 <= m5;
         f7 <= f6;  l7 <= l6;  vb7 <= vb6;  m7 <= m6;
-                   l8 <= l7;  l8_g_arr <= {6{l7}};  vb8 <= vb7;  m8 <= m7;
+                   l8 <= l7;  l8_g_arr <= {12{l7}};  vb8 <= vb7;  m8 <= m7;
                    l9 <= l8;  vb9 <= vb8;  m9 <= m8;
     end
 
@@ -1319,7 +1349,7 @@ module NPU (
             wb_rows <= 10'd0;  wb_rows_left <= 10'd0;
             wb_beats <= 5'd0;  wb_bleft <= 5'd0;  wb_plan_r <= 5'd0;  wb_plan_vld <= 1'b0;  wb_ost <= 3'd0;
             to_X <= 1'b0;  to_B <= 1'b0;  rd_left <= 17'd0;  burst_beats <= 9'd0;
-            v_kind <= 3'd0;  v_ln_r <= 1'b0;  v_Ha <= 17'd1;  v_Pa <= 17'd1;  v_Hb <= 17'd1;  v_Pb <= 17'd1;
+            v_kind <= 3'd0;  v_is_mul_r <= 4'd0;  v_ln_r <= 1'b0;  v_Ha <= 17'd1;  v_Pa <= 17'd1;  v_Hb <= 17'd1;  v_Pb <= 17'd1;
             v_rlen_ok4_r <= 1'b1;  v_rlen_ok2_r <= 1'b1;  va_p1_r <= 1'b1;  va_h1_r <= 1'b1;  vb_p1_r <= 1'b1;  vb_h1_r <= 1'b1;
             v_ha <= 17'd0;  v_ha_rem <= 17'd1;  v_pa <= 18'd0;  v_pa_rem <= 18'd1;
             v_hb <= 17'd0;  v_hb_rem <= 17'd1;  v_pb <= 17'd0;  v_pb_rem <= 17'd1;
@@ -1347,9 +1377,11 @@ module NPU (
             r_left <= 17'd0;  r_busy <= 1'b0;  ld_ost <= 2'd0;
             rs_state <= RS_IDLE;  run_pend <= 1'b0;  run_wb <= 1'b0;  run_cb <= 1'b0;
             rc_b <= 1'b0;  rc_csum <= 1'b0;  cmd_pend <= 1'b0;
-            M_r <= 9'd0;  ones_r <= 1'b0;  onesw_r <= 1'b0;  run_m <= 9'd0;  run_q <= 9'd0;  run_q_0 <= 8'd0;  run_q_1 <= 8'd0;  run_q_2 <= 8'd0;  run_xa <= 16'd0;
+            M_r <= 9'd0;  ones_r <= 1'b0;  onesw_r <= 1'b0;  run_m <= 9'd0;  run_q <= 9'd0;
+            run_q_0 <= 8'd0;  run_q_1 <= 8'd0;  run_q_2 <= 8'd0;
+            run_q_3 <= 8'd0;  run_q_4 <= 8'd0;  run_q_5 <= 8'd0;  run_xa <= 16'd0;
             v1 <= 1'b0; v2 <= 1'b0; v3 <= 1'b0; v4 <= 1'b0; v5 <= 1'b0;
-            v6 <= 1'b0; v7 <= 1'b0; v7_g <= 6'd0; v8 <= 1'b0; v8_g <= 6'd0; v9 <= 1'b0;
+            v6 <= 1'b0; v7 <= 1'b0; v7_g <= 12'd0; v8 <= 1'b0; v8_g <= 12'd0; v9 <= 1'b0;
             drain_cnt <= 4'd0;
             rc_m <= 9'd0;  rc_lane <= 5'd0;
             q_active <= 1'b0;  q_rows <= 9'd0;  q_m <= 9'd0;  q_groups <= 3'd0;  q_g <= 3'd0;
@@ -1386,7 +1418,7 @@ module NPU (
             // 只有 v（有效）接 reset；其他標籤只在 v = 1 時有意義，放在下面沒有 reset 的 always
             v1 <= (rs_state == RS_RUN);
             v2 <= v1;  v3 <= v2;  v4 <= v3;  v5 <= v4;
-            v6 <= v5;  v7 <= v6;  v7_g <= {6{v6}};  v8 <= v7;  v8_g <= {6{v7}};  v9 <= v8;
+            v6 <= v5;  v7 <= v6;  v7_g <= {12{v6}};  v8 <= v7;  v8_g <= {12{v7}};  v9 <= v8;
 
             // VEC pipeline tags
             vv1  <= v_go;  vd1_p <= v_dual;  vq1_p <= v_quad;  vj1 <= v_cnt;
@@ -1429,14 +1461,16 @@ module NPU (
                 v_cnt    <= v_cnt + (v_quad ? 2'd0 : (v_dual ? 2'd2 : 2'd1));
                 v_ecnt   <= v_ecnt + (v_quad ? 17'd4 : (v_dual ? 17'd2 : 17'd1));
                 begin : vrem_upd
-                    reg [16:0] v_rem_n;
-                    v_rem_n      = v_rem - (v_quad ? 17'd4 : (v_dual ? 17'd2 : 17'd1));
-                    v_rem       <= v_rem_n;
-                    v_rem_ge4_r <= |v_rem_n[16:2];
-                    v_rem_ge2_r <= |v_rem_n[16:1];
-                    v_rem_eq4_r <= (v_rem_n == 17'd4);
-                    v_rem_eq2_r <= (v_rem_n == 17'd2);
-                    v_rem_eq1_r <= (v_rem_n == 17'd1);
+                    reg       v_rem_hi_z;
+                    reg [3:0] rlo;
+                    v_rem_hi_z  = (v_rem[16:4] == 13'd0);
+                    rlo         = v_rem[3:0];
+                    v_rem      <= v_rem - (v_quad ? 17'd4 : (v_dual ? 17'd2 : 17'd1));
+                    v_rem_ge4_r <= v_quad ? (!v_rem_hi_z || rlo[3])        : v_dual ? (!v_rem_hi_z || (rlo >= 4'd6)) : (!v_rem_hi_z || (rlo >= 4'd5));
+                    v_rem_ge2_r <= v_quad ? (!v_rem_hi_z || (rlo >= 4'd6)) : v_dual ? (!v_rem_hi_z || (rlo >= 4'd4)) : (!v_rem_hi_z || (rlo >= 4'd3));
+                    v_rem_eq4_r <= v_rem_hi_z && (v_quad ? (rlo == 4'd8) : v_dual ? (rlo == 4'd6) : (rlo == 4'd5));
+                    v_rem_eq2_r <= v_rem_hi_z && (v_quad ? (rlo == 4'd6) : v_dual ? (rlo == 4'd4) : (rlo == 4'd3));
+                    v_rem_eq1_r <= v_rem_hi_z && (v_quad ? (rlo == 4'd5) : v_dual ? (rlo == 4'd3) : (rlo == 4'd2));
                 end
                 if ((v_nof || wb_active) && (v_quad ? v_rem_eq4_r : (v_dual ? v_rem_eq2_r : v_rem_eq1_r))) v_active <= 1'b0;
                 if (v_dual ? (va_h1 ? (v_pa_rem == 18'd2) : (va_wrap2 && (v_pa_rem == 18'd1)))
@@ -1563,20 +1597,18 @@ module NPU (
                     run_pend <= 1'b0;
                     run_m    <= 9'd0;
                     run_q    <= 9'd0;
-                    run_q_0  <= 8'd0;
-                    run_q_1  <= 8'd0;
-                    run_q_2  <= 8'd0;
+                    run_q_0  <= 8'd0; run_q_1  <= 8'd0; run_q_2  <= 8'd0;
+                    run_q_3  <= 8'd0; run_q_4  <= 8'd0; run_q_5  <= 8'd0;
                     run_xa   <= 16'd0;
                     // b 列（第 m+1 列）從 A port 讀：位址 = a 列 + Kw（word）。RUN 時 loader 不寫 X，x_widx 空著
                     x_widx   <= {5'd0, Kw_r, 1'b0};
                     rs_state <= RS_RUN;
                 end
                 RS_RUN: begin
-                    if (run_q == Kw_r - 1'b1) begin
+                    if (run_q == Kw_m1_r) begin
                         run_q  <= 9'd0;
-                        run_q_0 <= 8'd0;
-                        run_q_1 <= 8'd0;
-                        run_q_2 <= 8'd0;
+                        run_q_0 <= 8'd0; run_q_1 <= 8'd0; run_q_2 <= 8'd0;
+                        run_q_3 <= 8'd0; run_q_4 <= 8'd0; run_q_5 <= 8'd0;
                         // 換下一列（dual：跳過 b 列，下一對）
                         run_xa <= run_xa + run_inc;
                         x_widx <= x_widx + run_inc;
@@ -1587,9 +1619,8 @@ module NPU (
                         end
                     end else begin
                         run_q  <= run_q + 1'b1;
-                        run_q_0 <= run_q[7:0] + 8'd1;
-                        run_q_1 <= run_q[7:0] + 8'd1;
-                        run_q_2 <= run_q[7:0] + 8'd1;
+                        run_q_0 <= run_q[7:0] + 8'd1; run_q_1 <= run_q[7:0] + 8'd1; run_q_2 <= run_q[7:0] + 8'd1;
+                        run_q_3 <= run_q[7:0] + 8'd1; run_q_4 <= run_q[7:0] + 8'd1; run_q_5 <= run_q[7:0] + 8'd1;
                         run_xa <= run_xa + 2'd2;   // 一拍一對 word（X_lo / X_hi 同一個位址）
                         x_widx <= x_widx + 2'd2;
                     end
@@ -1720,7 +1751,7 @@ module NPU (
                 end
                 if (rs1_i[15:12] == 4'd5) begin
                     case (rs1_i[2:0])
-                        3'd0: begin v_kind <= rs2_i[2:0]; v_ln_r <= (rs2_i[2:0] == 3'd4); end
+                        3'd0: begin v_kind <= rs2_i[2:0]; v_ln_r <= (rs2_i[2:0] == 3'd4); v_is_mul_r <= {4{(rs2_i[2:0] == 3'd2)}}; end
                         3'd1: v_Ha   <= rs2_i[16:0];
                         3'd2: v_Pa   <= rs2_i[16:0];
                         3'd3: v_Hb   <= rs2_i[16:0];
@@ -2039,18 +2070,24 @@ module NPU (
                     npu_state_vpop_r <= 1'b0;
                 end
 
-                // ===== READ_C: 1 cycle BRAM read -> 4x6 pre-mux -> final 4-to-1 select =====
+                // ===== READ_C: BRAM read -> isolate flop -> 4x6 pre-mux -> final 4-to-1 select =====
                 S_RC1: begin
+                    state            <= S_RC1A;
+                    npu_state_idle_r <= 1'b0;
+                    npu_state_vpop_r <= 1'b0;
+                end
+
+                S_RC1A: begin
                     state            <= S_RC1B;
                     npu_state_idle_r <= 1'b0;
                     npu_state_vpop_r <= 1'b0;
                 end
 
                 S_RC1B: begin
-                    rc_grp[0] <= rc_csum ? q_csum_ext[{2'd0, rc_lane[2:0]}] : c_rd_ext[{2'd0, rc_lane[2:0]}];
-                    rc_grp[1] <= rc_csum ? q_csum_ext[{2'd1, rc_lane[2:0]}] : c_rd_ext[{2'd1, rc_lane[2:0]}];
-                    rc_grp[2] <= rc_csum ? q_csum_ext[{2'd2, rc_lane[2:0]}] : c_rd_ext[{2'd2, rc_lane[2:0]}];
-                    rc_grp[3] <= rc_csum ? q_csum_ext[{2'd3, rc_lane[2:0]}] : c_rd_ext[{2'd3, rc_lane[2:0]}];
+                    rc_grp[0] <= rc_csum ? q_csum_ext[{2'd0, rc_lane[2:0]}] : c_rd_rc_ext[{2'd0, rc_lane[2:0]}];
+                    rc_grp[1] <= rc_csum ? q_csum_ext[{2'd1, rc_lane[2:0]}] : c_rd_rc_ext[{2'd1, rc_lane[2:0]}];
+                    rc_grp[2] <= rc_csum ? q_csum_ext[{2'd2, rc_lane[2:0]}] : c_rd_rc_ext[{2'd2, rc_lane[2:0]}];
+                    rc_grp[3] <= rc_csum ? q_csum_ext[{2'd3, rc_lane[2:0]}] : c_rd_rc_ext[{2'd3, rc_lane[2:0]}];
                     state            <= S_RC2;
                     npu_state_idle_r <= 1'b0;
                     npu_state_vpop_r <= 1'b0;

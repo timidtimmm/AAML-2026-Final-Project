@@ -21,29 +21,29 @@ module DSP_Multiplier (
     wire signed [32:0] a = {unsigned_a ? 1'b0 : multiplicand[31], multiplicand};
     wire signed [32:0] b = {unsigned_b ? 1'b0 : multiplier[31],   multiplier};
 
-    // 4-stage parallel partial-product pipeline (4 single DSP48E1s, zero cascade).
+    // 5-stage parallel partial-product pipeline (4 single DSP48E1s with MREG/PREG packing, zero cascade).
     // Stage 1: register sign/zero-extended operands to decouple EX forwarding.
     reg signed [32:0] a_r, b_r;
-    reg               high_r, high_r2, high_r3, high;
-    reg               mul_v1, mul_v2, mul_v3;
+    reg               high_r, high_r2, high_r3, high_r4, high;
+    reg               mul_v1, mul_v2, mul_v3, mul_v4;
 
     wire signed [17:0] a_lo = {1'b0, a_r[16:0]};
     wire signed [15:0] a_hi = a_r[32:17];
     wire signed [17:0] b_lo = {1'b0, b_r[16:0]};
     wire signed [15:0] b_hi = b_r[32:17];
 
-    // Stage 2: 4 independent single-DSP multiplies (no reset for DSP packing).
-    (* use_dsp = "yes" *) reg signed [35:0] m00;
-    (* use_dsp = "yes" *) reg signed [33:0] m01;
-    (* use_dsp = "yes" *) reg signed [33:0] m10;
-    (* use_dsp = "yes" *) reg signed [31:0] m11;
+    // Stages 2-3: 4 independent single-DSP multiplies + output reg (no reset for DSP MREG/PREG packing).
+    (* use_dsp = "yes" *) reg signed [35:0] m00, m00_p;
+    (* use_dsp = "yes" *) reg signed [33:0] m01, m01_p;
+    (* use_dsp = "yes" *) reg signed [33:0] m10, m10_p;
+    (* use_dsp = "yes" *) reg signed [31:0] m11, m11_p;
 
-    // Stage 3: fabric partial-product sum pairs.
+    // Stage 4: fabric partial-product sum pairs.
     reg        [16:0] lo17_r, lo17_out;
     (* use_dsp = "no" *) reg signed [35:0] s0;
     (* use_dsp = "no" *) reg signed [48:0] s1;
 
-    // Stage 4: final sum (held stable until next multiply finishes).
+    // Stage 5: final sum (held stable until next multiply finishes).
     (* use_dsp = "no" *) reg signed [48:0] hi49;
 
     always @(posedge clk or negedge rst_n) begin
@@ -51,12 +51,14 @@ module DSP_Multiplier (
             mul_v1   <= 1'b0;
             mul_v2   <= 1'b0;
             mul_v3   <= 1'b0;
+            mul_v4   <= 1'b0;
             MUL_done <= 1'b0;
         end else begin
             mul_v1   <= start;
             mul_v2   <= mul_v1;
             mul_v3   <= mul_v2;
-            MUL_done <= mul_v3;
+            mul_v4   <= mul_v3;
+            MUL_done <= mul_v4;
         end
     end
 
@@ -72,15 +74,21 @@ module DSP_Multiplier (
         m11     <= a_hi * b_hi;
         high_r2 <= high_r;
 
-        lo17_r  <= m00[16:0];
-        s0      <= $signed({19'd0, m00[33:17]}) + $signed({{2{m01[33]}}, m01});
-        s1      <= $signed({{15{m10[33]}}, m10}) + $signed({m11, 17'd0});
+        m00_p   <= m00;
+        m01_p   <= m01;
+        m10_p   <= m10;
+        m11_p   <= m11;
         high_r3 <= high_r2;
 
-        if (mul_v3) begin
+        lo17_r  <= m00_p[16:0];
+        s0      <= $signed({19'd0, m00_p[33:17]}) + $signed({{2{m01_p[33]}}, m01_p});
+        s1      <= $signed({{15{m10_p[33]}}, m10_p}) + $signed({m11_p, 17'd0});
+        high_r4 <= high_r3;
+
+        if (mul_v4) begin
             hi49     <= $signed({{13{s0[35]}}, s0}) + s1;
             lo17_out <= lo17_r;
-            high     <= high_r3;
+            high     <= high_r4;
         end
     end
 

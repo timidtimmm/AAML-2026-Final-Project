@@ -137,7 +137,8 @@ assign EX_en    = ~EX_own_stall;
 wire mem_stall_other = mem_busy_i & (buffer_valid_i | ID_load_use_hazard_i);
 wire mem_wait_hit    = mem_busy_i & ID_is_mem_op_i;
 wire stall_no_hit    = EX_own_stall | mem_stall_other;
-wire admit_stall     = stall_no_hit | (mem_wait_hit & ~mem_confirmed_hit_i);
+// Sever dcache tag-compare path (mem_confirmed_hit_i) from stall/ID/IB_queue control.
+wire admit_stall     = stall_no_hit | mem_wait_hit;
 
 // EX_clear normally only squashes a wrong-path instruction after a redirect.
 // It also has to fire here whenever admission is blocked (above): with
@@ -151,7 +152,7 @@ wire admit_stall     = stall_no_hit | (mem_wait_hit & ~mem_confirmed_hit_i);
 // mem_busy_i: EX must NOT bubble merely because mem is busy any more, since
 // an admitted independent instruction has to be free to keep computing.
 (* dont_touch = "yes" *) wire ex_clear_pre = redirect_flush | mem_stall_other;
-(* max_fanout = 16 *) wire ex_clear_w = ex_clear_pre | (mem_wait_hit & ~mem_confirmed_hit_i);
+(* max_fanout = 16 *) wire ex_clear_w = ex_clear_pre | mem_wait_hit;
 assign EX_clear = ex_clear_w;
 
 // RAS-only clear: a pessimistic (never-less-restrictive) version of EX_clear
@@ -187,8 +188,7 @@ assign ID_data_en_pc   = pc_en;
 assign ID_data_en_pc4  = pc_en;
 assign ID_data_en_inst = pc_en;
 wire id_en_no_hit = redirect_flush | (~stall_no_hit & ~mem_wait_hit);
-wire id_en_on_hit = ~stall_no_hit;
-(* max_fanout = 16 *) wire id_en_w = id_en_no_hit | (id_en_on_hit & mem_confirmed_hit_i);
+(* max_fanout = 16 *) wire id_en_w = id_en_no_hit;
 assign ID_en    = id_en_w;
 assign ID_clear = redirect_flush | ras_redirect_valid_i;
 
@@ -229,6 +229,6 @@ assign WB_clear = 1'b0;
 // in lB_queue.v, and ID_clear squashes ID. Keeping redirect_flush out cuts
 // the late branch/forwarding cone off m_ib_queue's count/rd_ptr registers.
 wire req_inst_pre = inst_rdy_i & ~stall_no_hit;
-assign req_inst_o = req_inst_pre & (~mem_wait_hit | mem_confirmed_hit_i);
+assign req_inst_o = req_inst_pre & ~mem_wait_hit;
 
 endmodule

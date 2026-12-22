@@ -64,12 +64,19 @@ module icache_axiBus_bridge(
     //parameter REGION = 0; //use in multi logic function with single physical device
     parameter USER = 16'd0; // self-def
 
+    // Local reset synchronizer to relieve async_default recovery slack.
+    reg rst_n_r;
+    always @(posedge aclk or negedge aresetn) begin
+        if (!aresetn) rst_n_r <= 1'b0;
+        else          rst_n_r <= 1'b1;
+    end
+
     // FSM
     parameter IDLE = 0, RM = 1;//, WB = 2;
     reg cs;
     
-    always@(posedge aclk or negedge aresetn)begin
-        if(!aresetn)begin
+    always@(posedge aclk or negedge rst_n_r)begin
+        if(!rst_n_r)begin
             cs <= 0;
             M_AXI_ARVALID <= 0;
             M_AXI_ARADDR <= 0;

@@ -15,10 +15,11 @@ wire [31:0] add_sub   = a + b_eff + {31'd0, is_sub};
 wire        sign_diff = a[31] ^ b[31];
 wire        ltu_out   = sign_diff ? b[31] : add_sub[31];
 wire        lts_out   = sign_diff ? a[31] : add_sub[31];
-wire signed [31:0] a_signed = a;
-wire [31:0] sll_out   = a << b[4:0];
-wire [31:0] srl_out   = a >> b[4:0];
-wire [31:0] sra_out   = a_signed >>> b[4:0];
+wire [31:0]        sll_out = a << b[4:0];
+// Unified 33-bit right shifter shared by SRL and SRA.
+wire signed [32:0] shr_in  = {(ALU_ctrl == `ALU_SHIFTR_ARITH) & a[31], a};
+wire signed [32:0] shr_33  = shr_in >>> b[4:0];
+wire [31:0]        shr_out = shr_33[31:0];
 
 always @(*) begin
     case (ALU_ctrl)
@@ -28,8 +29,8 @@ always @(*) begin
         `ALU_OR:               out = a | b;
         `ALU_XOR:              out = a ^ b;
         `ALU_SHIFTL:           out = sll_out;
-        `ALU_SHIFTR:           out = srl_out;
-        `ALU_SHIFTR_ARITH:     out = sra_out;
+        `ALU_SHIFTR,
+        `ALU_SHIFTR_ARITH:     out = shr_out;
         `ALU_LESS_THAN:        out = {31'b0, ltu_out};
         `ALU_LESS_THAN_SIGNED: out = {31'b0, lts_out};
         default:               out = 32'b0;

@@ -4,6 +4,8 @@
 module Backend_top (
     input         clk,
     input         rst_n,
+    input         rst_n_ex,
+    input         rst_n_mem,
 
     // Frontend Interface
     input         inst_rdy_i,
@@ -80,6 +82,7 @@ wire [31:0] EX_inst_out, EX_imm_out, EX_fwd_data1, EX_fwd_data2;
 wire [4:0]  EX_rd_out, EX_rs1_out, EX_rs2_out, EX_rs3_out;
 wire [2:0]  EX_reg_w_sel_out, EX_cmp_op_out, EX_MUL_DIV_ctrl_out;
 wire [3:0]  EX_mem_ctrl_out, EX_ALU_ctrl_out;
+wire        EX_ALU_sel1_out, EX_ALU_sel2_out;
 wire [11:0] EX_csr_addr_out;
 wire [1:0]  EX_bypass_sel_out;
 wire EX_start, MUL_DIV_start, mem_req, MUL_done, DIV_done;
@@ -376,21 +379,35 @@ wire       next_WB_reg_wr_en = wb_reg_wr_en;
 wire [1:0] next_EX_fwd1_sel = EX_done ? fwd1_if_done1 : fwd1_if_done0;
 wire [1:0] next_EX_fwd2_sel = EX_done ? fwd2_if_done1 : fwd2_if_done0;
 
-(* max_fanout = 4, equivalent_register_removal = "no" *) reg [1:0] EX_fwd1_sel_r;
-(* max_fanout = 4, equivalent_register_removal = "no" *) reg [1:0] EX_fwd2_sel_r;
-always @(posedge clk or negedge rst_n) begin
-    if (!rst_n) begin
-        EX_fwd1_sel_r <= 2'd1;
-        EX_fwd2_sel_r <= 2'd1;
+wire [1:0] alu1_if_done0 = EX_ALU_sel1_out ? fwd1_if_done0 : 2'd3;
+wire [1:0] alu1_if_done1 = ALU_sel1        ? fwd1_if_done1 : 2'd3;
+wire [1:0] alu2_if_done0 = EX_ALU_sel2_out ? 2'd3 : fwd2_if_done0;
+wire [1:0] alu2_if_done1 = ALU_sel2        ? 2'd3 : fwd2_if_done1;
+wire [1:0] next_EX_alu_src1_sel = EX_done ? alu1_if_done1 : alu1_if_done0;
+wire [1:0] next_EX_alu_src2_sel = EX_done ? alu2_if_done1 : alu2_if_done0;
+
+(* max_fanout = 8, equivalent_register_removal = "no" *) reg [1:0] EX_fwd1_sel_r;
+(* max_fanout = 8, equivalent_register_removal = "no" *) reg [1:0] EX_fwd2_sel_r;
+(* max_fanout = 8, equivalent_register_removal = "no" *) reg [1:0] EX_alu_src1_sel_r;
+(* max_fanout = 8, equivalent_register_removal = "no" *) reg [1:0] EX_alu_src2_sel_r;
+always @(posedge clk or negedge rst_n_ex) begin
+    if (!rst_n_ex) begin
+        EX_fwd1_sel_r     <= 2'd1;
+        EX_fwd2_sel_r     <= 2'd1;
+        EX_alu_src1_sel_r <= 2'd1;
+        EX_alu_src2_sel_r <= 2'd1;
     end else begin
-        EX_fwd1_sel_r <= next_EX_fwd1_sel;
-        EX_fwd2_sel_r <= next_EX_fwd2_sel;
+        EX_fwd1_sel_r     <= next_EX_fwd1_sel;
+        EX_fwd2_sel_r     <= next_EX_fwd2_sel;
+        EX_alu_src1_sel_r <= next_EX_alu_src1_sel;
+        EX_alu_src2_sel_r <= next_EX_alu_src2_sel;
     end
 end
 
 Exec m_EX(
-    .clk              (clk), .rst_n            (rst_n), .en               (EX_en), .clear            (EX_clear),
+    .clk              (clk), .rst_n            (rst_n_ex), .en               (EX_en), .clear            (EX_clear),
     .EX_fwd1_sel_i    (EX_fwd1_sel_r), .EX_fwd2_sel_i (EX_fwd2_sel_r),
+    .EX_alu_src1_sel_i (EX_alu_src1_sel_r), .EX_alu_src2_sel_i (EX_alu_src2_sel_r),
     .is_impl_i        (is_impl), .pc_valid_i       (ID_pc_valid_out), .inst_i           (ID_inst_out),
     .pc_i             (ID_pc_out), .pc_p4_i          (ID_pc_p4_out), .reg_rd_data1_i   (reg_data1_out),
     .reg_rd_data2_i   (reg_data2_out), .imm_i            (decode_imm), .rd_i             (decode_rd),
@@ -414,7 +431,7 @@ Exec m_EX(
     .mem_ctrl_o       (EX_mem_ctrl_out), .is_j_o           (EX_is_j_out), .is_br_o          (EX_is_br_out),
     .ras_predicted_o  (EX_ras_predicted_out), .ras_predicted_pc_o (EX_ras_predicted_pc_out),
     .jalr_target_valid_o (EX_jalr_target_valid_out), .jalr_target_o (EX_jalr_target_out),
-    .br_taken_o       (br_taken), .br_taken_pc_o    (br_taken_pc), .ALU_ctrl_o       (EX_ALU_ctrl_out), .ALU_o            (ALU_out),
+    .br_taken_o       (br_taken), .br_taken_pc_o    (br_taken_pc), .ALU_sel1_o       (EX_ALU_sel1_out), .ALU_sel2_o       (EX_ALU_sel2_out), .ALU_ctrl_o       (EX_ALU_ctrl_out), .ALU_o            (ALU_out),
     .is_MUL_DIV_o     (EX_is_MUL_DIV_out), .MUL_DIV_ctrl_o   (EX_MUL_DIV_ctrl_out), .csr_rd_data_o    (csr_rd_data),
     .is_npu_o         (EX_is_npu_out), .bypass_sel_o     (EX_bypass_sel_out), .bypass_o         (bypass_out),
     .fetch_invalid_o  (EX_fetch_invalid_out),
@@ -556,7 +573,7 @@ assign buffer_valid = buffer_valid_r;
 assign buffer_pending_now_or_soon = buffer_valid | buffer_wr_en;
 
 EX_MEM_Reg m_EX_pending(
-    .clk (clk), .rst_n (rst_n),
+    .clk (clk), .rst_n (rst_n_ex),
     .en    (buffer_wr_en), .clear (1'b0),
 
     .pc_valid_i  (EX_pc_valid_out), .is_impl_i   (EX_is_impl_out),
@@ -584,7 +601,7 @@ EX_MEM_Reg m_EX_pending(
 // (PipelineCtrl.v's MEM_en only fires via "drain" when buffer_valid is set,
 // see PipelineCtrl.v), otherwise EX's live output exactly as before.
 EX_MEM_Reg m_EX_MEM(
-    .clk (clk), .rst_n (rst_n),
+    .clk (clk), .rst_n (rst_n_ex),
     .en    (MEM_en), .clear (MEM_clear),
 
     .pc_valid_i  (buffer_valid ? pending_pc_valid  : EX_pc_valid_out),
@@ -660,7 +677,7 @@ wire [31:0] cdma_addr, cdma_wdata, cdma_data_i;
 wire        cdma_valid_i, cdma_rd_o, cdma_wr_o;
 
 MEM m_MEM (
-    .clk_i (clk), .rst_i (rst_n),
+    .clk_i (clk), .rst_i (rst_n_mem),
 
     .req_i               (mem_req),
     .ex_mem_fast_elig_i  (EX_mem_fast_elig_out),
@@ -739,7 +756,7 @@ always @(posedge clk or negedge rst_n) begin
 end
 
 dcache_pro m_dcache (
-    .clk               (clk), .rst_n             (rst_n), .cpu_daddr_i       (mem_dcache_daddr),
+    .clk               (clk), .rst_n             (rst_n_mem), .cpu_daddr_i       (mem_dcache_daddr),
     .cpu_fast_daddr_i  (mem_dcache_fast_daddr), .cpu_fast_sel_i (mem_dcache_fast_sel),
     .cpu_data_i        (mem_dcache_data), .mask_i            (mem_dcache_mask), .cpu_req_wr        (mem_dcache_req_wr),
     .cpu_req_rd        (mem_dcache_req_rd), .cpu_data_o        (dcache_in_value_i), .dcache_rdy_o      (),
@@ -769,7 +786,7 @@ wire        WB_is_impl_out, WB_pc_valid_out;
 wire [31:0] WB_pc_out;
 
 Writeback m_WB(
-    .clk (clk), .rst_n (rst_n), .en (WB_en), .clear (WB_clear),
+    .clk (clk), .rst_n (rst_n_mem), .en (WB_en), .clear (WB_clear),
 
     .is_impl_i   (wb_is_impl), .pc_valid_i  (wb_pc_valid),
     .pc_i        (wb_pc_p4 - 32'd4), .pc_p4_i     (wb_pc_p4),
