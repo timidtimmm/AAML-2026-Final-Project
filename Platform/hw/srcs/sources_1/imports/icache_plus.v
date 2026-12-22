@@ -48,7 +48,7 @@ module icache_plus(
     // Explicit one-hot encoding keeps flush_i to a single final LUT into cs.
     localparam [3:0] IDLE = 4'b0001, RM = 4'b0010, UPDATE = 4'b0100, RECOMP = 4'b1000;
     (* fsm_encoding = "none" *) reg [3:0] cs;
-    (* equivalent_register_removal = "no" *) reg cs0_w0_lo, cs0_w0_hi, cs0_w1_lo, cs0_w1_hi;
+    (* equivalent_register_removal = "no" *) reg cs0_w0_lo, cs0_w0_hi, cs0_w1_lo, cs0_w1_hi, cs0_v0, cs0_v1;
     (* dont_touch = "yes" *) wire idle_miss_nf = cs[0] & fetch_vld & sram_ready & ~hit & ~invalidate_i;
     (* dont_touch = "yes" *) wire next_cs0_nf  = (cs[0] & ~idle_miss_nf) | (cs[2] & rm_complete & ~rm_success) | cs[3];
     (* dont_touch = "yes" *) wire cs1_stay     = cs[1] & ~rm_rdy;
@@ -65,6 +65,8 @@ module icache_plus(
     wire [6:0] cache_idx_w0_hi = cs0_w0_hi ? idx_i : mem_addr[11:5];
     wire [6:0] cache_idx_w1_lo = cs0_w1_lo ? idx_i : mem_addr[11:5];
     wire [6:0] cache_idx_w1_hi = cs0_w1_hi ? idx_i : mem_addr[11:5];
+    wire [6:0] cache_idx_v0    = cs0_v0    ? idx_i : mem_addr[11:5];
+    wire [6:0] cache_idx_v1    = cs0_v1    ? idx_i : mem_addr[11:5];
     wire [6:0] cache_idx_d     = cs[0]     ? idx_i : mem_addr[11:5];
     assign cache_idx = cache_idx_d;
     assign cache_ofs = cs[0] ? ofs_i : mem_addr[4:0];
@@ -76,6 +78,7 @@ module icache_plus(
             cs <= IDLE;
             cs0_w0_lo <= 1'b1; cs0_w0_hi <= 1'b1;
             cs0_w1_lo <= 1'b1; cs0_w1_hi <= 1'b1;
+            cs0_v0 <= 1'b1; cs0_v1 <= 1'b1;
             req_rm <= 0; fifo_en <= 0;
             {wr_vld1, wr_vld0} <= 2'b00; vld_i <= 0; i_exception <= 0;
             mem_addr <= 0; icache_vld_o <= 0; invld_s <= 0; flush_s <= 0;
@@ -84,6 +87,7 @@ module icache_plus(
             cs[0] <= next_cs0;
             cs0_w0_lo <= next_cs0; cs0_w0_hi <= next_cs0;
             cs0_w1_lo <= next_cs0; cs0_w1_hi <= next_cs0;
+            cs0_v0 <= next_cs0; cs0_v1 <= next_cs0;
             cs[1] <= next_cs1;
             cs[2] <= (cs[1] &  rm_rdy)   | (cs[2] & ~rm_complete);
             cs[3] <= (cs[2] &  rm_complete & rm_success);
@@ -128,6 +132,6 @@ module icache_plus(
     end
     
     fifo_block1bx256 f0(.clk(clk), .en(fifo_en), .index(cache_idx), .fifo(fifo));    
-    way_32Bx256 w0(.clk(clk), .rst_n(rst_n), .invalidate(invalidate_i), .write(wr0), .wr_vld(wr_vld0), .tag_i(cache_tag), .index(cache_idx_w0_lo), .index_hi(cache_idx_w0_hi), .data_index(cache_idx_d), .word_offset(cache_ofs[4:2]), .mem_data(mem_data), .vld_i(vld_i), .tag_o(tag_0), .cpu_inst_o(cpu_inst_0), .vld_o(vld_0));
-    way_32Bx256 w1(.clk(clk), .rst_n(rst_n), .invalidate(invalidate_i), .write(wr1), .wr_vld(wr_vld1), .tag_i(cache_tag), .index(cache_idx_w1_lo), .index_hi(cache_idx_w1_hi), .data_index(cache_idx_d), .word_offset(cache_ofs[4:2]), .mem_data(mem_data), .vld_i(vld_i), .tag_o(tag_1), .cpu_inst_o(cpu_inst_1), .vld_o(vld_1));
+    way_32Bx256 w0(.clk(clk), .rst_n(rst_n), .invalidate(invalidate_i), .write(wr0), .wr_vld(wr_vld0), .tag_i(cache_tag), .index(cache_idx_w0_lo), .index_hi(cache_idx_w0_hi), .vld_index(cache_idx_v0), .data_index(cache_idx_d), .word_offset(cache_ofs[4:2]), .mem_data(mem_data), .vld_i(vld_i), .tag_o(tag_0), .cpu_inst_o(cpu_inst_0), .vld_o(vld_0));
+    way_32Bx256 w1(.clk(clk), .rst_n(rst_n), .invalidate(invalidate_i), .write(wr1), .wr_vld(wr_vld1), .tag_i(cache_tag), .index(cache_idx_w1_lo), .index_hi(cache_idx_w1_hi), .vld_index(cache_idx_v1), .data_index(cache_idx_d), .word_offset(cache_ofs[4:2]), .mem_data(mem_data), .vld_i(vld_i), .tag_o(tag_1), .cpu_inst_o(cpu_inst_1), .vld_o(vld_1));
 endmodule

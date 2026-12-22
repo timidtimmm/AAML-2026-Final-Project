@@ -984,6 +984,7 @@ module NPU (
     reg [7:0]  sb_d, sb_d1;
     reg [30:0] sb_sc3, sb_sc4, sb_sc5;
     reg [4:0]  sb_ex3, sb_ex4, sb_ex5, sb_ex6, sb_ex7;
+    reg [31:0] sb_msk7, sb_half7;
     reg [31:0] sb_e, sb_e1, sb_e_r, sb_e1_r;
     reg [31:0] sb_r, sb_r1;
     reg [23:0] sres;
@@ -1091,16 +1092,17 @@ module NPU (
         sb_sc5  <= sb_sc4;
         sb_ex5  <= sb_ex4;
         // 5, 6: multiply uses shared qp[2..3]/qp2[2..3]; track exponent alongside.
-        sb_ex6 <= sb_ex5;
-        sb_ex7 <= sb_ex6;
+        sb_ex6   <= sb_ex5;
+        sb_ex7   <= sb_ex6;
+        sb_msk7  <= (32'd1 << sb_ex6) - 32'd1;
+        sb_half7 <= ((32'd1 << sb_ex6) - 32'd1) >> 1;
         // 7：h = (p + 2^30) >> 31；RoundingDivideByPOT(h, exponent)（h ≥ 0）
         begin : smx_rdbp
-            reg [31:0] h, h1, msk;
-            msk = (32'd1 << sb_ex7) - 32'd1;
-            h   = {1'b0, qph[2][30:0]};
-            sb_r <= (h >> sb_ex7) + (((h & msk) > (msk >> 1)) ? 32'd1 : 32'd0);
-            h1  = {1'b0, qph[3][30:0]};
-            sb_r1 <= (h1 >> sb_ex7) + (((h1 & msk) > (msk >> 1)) ? 32'd1 : 32'd0);
+            reg [31:0] h, h1;
+            h     = {1'b0, qph[2][30:0]};
+            sb_r  <= (h >> sb_ex7) + (((h & sb_msk7) > sb_half7) ? 32'd1 : 32'd0);
+            h1    = {1'b0, qph[3][30:0]};
+            sb_r1 <= (h1 >> sb_ex7) + (((h1 & sb_msk7) > sb_half7) ? 32'd1 : 32'd0);
         end
         // 8：打包
         if (sbv8 && !s_push) begin
@@ -1109,11 +1111,9 @@ module NPU (
         end
     end
 
-    // 8：-128、clamp（結果 ≥ -128）
-    wire [31:0] s_o_raw  = sb_r - 32'd128;
-    wire [7:0]  s_o      = ($signed(s_o_raw) > 32'sd127) ? 8'd127 : s_o_raw[7:0];
-    wire [31:0] s_o1_raw = sb_r1 - 32'd128;
-    wire [7:0]  s_o1     = ($signed(s_o1_raw) > 32'sd127) ? 8'd127 : s_o1_raw[7:0];
+    // 8：-128、clamp（sb_r in [0, 2^31-1]：>= 256 clamps to 127; 0..255 minus 128 flips bit 7）
+    wire [7:0]  s_o  = (|sb_r[31:8])  ? 8'd127 : {~sb_r[7],  sb_r[6:0]};
+    wire [7:0]  s_o1 = (|sb_r1[31:8]) ? 8'd127 : {~sb_r1[7], sb_r1[6:0]};
     assign s_push = sbv8 && ((sbd8 ? (sbj8 == 2'd2) : (sbj8 == 2'd3)) || sbl8);
     assign s_word = sbd8 ? ((sbj8 == 2'd0) ? {16'd0, s_o1, s_o} : {s_o1, s_o, sres[15:0]}) :
                     (sbj8 == 2'd0) ? {24'd0, s_o} :
