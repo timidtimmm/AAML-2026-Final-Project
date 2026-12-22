@@ -302,7 +302,9 @@ module NPU (
     wire       set_cmd    = (state == S_IDLE) && (NPU_start || cmd_pend) && (cf3 == F3_SET);
     wire       sm_set_cmd = (state == S_IDLE) && (NPU_start || cmd_pend) && (cf3 == F3_SMX);
     wire       load_x_cmd = (state == S_IDLE) && (NPU_start || cmd_pend) && (cf3 == F3_LOAD_X) && quiet;
-    wire       run_cmd    = (state == S_IDLE) && (NPU_start || cmd_pend) && (cf3 == F3_RUN) && !run_busy;
+    wire       run_cmd        = (state == S_IDLE) && (NPU_start || cmd_pend) && (cf3 == F3_RUN) && !run_busy;
+    wire       vread_slow_cmd = (state == S_IDLE) && (NPU_start || cmd_pend) && (cf3 == F3_VEC) && !funct7_i[0] && (rs1_i[1:0] == 2'd1) && vf_ne_r;
+    wire       rsum_cmd       = (state == S_IDLE) && (NPU_start || cmd_pend) && (cf3 == F3_VEC) && !funct7_i[0] && (rs1_i[1:0] == 2'd3);
     (* max_fanout = 32 *) wire set_chan_en = set_cmd && (rs1_i[15:12] == 4'd0);
 
     // ---- requant 參數（SET 設定）----
@@ -1674,6 +1676,14 @@ module NPU (
                 run_pend   <= !(rs2_i[9:1] == 9'd0 || (rs1_i[8:0] + rs1_i[16]) == 9'd0);
                 npu_done_r <= 1'b1;
             end
+            if (vread_slow_cmd) begin
+                npu_out_r  <= vfifo[vf_rd];
+                npu_done_r <= 1'b1;
+            end
+            if (rsum_cmd) begin
+                npu_out_r  <= rsum_mem[rs2_i[7:0]];
+                npu_done_r <= 1'b1;
+            end
 
             case (state)
                 S_IDLE: if (npu_cmd) begin
@@ -1711,12 +1721,7 @@ module NPU (
                         F3_SET: ;
                         F3_VEC: begin
                             if (funct7_i[0] || rs1_i[1:0] == 2'd1) begin   // READ
-                                if (vf_cnt != 6'd0) begin
-                                    if (!funct7_i[0]) begin
-                                        npu_out_r  <= vfifo[vf_rd];
-                                        npu_done_r <= 1'b1;
-                                    end
-                                end else begin
+                                if (vf_cnt == 6'd0) begin
                                     state            <= S_VPOP;
                                     npu_state_idle_r <= 1'b0;
                                     npu_state_vpop_r <= 1'b1;
@@ -1727,10 +1732,7 @@ module NPU (
                                     npu_state_idle_r <= 1'b0;
                                     npu_state_vpop_r <= 1'b0;
                                 end
-                                2'd3: begin              // READ_RSUM
-                                    npu_out_r  <= rsum_mem[rs2_i[7:0]];
-                                    npu_done_r <= 1'b1;
-                                end
+                                2'd3: ;   // handled above via rsum_cmd
                                 default: begin           // STOP
                                     v_active         <= v_active && v_nof;
                                     q_active         <= 1'b0;

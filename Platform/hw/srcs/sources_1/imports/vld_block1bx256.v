@@ -19,17 +19,17 @@ module vld_block1bx256(
     input invalidate, 
     input write,
     input vld_i,
-    input [7:0] index,
+    input [6:0] index,
     output vld_o
 );
     
-    reg [255:0] valid_array;
+    reg [127:0] valid_array;
 
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
-            valid_array <= 256'b0;      
+            valid_array <= 128'b0;      
         end else if (invalidate) begin
-            valid_array <= 256'b0;
+            valid_array <= 128'b0;
         end else if (write) begin
             valid_array[index] <= vld_i; 
         end

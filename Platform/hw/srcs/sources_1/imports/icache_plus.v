@@ -21,18 +21,18 @@ module icache_plus(
 );
     reg fifo_en; wire fifo; reg wr0, wr1; reg [255:0] mem_data;
     wire [31:0] cpu_inst_0, cpu_inst_1;
-    wire [18:0] cache_tag; wire [7:0] cache_idx; wire [4:0] cache_ofs;
-    wire [18:0] tag_i; wire [7:0] idx_i; wire [4:0] ofs_i;
+    wire [19:0] cache_tag; wire [6:0] cache_idx; wire [4:0] cache_ofs;
+    wire [19:0] tag_i; wire [6:0] idx_i; wire [4:0] ofs_i;
     assign {tag_i, idx_i, ofs_i} = fetch_addr;
     
-    reg [8:0] sram_working_idx;
+    reg [7:0] sram_working_idx;
     always @(posedge clk or negedge rst_n) begin
-        if (!rst_n) sram_working_idx <= 9'h1FF;
-        else sram_working_idx <= cache_idx;
+        if (!rst_n) sram_working_idx <= 8'hFF;
+        else sram_working_idx <= {1'b0, cache_idx};
     end
-    wire sram_ready = (idx_i == sram_working_idx);
+    wire sram_ready = ({1'b0, idx_i} == sram_working_idx);
 
-    reg [1:0] vld_out_inst; wire [18:0] tag_0, tag_1; wire vld_0, vld_1;
+    reg [1:0] vld_out_inst; wire [19:0] tag_0, tag_1; wire vld_0, vld_1;
     wire match1 = vld_1 & (tag_i == tag_1);
     wire match0 = vld_0 & (tag_i == tag_0);
     wire hit = (match1 | match0) & sram_ready;
@@ -52,12 +52,12 @@ module icache_plus(
 
     assign icache_rdy_o = cs[0] && (!fetch_vld || hit || invalidate_i);
 
-    assign cache_tag = cs[0] ? tag_i : mem_addr[31:13];
-    wire [7:0] cache_idx_w0_lo = cs0_w0_lo ? idx_i : mem_addr[12:5];
-    wire [7:0] cache_idx_w0_hi = cs0_w0_hi ? idx_i : mem_addr[12:5];
-    wire [7:0] cache_idx_w1_lo = cs0_w1_lo ? idx_i : mem_addr[12:5];
-    wire [7:0] cache_idx_w1_hi = cs0_w1_hi ? idx_i : mem_addr[12:5];
-    wire [7:0] cache_idx_d     = cs[0]     ? idx_i : mem_addr[12:5];
+    assign cache_tag = cs[0] ? tag_i : mem_addr[31:12];
+    wire [6:0] cache_idx_w0_lo = cs0_w0_lo ? idx_i : mem_addr[11:5];
+    wire [6:0] cache_idx_w0_hi = cs0_w0_hi ? idx_i : mem_addr[11:5];
+    wire [6:0] cache_idx_w1_lo = cs0_w1_lo ? idx_i : mem_addr[11:5];
+    wire [6:0] cache_idx_w1_hi = cs0_w1_hi ? idx_i : mem_addr[11:5];
+    wire [6:0] cache_idx_d     = cs[0]     ? idx_i : mem_addr[11:5];
     assign cache_idx = cache_idx_d;
     assign cache_ofs = cs[0] ? ofs_i : mem_addr[4:0];
     

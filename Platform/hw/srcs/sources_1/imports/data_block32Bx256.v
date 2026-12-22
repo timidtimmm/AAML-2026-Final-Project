@@ -26,7 +26,7 @@ module data_block32Bx256(
     input clk,
     input mem_wr,
     input [255:0]mem_data,
-    input [7:0]index,
+    input [6:0]index,
     input [2:0]word_ofs,
     output [31:0]cpu_inst_o
 );
@@ -49,9 +49,9 @@ module data_block32Bx256(
             ) b (
                 .clk(clk), 
                 .we(mem_wr), 
-                .waddr(index), 
+                .waddr({1'b0, index}), 
                 .din(data_i[j]), 
-                .raddr(index), 
+                .raddr({1'b0, index}), 
                 .dout(data_o[j])
             );
         end

@@ -125,8 +125,10 @@ module dcache_pro(
 	wire vld_0,vld_1;
     wire tag_eq0 = (tag_i == tag_0);
     wire tag_eq1 = (tag_i == tag_1);
-    wire match1  = vld_1 & tag_eq1;
-    wire match0  = vld_0 & tag_eq0;
+    (* dont_touch = "yes" *) wire match1_way = vld_1 & tag_eq1;
+    (* dont_touch = "yes" *) wire match0_way = vld_0 & tag_eq0;
+    (* dont_touch = "yes" *) wire match1     = vld_1 & tag_eq1;
+    (* dont_touch = "yes" *) wire match0     = vld_0 & tag_eq0;
 	wire match = match0 | match1;
 	wire comp_mode = cpu_req_rd | cpu_req_wr;
     wire hit =  comp_mode & match;
@@ -200,7 +202,7 @@ module dcache_pro(
 
 	// fence.i whole-cache writeback walk state
 	reg [5:0]walk_idx;
-	(* max_fanout = 8, equivalent_register_removal = "no" *) reg [5:0] non_idle_idx_w0, non_idle_idx_w1, non_idle_idx_d;
+	(* max_fanout = 8, equivalent_register_removal = "no" *) reg [5:0] non_idle_idx_w0, non_idle_idx_w0_hi, non_idle_idx_w1, non_idle_idx_w1_hi, non_idle_idx_d;
 	reg walk_way;
 	reg [20:0]walk_tag;
 	wire walk_dty0 = vld_0 & dty_0;
@@ -210,17 +212,21 @@ module dcache_pro(
 	always@(posedge clk or negedge rst_n)begin
 		if(!rst_n)begin
 			walk_idx <= 0;
-			non_idle_idx_w0 <= 6'd0;
-			non_idle_idx_w1 <= 6'd0;
-			non_idle_idx_d  <= 6'd0;
+			non_idle_idx_w0    <= 6'd0;
+			non_idle_idx_w0_hi <= 6'd0;
+			non_idle_idx_w1    <= 6'd0;
+			non_idle_idx_w1_hi <= 6'd0;
+			non_idle_idx_d     <= 6'd0;
 			walk_way <= 0;
 			walk_tag <= 0;
 		end
 		else if(cs == IDLE)begin
 			walk_idx <= 0;
-			non_idle_idx_w0 <= clean_all_i ? 6'd0 : idx_i;
-			non_idle_idx_w1 <= clean_all_i ? 6'd0 : idx_i;
-			non_idle_idx_d  <= clean_all_i ? 6'd0 : idx_i;
+			non_idle_idx_w0    <= clean_all_i ? 6'd0 : idx_i;
+			non_idle_idx_w0_hi <= clean_all_i ? 6'd0 : idx_i;
+			non_idle_idx_w1    <= clean_all_i ? 6'd0 : idx_i;
+			non_idle_idx_w1_hi <= clean_all_i ? 6'd0 : idx_i;
+			non_idle_idx_d     <= clean_all_i ? 6'd0 : idx_i;
 		end
 		else if(cs == CL_SCAN)begin
 			if(walk_dty0 | walk_dty1)begin
@@ -229,9 +235,11 @@ module dcache_pro(
 			end
 			else begin
 				walk_idx <= walk_idx + 1;
-				non_idle_idx_w0 <= walk_idx + 6'd1;
-				non_idle_idx_w1 <= walk_idx + 6'd1;
-				non_idle_idx_d  <= walk_idx + 6'd1;
+				non_idle_idx_w0    <= walk_idx + 6'd1;
+				non_idle_idx_w0_hi <= walk_idx + 6'd1;
+				non_idle_idx_w1    <= walk_idx + 6'd1;
+				non_idle_idx_w1_hi <= walk_idx + 6'd1;
+				non_idle_idx_d     <= walk_idx + 6'd1;
 			end
 		end
 	end
@@ -614,9 +622,9 @@ module dcache_pro(
     // Per-quarter LUT5 index muxes keep each single-port RAM256X1S index bus at fo <= 20.
     // Per-half LUT5 index muxes keep each 64-set RAM64X1S index bus at fo <= 11.
     wire [5:0] cache_idx_w0    = cs_is_idle_w0    ? (cpu_fast_sel_i ? idx_fast : idx_slow) : non_idle_idx_w0;
-    wire [5:0] cache_idx_w0_hi = cs_is_idle_w0_hi ? (cpu_fast_sel_i ? idx_fast : idx_slow) : non_idle_idx_w0;
+    wire [5:0] cache_idx_w0_hi = cs_is_idle_w0_hi ? (cpu_fast_sel_i ? idx_fast : idx_slow) : non_idle_idx_w0_hi;
     wire [5:0] cache_idx_w1    = cs_is_idle_w1    ? (cpu_fast_sel_i ? idx_fast : idx_slow) : non_idle_idx_w1;
-    wire [5:0] cache_idx_w1_hi = cs_is_idle_w1_hi ? (cpu_fast_sel_i ? idx_fast : idx_slow) : non_idle_idx_w1;
+    wire [5:0] cache_idx_w1_hi = cs_is_idle_w1_hi ? (cpu_fast_sel_i ? idx_fast : idx_slow) : non_idle_idx_w1_hi;
     wire [5:0] cache_idx_d     = cs_is_idle_d     ? (cpu_fast_sel_i ? idx_fast : idx_slow) : non_idle_idx_d;
     (* dont_touch = "yes" *) wire [5:0] cache_idx_d0_0 = cs_is_idle_d ? (cpu_fast_sel_i ? idx_fast : idx_slow) : non_idle_idx_d;
     (* dont_touch = "yes" *) wire [5:0] cache_idx_d0_1 = cs_is_idle_d ? (cpu_fast_sel_i ? idx_fast : idx_slow) : non_idle_idx_d;
@@ -633,7 +641,7 @@ module dcache_pro(
         .clk(clk),
         .idle_wr_en(idle_wr_en),
         .recomp_wr(recomp_wr0),
-        .match_hit(match0),
+        .match_hit(match0_way),
         .mem_wr(mem_wr[0]),
 		.wr_vld(wr_vld[0]),
 		.wr_dty(wr_dty[0]),
@@ -662,7 +670,7 @@ module dcache_pro(
         .clk(clk),
         .idle_wr_en(idle_wr_en),
         .recomp_wr(recomp_wr1),
-        .match_hit(match1),
+        .match_hit(match1_way),
         .mem_wr(mem_wr[1]),
 		.wr_vld(wr_vld[1]),
 		.wr_dty(wr_dty[1]),

@@ -174,7 +174,7 @@ assign EX_clear = ex_clear_pre | (mem_wait_hit & ~mem_confirmed_hit_i);
 // bit. Dropping it removes that entire dcache-tag-compare depth from RAS's
 // clear/predict_valid_o/redirect_valid_o cone, which otherwise lands
 // directly on the frontend instruction buffer's wide CE fanout.
-assign ras_stall_clear_o = mem_busy_reg_i | (mem_busy_i & (buffer_valid_reg_i | ID_is_mem_op_i | ID_load_use_hazard_i));
+assign ras_stall_clear_o = mem_busy_i;
 assign ras_clear_o       = redirect_flush | ras_stall_clear_o;
 
 // ID_en must also assert on a flush for the usual reason: PipelineRegister's

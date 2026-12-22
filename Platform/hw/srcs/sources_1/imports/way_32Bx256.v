@@ -26,14 +26,14 @@ module way_32Bx256(
 	input invalidate,
     input write,
     input wr_vld,
-    input [18:0]tag_i,
-    input [7:0]index,
-    input [7:0]index_hi,
-    input [7:0]data_index,
+    input [19:0]tag_i,
+    input [6:0]index,
+    input [6:0]index_hi,
+    input [6:0]data_index,
     input [2:0]word_offset, // equal to the first three of 5 bits offset.
     input [255:0]mem_data,
     input vld_i,
-    output [18:0]tag_o,
+    output [19:0]tag_o,
     output [31:0]cpu_inst_o,
     output vld_o
 );
