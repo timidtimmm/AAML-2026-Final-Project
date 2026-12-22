@@ -125,10 +125,8 @@ module dcache_pro(
 	wire vld_0,vld_1;
     wire tag_eq0 = (tag_i == tag_0);
     wire tag_eq1 = (tag_i == tag_1);
-    (* dont_touch = "yes" *) wire match1_way = vld_1 & tag_eq1;
-    (* dont_touch = "yes" *) wire match0_way = vld_0 & tag_eq0;
-    (* dont_touch = "yes" *) wire match1     = vld_1 & tag_eq1;
-    (* dont_touch = "yes" *) wire match0     = vld_0 & tag_eq0;
+    wire match1  = vld_1 & tag_eq1;
+    wire match0  = vld_0 & tag_eq0;
 	wire match = match0 | match1;
 	wire comp_mode = cpu_req_rd | cpu_req_wr;
     wire hit =  comp_mode & match;
@@ -641,7 +639,7 @@ module dcache_pro(
         .clk(clk),
         .idle_wr_en(idle_wr_en),
         .recomp_wr(recomp_wr0),
-        .match_hit(match0_way),
+        .tag_eq(tag_eq0),
         .mem_wr(mem_wr[0]),
 		.wr_vld(wr_vld[0]),
 		.wr_dty(wr_dty[0]),
@@ -670,7 +668,7 @@ module dcache_pro(
         .clk(clk),
         .idle_wr_en(idle_wr_en),
         .recomp_wr(recomp_wr1),
-        .match_hit(match1_way),
+        .tag_eq(tag_eq1),
         .mem_wr(mem_wr[1]),
 		.wr_vld(wr_vld[1]),
 		.wr_dty(wr_dty[1]),

@@ -287,7 +287,7 @@ module NPU (
     reg        cmd_pend;
     wire [2:0] cf3 = funct3_i[2:0];
     wire       quiet = !ld_busy && !run_busy;
-    wire       q_busy = q_active || qv1 || qv2 || qv3 || qv4 || qv5 || qv6 || qv7 || qv8;
+    wire       q_busy = q_active || qv1 || qv2 || qv3 || qv4 || qv5 || qv6 || qv7 || qv8 || qv9;
     wire       cmd_ok = (cf3 == F3_LOAD_X) ? quiet :
                         (cf3 == F3_LOAD_W) ? (!ld_busy && !(run_busy && run_wb == rs2_i[24])) :
                         (cf3 == F3_RUN)    ? !run_busy :
@@ -325,14 +325,16 @@ module NPU (
     reg               q_active;
     reg [8:0]         q_rows, q_m;
     reg [2:0]         q_groups, q_g;
-    reg               qv1, qv2, qv3, qv4, qv5, qv6, qv7, qv8;
-    (* max_fanout = 8, equivalent_register_removal = "no" *) reg qv3_a0_lo, qv3_a0_hi, qv3_a1_lo, qv3_a1_hi;
+    reg               qv1, qv2, qv3, qv4, qv5, qv6, qv7, qv8, qv9;
+    (* max_fanout = 8, equivalent_register_removal = "no" *) reg qv4_a0_lo, qv4_a0_hi, qv4_a1_lo, qv4_a1_hi;
     (* max_fanout = 8 *) reg [2:0] qg1;
-    reg [2:0]         qg2, qg3, qg4, qg5, qg6, qg7, qg8;
+    reg [2:0]         qg2, qg3, qg4, qg5, qg6, qg7, qg8, qg9;
     reg               q_lut_en;
     reg [7:0]         qlut0 [0:255], qlut1 [0:255], qlut2 [0:255], qlut3 [0:255];
     reg [31:0]        q_word_lut;
     reg signed [16:0] q_csum [0:LANES-1];
+    reg signed [31:0] q_c [0:3];
+    reg signed [31:0] q_ch [0:3];
     reg signed [31:0] qsum [0:3];
     reg signed [31:0] qa [0:3];   // qsum << left
     reg signed [63:0] qp [0:3];   // qa * mult
@@ -427,8 +429,8 @@ module NPU (
     wire       a_ldg  = ld_busy && to_X && !to_B;
     wire       v_go   = v_active && (v_nof || (vf_cnt < (v_ln ? 6'd15 : 6'd21))) &&
                         (!a_ldg || ({1'b0, run_xa} + 17'd2 <= {1'b0, x_widx}));
-    // QSTART: 9 cycles in flight -> issue only below 23 entries (22 + 9 <= 31 < 32)
-    wire       q_go   = q_active && (vf_cnt < 6'd23);
+    // QSTART: 10 cycles in flight -> issue only below 22 entries (21 + 10 <= 31 < 32)
+    wire       q_go   = q_active && (vf_cnt < 6'd22);
 
     // 列總和：每 R 個結果（int8）加成一列，存進 rsum_mem（給 MEAN 用，省掉再讀一次輸出）
     reg [16:0] v_rlen;                  // R（0 = 不算）
@@ -627,7 +629,7 @@ module NPU (
     wire signed [31:0] v_o2     = ($signed({vr_2[31], vr_2}) < q_min_m_off) ? q_min : (($signed({vr_2[31], vr_2}) > q_max_m_off) ? q_max : v_o2_raw);
     wire signed [31:0] v_o3_raw = vr_3 + q_off;
     wire signed [31:0] v_o3     = ($signed({vr_3[31], vr_3}) < q_min_m_off) ? q_min : (($signed({vr_3[31], vr_3}) > q_max_m_off) ? q_max : v_o3_raw);
-    wire       q_push = qv8;
+    wire       q_push = qv9;
     wire       s_push;            // SMX pass B
     wire [31:0] s_word;
     wire       v_wdone = vv9 && (vq9_p ? 1'b1 : (vd9_p ? (vj9 == 2'd2) : (vj9 == 2'd3)));
@@ -1121,7 +1123,7 @@ module NPU (
     // Mutually exclusive across QSTART (qv3), SMX (sbv5), LayerNorm tail (v_ln), and non-LN VEC.
     // Pre-register 4-way mode select for sh_a2/sh_a3 and pre-register sh_b2/sh_b3 directly
     // 1 cycle early (using sb_sc4, lb_m, q_mult) to keep DSP inputs off LUT5 select paths.
-    wire [1:0] sh23_sel_next = qv2 ? 2'd3 : (sbv4 ? 2'd2 : (v_ln_r ? 2'd1 : 2'd0));
+    wire [1:0] sh23_sel_next = qv3 ? 2'd3 : (sbv4 ? 2'd2 : (v_ln_r ? 2'd1 : 2'd0));
     (* max_fanout = 8, equivalent_register_removal = "no" *) reg [1:0] sh23_sel_a2, sh23_sel_a3;
     always @(posedge clk or negedge npu_rst_n_r) begin
         if (!npu_rst_n_r) begin
@@ -1135,14 +1137,14 @@ module NPU (
 
     (* equivalent_register_removal = "no" *) reg signed [31:0] sh_b2_r, sh_b3_r;
     always @(posedge clk) begin
-        sh_b2_r <= qv2 ? q_mult : (sbv4 ? {1'b0, sb_sc4} : (v_ln_r ? lb_m : q_mult));
-        sh_b3_r <= qv2 ? q_mult : (sbv4 ? {1'b0, sb_sc4} : (v_ln_r ? lb_m : q_mult));
+        sh_b2_r <= qv3 ? q_mult : (sbv4 ? {1'b0, sb_sc4} : (v_ln_r ? lb_m : q_mult));
+        sh_b3_r <= qv3 ? q_mult : (sbv4 ? {1'b0, sb_sc4} : (v_ln_r ? lb_m : q_mult));
     end
 
-    wire signed [31:0] sh_a0 = {qv3_a0_hi ? qa[0][31:16] : va2[31:16],
-                                qv3_a0_lo ? qa[0][15:0]  : va2[15:0]};
-    wire signed [31:0] sh_a1 = {qv3_a1_hi ? qa[1][31:16] : va2_1[31:16],
-                                qv3_a1_lo ? qa[1][15:0]  : va2_1[15:0]};
+    wire signed [31:0] sh_a0 = {qv4_a0_hi ? qa[0][31:16] : va2[31:16],
+                                qv4_a0_lo ? qa[0][15:0]  : va2[15:0]};
+    wire signed [31:0] sh_a1 = {qv4_a1_hi ? qa[1][31:16] : va2_1[31:16],
+                                qv4_a1_lo ? qa[1][15:0]  : va2_1[15:0]};
     wire signed [31:0] sh_a2 = (sh23_sel_a2 == 2'd3) ? qa[2] :
                                (sh23_sel_a2 == 2'd2) ? {1'b0, sb_e_r[30:0]} :
                                (sh23_sel_a2 == 2'd1) ? ln_ba17 : va2_2;
@@ -1317,8 +1319,8 @@ module NPU (
             rc_m <= 9'd0;  rc_lane <= 5'd0;
             q_active <= 1'b0;  q_rows <= 9'd0;  q_m <= 9'd0;  q_groups <= 3'd0;  q_g <= 3'd0;
             qv1 <= 1'b0;  qv2 <= 1'b0;  qv3 <= 1'b0;  qv4 <= 1'b0;  qv5 <= 1'b0;  qv6 <= 1'b0;  qv7 <= 1'b0;  qg1 <= 3'd0;
-            qv3_a0_lo <= 1'b0;  qv3_a0_hi <= 1'b0;  qv3_a1_lo <= 1'b0;  qv3_a1_hi <= 1'b0;
-            qv8 <= 1'b0;  qg2 <= 3'd0;  qg3 <= 3'd0;  qg4 <= 3'd0;  qg5 <= 3'd0;  qg6 <= 3'd0;  qg7 <= 3'd0;  qg8 <= 3'd0;
+            qv4_a0_lo <= 1'b0;  qv4_a0_hi <= 1'b0;  qv4_a1_lo <= 1'b0;  qv4_a1_hi <= 1'b0;
+            qv8 <= 1'b0;  qv9 <= 1'b0;  qg2 <= 3'd0;  qg3 <= 3'd0;  qg4 <= 3'd0;  qg5 <= 3'd0;  qg6 <= 3'd0;  qg7 <= 3'd0;  qg8 <= 3'd0;  qg9 <= 3'd0;
             q_lut_en <= 1'b0;
             q_mult <= 32'sd0;  q_left <= 5'd0;  q_right <= 5'd0;
             q_off <= 32'sd0;  q_min <= -32'sd128;  q_max <= 32'sd127;  row_en <= 1'b0;
@@ -1337,6 +1339,7 @@ module NPU (
                 q_csum[qi] <= 17'sd0;
             end
             for (qi = 0; qi < 4; qi = qi + 1) begin
+                q_c[qi] <= 32'sd0;  q_ch[qi] <= 32'sd0;
                 qsum[qi] <= 32'sd0;  qa[qi] <= 32'sd0;  qr[qi] <= 32'sd0;
             end
         end else begin
@@ -1430,21 +1433,24 @@ module NPU (
                 end
             end
             qv1 <= q_go;  qg1 <= q_g;
-            qv2 <= qv1;  qv3 <= qv2;  qv4 <= qv3;  qv5 <= qv4;  qv6 <= qv5;  qv7 <= qv6;  qv8 <= qv7;
-            qv3_a0_lo <= qv2;  qv3_a0_hi <= qv2;  qv3_a1_lo <= qv2;  qv3_a1_hi <= qv2;
-            qg2 <= qg1;  qg3 <= qg2;  qg4 <= qg3;  qg5 <= qg4;  qg6 <= qg5;  qg7 <= qg6;  qg8 <= qg7;
+            qv2 <= qv1;  qv3 <= qv2;  qv4 <= qv3;  qv5 <= qv4;  qv6 <= qv5;  qv7 <= qv6;  qv8 <= qv7;  qv9 <= qv8;
+            qv4_a0_lo <= qv3;  qv4_a0_hi <= qv3;  qv4_a1_lo <= qv3;  qv4_a1_hi <= qv3;
+            qg2 <= qg1;  qg3 <= qg2;  qg4 <= qg3;  qg5 <= qg4;  qg6 <= qg5;  qg7 <= qg6;  qg8 <= qg7;  qg9 <= qg8;
             if (q_push) begin
                 for (qi = 0; qi < LANES; qi = qi + 1) begin
-                    if (qg8 == qi[4:2]) begin
+                    if (qg9 == qi[4:2]) begin
                         q_csum[qi] <= q_csum[qi] +
                                       {{9{q_word_lut[qi[1:0]*8 + 7]}}, q_word_lut[qi[1:0]*8 +: 8]};
                     end
                 end
             end
-            // 2a: sum C + chan + row; 2b: shift left (split to ease BRAM-to-shift timing).
+            // 2a: mux C_mem and pre-add chan + row in parallel; 2b: final add; 2c: shift left.
+            for (qi = 0; qi < 4; qi = qi + 1) begin
+                q_c[qi]  <= $signed(c_rd_ext[{qg1, qi[1:0]}]);
+                q_ch[qi] <= chan_ext[{qg1, qi[1:0]}] + (row_en ? row_q : 32'sd0);
+            end
             for (qi = 0; qi < 4; qi = qi + 1)
-                qsum[qi] <= $signed(c_rd_ext[{qg1, qi[1:0]}]) + chan_ext[{qg1, qi[1:0]}] +
-                            (row_en ? row_q : 32'sd0);
+                qsum[qi] <= q_c[qi] + q_ch[qi];
             for (qi = 0; qi < 4; qi = qi + 1)
                 qa[qi] <= qsum[qi] <<< q_left;
             // 5：SaturatingRoundingDoublingHighMul = (a*m + 2^30) >> 31；RoundingDivideByPOT
@@ -1874,7 +1880,7 @@ module NPU (
                 S_VDRAIN: begin
                     if (!v_active && !q_active && !sb_active &&
                           !(vv1 | vv2 | vv3 | vv4 | vv5 | vv6 | vv7 | vv8 | vv9 | vv10 | (|lnv) |
-                            qv1 | qv2 | qv3 | qv4 | qv5 | qv6 | qv7 | qv8 |
+                            qv1 | qv2 | qv3 | qv4 | qv5 | qv6 | qv7 | qv8 | qv9 |
                             sav1 | sav2 | sav3 | sav4 | sav5 | sa_mx_wr |
                             sbv1 | sbv2 | sbv3 | sbv4 | sbv5 | sbv6 | sbv7 | sbv8)) begin
                         state            <= S_DONE;

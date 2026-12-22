@@ -32,10 +32,11 @@ module icache_plus(
     end
     wire sram_ready = ({1'b0, idx_i} == sram_working_idx);
 
-    reg [1:0] vld_out_inst; wire [19:0] tag_0, tag_1; wire vld_0, vld_1;
-    wire match1 = vld_1 & (tag_i == tag_1);
-    wire match0 = vld_0 & (tag_i == tag_0);
-    wire hit = (match1 | match0) & sram_ready;
+    wire [19:0] tag_0, tag_1; wire vld_0, vld_1;
+    wire tag_eq1 = (tag_i == tag_1);
+    wire tag_eq0 = (tag_i == tag_0);
+    wire match1  = vld_1 & tag_eq1;
+    (* dont_touch = "yes" *) wire hit = ((vld_1 & tag_eq1) | (vld_0 & tag_eq0)) & sram_ready;
     assign hit_o = hit;
     
     reg invld_s, flush_s;
@@ -45,10 +46,14 @@ module icache_plus(
     localparam [3:0] IDLE = 4'b0001, RM = 4'b0010, UPDATE = 4'b0100, RECOMP = 4'b1000;
     (* fsm_encoding = "none" *) reg [3:0] cs;
     (* equivalent_register_removal = "no" *) reg cs0_w0_lo, cs0_w0_hi, cs0_w1_lo, cs0_w1_hi;
-    wire idle_miss_nf = cs[0] & fetch_vld & sram_ready & ~hit & ~invalidate_i;
-    wire start_rm     = idle_miss_nf & ~flush_i;
-    wire idle_hit_ok  = cs[0] & fetch_vld & sram_ready & hit & ~invalidate_i & ~flush_i;
-    wire next_cs0     = (cs[0] & ~start_rm) | (cs[2] & rm_complete & ~rm_success) | cs[3];
+    (* dont_touch = "yes" *) wire idle_miss_nf = cs[0] & fetch_vld & sram_ready & ~hit & ~invalidate_i;
+    (* dont_touch = "yes" *) wire next_cs0_nf  = (cs[0] & ~idle_miss_nf) | (cs[2] & rm_complete & ~rm_success) | cs[3];
+    (* dont_touch = "yes" *) wire cs1_stay     = cs[1] & ~rm_rdy;
+    (* dont_touch = "yes" *) wire idle_hit_nf  = cs[0] & fetch_vld & sram_ready & hit & ~invalidate_i;
+    wire start_rm    = idle_miss_nf & ~flush_i;
+    wire idle_hit_ok = idle_hit_nf  & ~flush_i;
+    wire next_cs0    = next_cs0_nf  | (cs[0] & flush_i);
+    wire next_cs1    = (idle_miss_nf & ~flush_i) | cs1_stay;
 
     assign icache_rdy_o = cs[0] && (!fetch_vld || hit || invalidate_i);
 
@@ -68,7 +73,7 @@ module icache_plus(
             cs <= IDLE;
             cs0_w0_lo <= 1'b1; cs0_w0_hi <= 1'b1;
             cs0_w1_lo <= 1'b1; cs0_w1_hi <= 1'b1;
-            vld_out_inst <= 0; req_rm <= 0; fifo_en <= 0;
+            req_rm <= 0; fifo_en <= 0;
             {wr_vld1, wr_vld0} <= 2'b00; vld_i <= 0; i_exception <= 0;
             mem_addr <= 0; icache_vld_o <= 0; invld_s <= 0; flush_s <= 0;
             cpu_inst_o <= 32'h00000013; // NOP
@@ -76,7 +81,7 @@ module icache_plus(
             cs[0] <= next_cs0;
             cs0_w0_lo <= next_cs0; cs0_w0_hi <= next_cs0;
             cs0_w1_lo <= next_cs0; cs0_w1_hi <= next_cs0;
-            cs[1] <= (cs[0] &  start_rm) | (cs[1] & ~rm_rdy);
+            cs[1] <= next_cs1;
             cs[2] <= (cs[1] &  rm_rdy)   | (cs[2] & ~rm_complete);
             cs[3] <= (cs[2] &  rm_complete & rm_success);
             case(cs)
@@ -86,7 +91,6 @@ module icache_plus(
                     cpu_inst_o <= match1 ? cpu_inst_1 : cpu_inst_0;
                     {wr_vld1, wr_vld0} <= 2'b00;
                     icache_vld_o <= idle_hit_ok;
-                    vld_out_inst <= idle_hit_ok ? {match1, match0} : 2'b00;
                     if (start_rm) begin
                         req_rm <= 1'b1;
                     end
@@ -108,7 +112,6 @@ module icache_plus(
                 RECOMP : begin 
                     fifo_en <= 0; {wr_vld1, wr_vld0} <= 2'b00;
                     icache_vld_o <= 0; 
-                    vld_out_inst <= 2'b00;
                 end
             endcase
         end

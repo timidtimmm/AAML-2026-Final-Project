@@ -17,7 +17,7 @@ wire [31:0] cmp_a = {u1[31] ^ ~cmp_op[2], u1[30:0]};
 wire [31:0] cmp_b = {u2[31] ^ ~cmp_op[2], u2[30:0]};
 wire        lt = (cmp_a < cmp_b);
 (* dont_touch = "yes" *) wire br_taken_ctrl = ((cmp_op[2:1] == 2'b00) ? eq : lt) ^ cmp_op[0];
-(* dont_touch = "yes" *) wire br_taken_pc_w = ((cmp_op[2:1] == 2'b00) ? eq : lt) ^ cmp_op[0];
+(* dont_touch = "yes" *) wire br_taken_pc_w = is_br & (((cmp_op[2:1] == 2'b00) ? eq : lt) ^ cmp_op[0]);
 assign br_taken    = br_taken_ctrl;
 assign br_taken_pc = br_taken_pc_w;
 

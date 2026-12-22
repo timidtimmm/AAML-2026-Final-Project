@@ -22,7 +22,7 @@ module Fetch_ctrl(
 );
     (* extract_enable = "no" *) reg [31:0] pc_reg;
 
-    wire normal_advance = ibus_hit_i && ibus_ready_i && !ibuf_almost_full_i;
+    (* dont_touch = "yes" *) wire normal_advance = ibus_hit_i && ibus_ready_i && !ibuf_almost_full_i;
     wire pc_en = redirect_valid_i || normal_advance;
 
     always @(posedge clk or negedge rst_n) begin

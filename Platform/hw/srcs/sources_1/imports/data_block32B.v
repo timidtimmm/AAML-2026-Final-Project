@@ -24,7 +24,8 @@ module data_block32B(
     input clk,
     input idle_wr_en,
     input recomp_wr,
-    input match_hit,
+    input vld_hit,
+    input tag_eq,
     input mem_wr,
     input [3:0]mask,
     input [23:0]index_4,
@@ -42,13 +43,21 @@ module data_block32B(
     wire [7:0] word_ena = (8'd1 << word_offset);
     wire [31:0] word_o [0:7];
 
+    // Distinct quarter hit-write enables keep tag_eq/vld_hit fanout at fo=8 per bank pair.
+    (* dont_touch = "yes" *) wire [3:0] idle_q_en = {
+        vld_hit & tag_eq & idle_wr_en & (word_offset[2:1] == 2'd3),
+        vld_hit & tag_eq & idle_wr_en & (word_offset[2:1] == 2'd2),
+        vld_hit & tag_eq & idle_wr_en & (word_offset[2:1] == 2'd1),
+        vld_hit & tag_eq & idle_wr_en & (word_offset[2:1] == 2'd0)
+    };
+
     // Keep tag_eq and BRAM write data selection decoupled for shallow write-enable LUTs.
     genvar j;
     generate
         for (j = 0; j < 8; j = j + 1) begin : ram_bank
             (* dont_touch = "yes" *) wire [3:0] non_tag_we  = mem_wr ? 4'hf : ((recomp_wr && word_ena[j]) ? mask : 4'b0000);
-            (* dont_touch = "yes" *) wire [3:0] idle_we_pre = (idle_wr_en && word_ena[j]) ? mask : 4'b0000;
-            wire [3:0] bank_we     = non_tag_we | (idle_we_pre & {4{match_hit}});
+            (* dont_touch = "yes" *) wire [3:0] idle_we_pre = (word_offset[0] == j[0]) ? mask : 4'b0000;
+            wire [3:0] bank_we     = non_tag_we | (idle_we_pre & {4{idle_q_en[j/2]}});
             wire [31:0] bank_din   = data_sel_mem ? mem_data_i[j*32 + 31 -: 32] : cpu_data_i;
             wire [5:0] bank_idx    = index_4[(j/2)*6 +: 6];
             SDPBRAMD #(
