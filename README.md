@@ -5,7 +5,7 @@
 ## Additional Comment
 
 - **編譯**：請使用 repo 內的 `Platform/sw/project.mk`（加入 `-flto`），以 `make prog && make run` 執行。Clock 為 130 MHz（`Platform/sw/app/platform_config.h`）。
-- **AXI write channel**：NPU 以原有的 AXI master 介面的 write channel 寫回 DDR，已取得助教同意。AXI 介面、位寬、設定與數量都沒有更動。
+- **AXI write channel**：NPU 以範本原有的 AXI master 介面的 write channel 寫回 DDR。AXI 介面、位寬、設定與數量都沒有更動。
 - **計算省略**：A～D 對任何輸入都與完整計算逐位元相同，理由見下方「計算省略」。B 已於 12/3 經助教在 Discord 確認。
 - **Prepare 階段的處理**：在 `AllocateTensors()` 執行、不計入 cycles 的處理全部列在下方「Prepare 階段的處理」，只使用模型本身的資料。
 - **跨 inference 的狀態**：只保留兩個以 attention mask 為 key 的 memo（attention 的計算計畫、QKᵀ 之後的合併查表），key 完全相同才沿用，不同就重算；不保留任何 tensor 值或輸出。詳見「Prepare 階段的處理」最後一段。
