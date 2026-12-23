@@ -363,6 +363,19 @@ module NPU (
     reg signed [31:0] qsum [0:3];
     reg signed [31:0] qa [0:3];   // qsum << left
     wire signed [31:0] qph [0:3]; // (a*b + 2^30) >>> 31 from npu_mul32_qph
+    wire signed [31:0] qpc [0:3]; // qph >>> (shift & ~3), with qpg / qps: top bit and OR of the rest of what was shifted out
+    wire        [3:0]  qpg, qps;
+    // RoundingDivideByPOT(qph, shift), finished from the coarse-shifted value: f = shift & 3
+    function signed [31:0] rdbp_fine(input signed [31:0] h, input g, input st, input [1:0] f);
+        reg rb, low;
+        reg signed [31:0] v;
+        begin
+            rb  = (f == 2'd0) ? g  : (f == 2'd1) ? h[0] : (f == 2'd2) ? h[1] : h[2];
+            low = (f == 2'd0) ? st : (g | st | (f[1] & h[0]) | ((f == 2'd3) & h[1]));
+            v   = h >>> f;     // on its own line: next to an unsigned operand, >>> would shift in zeros
+            rdbp_fine = v + {31'd0, rb & (~h[31] | low)};
+        end
+    endfunction
     reg signed [31:0] qr [0:3];   // RoundingDivideByPOT 之後
     wire [31:0] q_mask = (32'd1 << q_right) - 32'd1;
 
@@ -657,26 +670,17 @@ module NPU (
 
     // Final stage: add output offset, clamp in parallel using pre-registered bounds, and pack 1, 2, or 4 bytes per cycle.
     reg signed [32:0] q_min_m_off, q_max_m_off;
-    reg [31:0]        q_half_mask_r, q_rnd_sel_r, lb_half_mask_r, lb_rnd_sel_r;
-    reg [4:0]         q_rshift_m1, lb_rshift_m1;
-    // VEC's four requantizers each have their own copy of the shift amount and masks (short nets).
-    (* keep = "true", equivalent_register_removal = "no" *) reg [4:0]  vq_right [0:3];
-    (* keep = "true", equivalent_register_removal = "no" *) reg [31:0] vq_sel [0:3], vq_half [0:3];
+    // Each requantizer has its own copy of the fine shift amount (short nets).
+    (* keep = "true", equivalent_register_removal = "no" *) reg [1:0] vq_f [0:3], qr_f [0:3];
     integer vqk;
     always @(posedge clk)
         for (vqk = 0; vqk < 4; vqk = vqk + 1) begin
-            vq_right[vqk] <= q_right;
-            vq_sel[vqk]   <= (q_right == 5'd0) ? 32'd0 : (32'd1 << (q_right - 5'd1));
-            vq_half[vqk]  <= (q_right <= 5'd1) ? 32'd0 : ((32'd1 << (q_right - 5'd1)) - 32'd1);
+            vq_f[vqk] <= q_right[1:0];
+            qr_f[vqk] <= q_right[1:0];
         end
-    reg               q_r_nz, lb_r_nz;
     always @(posedge clk) begin
         q_min_m_off   <= $signed({q_min[31], q_min}) - $signed({q_off[31], q_off});
         q_max_m_off   <= $signed({q_max[31], q_max}) - $signed({q_off[31], q_off});
-        q_r_nz        <= (q_right != 5'd0);
-        q_rshift_m1   <= (q_right == 5'd0) ? 5'd0 : (q_right - 5'd1);
-        q_rnd_sel_r   <= (q_right == 5'd0) ? 32'd0 : (32'd1 << (q_right - 5'd1));
-        q_half_mask_r <= (q_right <= 5'd1) ? 32'd0 : ((32'd1 << (q_right - 5'd1)) - 32'd1);
     end
     wire signed [31:0] v_o_raw  = vr + q_off;
     wire signed [31:0] v_o      = ($signed({vr[31], vr}) < q_min_m_off) ? q_min : (($signed({vr[31], vr}) > q_max_m_off) ? q_max : v_o_raw);
@@ -811,17 +815,10 @@ module NPU (
         va2_1 <= vs1 <<< q_left;
         va2_2 <= vs2 <<< q_left;
         va2_3 <= vs3 <<< q_left;
-        begin : vrdbp
-            reg signed [31:0] h, h1, h2, h3;
-            h    = qph[0];
-            vr   <= (h >>> vq_right[0]) + (((|(h & vq_sel[0])) && (!h[31] || (|(h & vq_half[0])))) ? 32'sd1 : 32'sd0);
-            h1   = qph[1];
-            vr_1 <= (h1 >>> vq_right[1]) + (((|(h1 & vq_sel[1])) && (!h1[31] || (|(h1 & vq_half[1])))) ? 32'sd1 : 32'sd0);
-            h2   = qph[2];
-            vr_2 <= (h2 >>> vq_right[2]) + (((|(h2 & vq_sel[2])) && (!h2[31] || (|(h2 & vq_half[2])))) ? 32'sd1 : 32'sd0);
-            h3   = qph[3];
-            vr_3 <= (h3 >>> vq_right[3]) + (((|(h3 & vq_sel[3])) && (!h3[31] || (|(h3 & vq_half[3])))) ? 32'sd1 : 32'sd0);
-        end
+        vr    <= rdbp_fine(qpc[0], qpg[0], qps[0], vq_f[0]);
+        vr_1  <= rdbp_fine(qpc[1], qpg[1], qps[1], vq_f[1]);
+        vr_2  <= rdbp_fine(qpc[2], qpg[2], qps[2], vq_f[2]);
+        vr_3  <= rdbp_fine(qpc[3], qpg[3], qps[3], vq_f[3]);
     end
 
 
@@ -907,10 +904,6 @@ module NPU (
     wire signed [7:0] ln_g8, ln_xm14, ln_mm14;
     wire signed [7:0] ln_g8_1, ln_xm14_1, ln_mm14_1;
     always @(posedge clk) begin
-        lb_r_nz        <= (lb_r != 5'd0);
-        lb_rshift_m1   <= (lb_r == 5'd0) ? 5'd0 : (lb_r - 5'd1);
-        lb_rnd_sel_r   <= (lb_r == 5'd0) ? 32'd0 : (32'd1 << (lb_r - 5'd1));
-        lb_half_mask_r <= (lb_r <= 5'd1) ? 32'd0 : ((32'd1 << (lb_r - 5'd1)) - 32'd1);
         if (v_go) begin ln_c1 <= v_pa[8:0]; ln_r1 <= v_lr; end
         // 2
         ln_q2 <= lnR[ln_r1];
@@ -963,11 +956,9 @@ module NPU (
         ln_ba17   <= ln_d16 <<< lb_l;
         ln_ba17_1 <= ln_d16_1 <<< lb_l;
         begin : lnb_rdbp
-            reg signed [31:0] h, h1, v, v1;
-            h  = qph[2];
-            ln_br20   <= (h >>> lb_r)  + (((|(h  & lb_rnd_sel_r)) && (!h[31]  || (|(h  & lb_half_mask_r)))) ? 32'sd1 : 32'sd0);
-            h1 = qph[3];
-            ln_br20_1 <= (h1 >>> lb_r) + (((|(h1 & lb_rnd_sel_r)) && (!h1[31] || (|(h1 & lb_half_mask_r)))) ? 32'sd1 : 32'sd0);
+            reg signed [31:0] v, v1;
+            ln_br20   <= rdbp_fine(qpc[2], qpg[2], qps[2], lb_r[1:0]);
+            ln_br20_1 <= rdbp_fine(qpc[3], qpg[3], qps[3], lb_r[1:0]);
             v  = ln_br20 + lb_off;
             ln_b21   <= (v < lb_min) ? lb_min[7:0] : ((v > lb_max) ? lb_max[7:0] : v[7:0]);
             v1 = ln_br20_1 + lb_off;
@@ -1204,6 +1195,15 @@ module NPU (
         sh_b2_r <= qv3 ? q_mult : (sbv4 ? {1'b0, sb_sc4} : (v_ln_r ? lb_m : q_mult));
         sh_b3_r <= qv3 ? q_mult : (sbv4 ? {1'b0, sb_sc4} : (v_ln_r ? lb_m : q_mult));
     end
+    // Shift amount for units 2 and 3 (LayerNorm's bb or QSTART / VEC), delayed to the
+    // multiplier's last stage like the operands selected above.
+    reg        sh_ln0, sh_ln1;
+    reg [4:0]  sh_r23;
+    always @(posedge clk) begin
+        sh_ln0 <= !qv3 && v_ln_r;
+        sh_ln1 <= sh_ln0;
+        sh_r23 <= sh_ln1 ? lb_r : q_right;
+    end
 
     wire signed [31:0] sh_a0 = {qv4_a0_hi ? qa[0][31:16] : va2[31:16],
                                 qv4_a0_lo ? qa[0][15:0]  : va2[15:0]};
@@ -1216,10 +1216,10 @@ module NPU (
                                (sh23_sel_a3 == 2'd2) ? {1'b0, sb_e1_r[30:0]} :
                                (sh23_sel_a3 == 2'd1) ? ln_ba17_1 : va2_3;
     wire [6:0] vf_cnt_next = vf_cnt + (v_push ? 7'd1 : 7'd0) - (v_pop ? 7'd1 : 7'd0);
-    npu_mul32_qph u_qmul0 (.clk(clk), .a(sh_a0), .b(q_mult),  .qph(qph[0]));
-    npu_mul32_qph u_qmul1 (.clk(clk), .a(sh_a1), .b(q_mult),  .qph(qph[1]));
-    npu_mul32_qph u_qmul2 (.clk(clk), .a(sh_a2), .b(sh_b2_r), .qph(qph[2]));
-    npu_mul32_qph u_qmul3 (.clk(clk), .a(sh_a3), .b(sh_b3_r), .qph(qph[3]));
+    npu_mul32_qph u_qmul0 (.clk(clk), .a(sh_a0), .b(q_mult),  .sh(q_right), .qph(qph[0]), .qpc(qpc[0]), .qpg(qpg[0]), .qps(qps[0]));
+    npu_mul32_qph u_qmul1 (.clk(clk), .a(sh_a1), .b(q_mult),  .sh(q_right), .qph(qph[1]), .qpc(qpc[1]), .qpg(qpg[1]), .qps(qps[1]));
+    npu_mul32_qph u_qmul2 (.clk(clk), .a(sh_a2), .b(sh_b2_r), .sh(sh_r23), .qph(qph[2]), .qpc(qpc[2]), .qpg(qpg[2]), .qps(qps[2]));
+    npu_mul32_qph u_qmul3 (.clk(clk), .a(sh_a3), .b(sh_b3_r), .sh(sh_r23), .qph(qph[3]), .qpc(qpc[3]), .qpg(qpg[3]), .qps(qps[3]));
 
     // 每條 lane 自己的 W_mem、乘法、累加、C_mem
     wire [31:0]        c_rd       [0:LANES-1];
@@ -1549,12 +1549,8 @@ module NPU (
             for (qi = 0; qi < 4; qi = qi + 1)
                 qa[qi] <= qsum[qi] <<< q_left;
             // 5：SaturatingRoundingDoublingHighMul = (a*m + 2^30) >> 31；RoundingDivideByPOT
-            for (qi = 0; qi < 4; qi = qi + 1) begin : rdbp
-                reg signed [31:0] h;
-                h = qph[qi];
-                qr[qi] <= (h >>> q_right) +
-                          (((|(h & q_rnd_sel_r)) && (!h[31] || (|(h & q_half_mask_r)))) ? 32'sd1 : 32'sd0);
-            end
+            for (qi = 0; qi < 4; qi = qi + 1)
+                qr[qi] <= rdbp_fine(qpc[qi], qpg[qi], qps[qi], qr_f[qi]);
             // ===== 指令在等資源 =====
             if (state == S_IDLE && NPU_start && !cmd_ok) cmd_pend <= 1'b1;
             if (npu_cmd) cmd_pend <= 1'b0;
@@ -2290,8 +2286,14 @@ module npu_mul32_qph (
     input                    clk,
     input  signed [31:0]     a,
     input  signed [31:0]     b,
-    output reg signed [31:0] qph
+    input         [4:0]      sh,    // right shift of the rounding divide that follows (two cycles after a, b)
+    output reg signed [31:0] qph,
+    output reg signed [31:0] qpc,   // qph >>> {sh[4:2], 2'b00}
+    output reg               qpg,   // the highest bit that shift dropped
+    output reg               qps    // OR of the bits below it
 );
+    (* keep = "true" *) reg [2:0]  shc;
+    (* keep = "true" *) reg [26:0] low_mask;
     reg signed [31:0] a_r, b_r;
     wire signed [17:0] a_lo = {1'b0, a_r[16:0]};
     wire signed [14:0] a_hi = a_r[31:17];
@@ -2314,5 +2316,12 @@ module npu_mul32_qph (
         s0  <= $signed({18'd0, m00[33:17]}) + $signed({{2{m01[32]}}, m01}) + 35'sd8192;
         s1  <= $signed({{14{m10[32]}}, m10}) + $signed({m11, 17'd0});
         qph <= sum[45:14];
+        // The coarse half of the rounding shift fits after this addition; the fine
+        // half (0..3) and the rounding are done in the next stage (rdbp_fine).
+        shc      <= sh[4:2];
+        low_mask <= (sh[4:2] == 3'd0) ? 27'd0 : ((27'd1 << ({sh[4:2], 2'b00} - 5'd1)) - 27'd1);
+        qpc <= $signed(sum[45:14]) >>> {shc, 2'b00};
+        qpg <= (shc != 3'd0) && sum[14 + {shc, 2'b00} - 1];
+        qps <= |(sum[40:14] & low_mask);
     end
 endmodule

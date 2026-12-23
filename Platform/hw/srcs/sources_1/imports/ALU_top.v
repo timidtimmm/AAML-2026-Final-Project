@@ -5,13 +5,18 @@ module ALU_top(
     input [31:0] a,
     input [31:0] b,
     input        is_imm_i,
-    // The adder is the slowest part, so ADD/SUB and SLT/SLTU leave separately and
-    // join the result in its last multiplexer (Backend_top.v, EX_result_r).
+    // The adder and the shifters are the slowest parts, so their results leave
+    // separately and join in the last multiplexer (Backend_top.v, EX_result_r).
     output wire        is_add_o,   // ADD / SUB: the result is add_o
     output wire [31:0] add_o,
     output wire        is_slt_o,   // SLT / SLTU: the result is slt_o
     output wire        slt_o,
-    output reg  [31:0] out         // every other operation (0 for the four above)
+    output wire        is_shl_o,   // SLL
+    output wire        is_shr_o,   // SRL / SRA
+    input              shl_en_i,   // gated by the caller: sh_o is 0 unless one is set
+    input              shr_en_i,
+    output wire [31:0] sh_o,
+    output reg  [31:0] out         // every other operation (0 for all of the above)
 );
 
 // Explicit single 32-bit adder/subtractor shared across ADD, SUB, SLT, and SLTU.
@@ -32,7 +37,6 @@ wire [31:0] sll_s1 = (b[3:2] == 2'd0) ? sll_s0 :
                      (b[3:2] == 2'd1) ? {sll_s0[27:0], 4'b0} :
                      (b[3:2] == 2'd2) ? {sll_s0[23:0], 8'b0} :
                                         {sll_s0[19:0], 12'b0};
-wire [31:0] sll_out = b[4] ? {sll_s1[15:0], 16'b0} : sll_s1;
 
 wire        shr_fill = (ALU_ctrl == `ALU_SHIFTR_ARITH) & a[31];
 wire [31:0] shr_s0 = (b[1:0] == 2'd0) ? a :
@@ -43,16 +47,16 @@ wire [31:0] shr_s1 = (b[3:2] == 2'd0) ? shr_s0 :
                      (b[3:2] == 2'd1) ? {{4{shr_fill}}, shr_s0[31:4]} :
                      (b[3:2] == 2'd2) ? {{8{shr_fill}}, shr_s0[31:8]} :
                                         {{12{shr_fill}}, shr_s0[31:12]};
-wire [31:0] shr_out = b[4] ? {{16{shr_fill}}, shr_s1[31:16]} : shr_s1;
+assign is_shl_o = (ALU_ctrl == `ALU_SHIFTL);
+assign is_shr_o = (ALU_ctrl == `ALU_SHIFTR) || (ALU_ctrl == `ALU_SHIFTR_ARITH);
+assign sh_o = ({32{shl_en_i}} & (b[4] ? {sll_s1[15:0], 16'b0} : sll_s1)) |
+              ({32{shr_en_i}} & (b[4] ? {{16{shr_fill}}, shr_s1[31:16]} : shr_s1));
 
 always @(*) begin
     case (ALU_ctrl)
         `ALU_AND:              out = a & b;
         `ALU_OR:               out = a | b;
         `ALU_XOR:              out = a ^ b;
-        `ALU_SHIFTL:           out = sll_out;
-        `ALU_SHIFTR,
-        `ALU_SHIFTR_ARITH:     out = shr_out;
         default:               out = 32'b0;
     endcase
 end

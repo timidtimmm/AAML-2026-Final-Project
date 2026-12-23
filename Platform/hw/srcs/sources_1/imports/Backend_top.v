@@ -68,10 +68,11 @@ module Backend_top (
 	output [31:0] funct7_o
 );
 
-wire EX_done, EX_done_no_npu, EX_pc_valid_out, EX_is_br_out, EX_is_j_out, br_taken, br_taken_pc, EX_fetch_invalid_out;
+wire EX_done, EX_done_no_npu, EX_pc_valid_out, EX_is_br_out, EX_is_j_out, br_taken, br_taken_pc, br_eq, br_lt, EX_fetch_invalid_out;
 wire [31:0] ALU_out, EX_pc_out, EX_pc_p4_out;
-wire        ALU_is_add, ALU_is_slt, ALU_slt;
-wire [31:0] ALU_add;
+wire        ALU_is_add, ALU_is_slt, ALU_slt, ALU_is_shl, ALU_is_shr;
+wire [31:0] ALU_add, ALU_sh;
+(* keep = "true" *) wire EX_sel_add, EX_sel_slt, EX_sel_shl, EX_sel_shr;
 wire        ID_pred_taken_out, EX_pred_taken_out;
 wire EX_ras_predicted_out;
 wire [31:0] EX_ras_predicted_pc_out;
@@ -184,7 +185,12 @@ wire ras_stall_clear;
 // Boolean-equivalent to redirect_flush | ras_predict_valid, without hopping redirect_flush through RAS.
 (* dont_touch = "yes" *) wire redir_if_br1 = flush_if_br1 | ras_predict_raw;
 (* dont_touch = "yes" *) wire redir_if_br0 = flush_if_br0 | ras_predict_raw;
-assign redirect_valid_o = br_taken ? redir_if_br1 : redir_if_br0;
+// br_taken = (compare result) ^ cmp_op[0]: with that inversion folded into the two early
+// values, the comparator's outputs reach redirect_valid_o through a single LUT.
+(* keep = "true" *) wire br_use_eq   = (EX_cmp_op_out[2:1] == 2'b00);
+(* keep = "true" *) wire redir_if_c1 = EX_cmp_op_out[0] ? redir_if_br0 : redir_if_br1;
+(* keep = "true" *) wire redir_if_c0 = EX_cmp_op_out[0] ? redir_if_br1 : redir_if_br0;
+assign redirect_valid_o = (br_use_eq ? br_eq : br_lt) ? redir_if_c1 : redir_if_c0;
 // Pre-compute redirect_pc_o with JALR control_target decoupled from late br_taken.
 wire [31:0] resolve_br_target = EX_pc_out + EX_imm_out;
 wire [31:0] br_jal_target     = {resolve_br_target[31:2], 2'b00};
@@ -438,8 +444,9 @@ Exec m_EX(
     .mem_ctrl_o       (EX_mem_ctrl_out), .is_j_o           (EX_is_j_out), .is_br_o          (EX_is_br_out),
     .ras_predicted_o  (EX_ras_predicted_out), .ras_predicted_pc_o (EX_ras_predicted_pc_out),
     .jalr_target_valid_o (EX_jalr_target_valid_out), .jalr_target_o (EX_jalr_target_out),
-    .br_taken_o       (br_taken), .br_taken_pc_o    (br_taken_pc), .ALU_sel1_o       (EX_ALU_sel1_out), .ALU_sel2_o       (EX_ALU_sel2_out), .ALU_ctrl_o       (EX_ALU_ctrl_out), .ALU_o            (ALU_out),
+    .br_taken_o       (br_taken), .br_taken_pc_o    (br_taken_pc), .cmp_op_o         (EX_cmp_op_out), .br_eq_o          (br_eq), .br_lt_o          (br_lt), .ALU_sel1_o       (EX_ALU_sel1_out), .ALU_sel2_o       (EX_ALU_sel2_out), .ALU_ctrl_o       (EX_ALU_ctrl_out), .ALU_o            (ALU_out),
     .ALU_is_add_o     (ALU_is_add), .ALU_add_o        (ALU_add), .ALU_is_slt_o     (ALU_is_slt), .ALU_slt_o        (ALU_slt),
+    .ALU_is_shl_o     (ALU_is_shl), .ALU_is_shr_o     (ALU_is_shr), .ALU_shl_en_i     (EX_sel_shl), .ALU_shr_en_i     (EX_sel_shr), .ALU_sh_o         (ALU_sh),
     .is_MUL_DIV_o     (EX_is_MUL_DIV_out), .MUL_DIV_ctrl_o   (EX_MUL_DIV_ctrl_out), .csr_rd_data_o    (csr_rd_data),
     .is_npu_o         (EX_is_npu_out), .bypass_sel_o     (EX_bypass_sel_out), .bypass_o         (bypass_out),
     .fetch_invalid_o  (EX_fetch_invalid_out),
@@ -469,8 +476,8 @@ wire EX_is_mem_op = EX_mem_rd_en_out || EX_mem_wr_en_out ||
 // reg_wr_en_i is forced off for that departure cycle (see below), and the
 // real mem result is picked up later, straight from MEM.v, by the wb_* mux
 // further down instead of ever passing through this register.
-// The adder's outputs (ADD / SUB, SLT / SLTU) skip this multiplexer and join in
-// the last one below, so the carry chain is followed by one or two LUTs only.
+// The adder's and the shifters' results skip this multiplexer and join in the
+// last one below, so few LUTs follow the slow parts of the ALU.
 (* keep = "true" *) reg [31:0] EX_result_rest;
 always @(*) begin
     case (EX_reg_w_sel_out)
@@ -484,10 +491,15 @@ always @(*) begin
         default: EX_result_rest = 32'b0;
     endcase
 end
-(* keep = "true" *) wire EX_sel_add = (EX_reg_w_sel_out == 3'b001) && ALU_is_add;
-(* keep = "true" *) wire EX_sel_slt = (EX_reg_w_sel_out == 3'b001) && ALU_is_slt;
-(* keep = "true" *) wire EX_slt     = EX_sel_slt && ALU_slt;
-wire [31:0] EX_result_r = EX_sel_add ? ALU_add : {EX_result_rest[31:1], EX_result_rest[0] | EX_slt};
+assign EX_sel_add = (EX_reg_w_sel_out == 3'b001) && ALU_is_add;
+assign EX_sel_slt = (EX_reg_w_sel_out == 3'b001) && ALU_is_slt;
+assign EX_sel_shl = (EX_reg_w_sel_out == 3'b001) && ALU_is_shl;
+assign EX_sel_shr = (EX_reg_w_sel_out == 3'b001) && ALU_is_shr;
+(* keep = "true" *) wire [31:0] EX_shift = ALU_sh;   // 0 unless a shift is in EX
+(* keep = "true" *) wire        EX_slt   = EX_sel_slt && ALU_slt;
+(* keep = "true" *) wire        EX_low   = EX_result_rest[0] | EX_shift[0];
+wire [31:0] EX_result_r = EX_sel_add ? ALU_add
+                                     : {EX_result_rest[31:1] | EX_shift[31:1], EX_low | EX_slt};
 
 wire        MEM_pc_valid, MEM_is_impl;
 wire [31:0] MEM_pc_p4;

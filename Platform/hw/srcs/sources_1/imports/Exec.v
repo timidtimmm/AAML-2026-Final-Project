@@ -111,14 +111,22 @@ module Exec(
     ,output wire        ALU_sel1_o
     ,output wire        ALU_sel2_o
     ,output wire [3:0]  ALU_ctrl_o
-    ,output wire [31:0] ALU_o        // without ADD / SUB / SLT / SLTU (see ALU_top.v)
+    ,output wire [31:0] ALU_o        // without add, compare and shift (see ALU_top.v)
     ,output wire        ALU_is_add_o
     ,output wire [31:0] ALU_add_o
     ,output wire        ALU_is_slt_o
     ,output wire        ALU_slt_o
+    ,output wire        ALU_is_shl_o
+    ,output wire        ALU_is_shr_o
+    ,input  wire        ALU_shl_en_i
+    ,input  wire        ALU_shr_en_i
+    ,output wire [31:0] ALU_sh_o
     // Branch
     ,output wire        br_taken_o
     ,output wire        br_taken_pc_o
+    ,output wire [2:0]  cmp_op_o
+    ,output wire        br_eq_o
+    ,output wire        br_lt_o
 
     // load/store address + mask + rotated store-data, computed here instead of lsu.v (Phase 1 roadmap)
     ,output wire [31:0] mem_addr_o
@@ -159,7 +167,6 @@ module Exec(
 wire [31:0] reg_rd_data1_o;
 wire [31:0] reg_rd_data2_o;
 
-wire [2:0] cmp_op_o;
 wire [11:0] csr_addr_o;
 wire is_csr_o;
 wire SYS_done;
@@ -396,6 +403,11 @@ ALU_top m_ALU(
     .add_o(ALU_add_o),
     .is_slt_o(ALU_is_slt_o),
     .slt_o(ALU_slt_o),
+    .is_shl_o(ALU_is_shl_o),
+    .is_shr_o(ALU_is_shr_o),
+    .shl_en_i(ALU_shl_en_i),
+    .shr_en_i(ALU_shr_en_i),
+    .sh_o(ALU_sh_o),
     .out(ALU_o)
 );
 assign ALU_done = ALU_start;
@@ -411,14 +423,31 @@ BypassUnit m_BypassUnit(
 assign bypass_done = bypass_start;
 
 // Branch Unit =================
+// The comparator has its own copy of the forwarding muxes: shared with the
+// other users of current_fwd_data*, they became three LUTs in front of its carry chain.
+(* keep = "true" *) reg [31:0] br_src1, br_src2;
+always @(*) begin
+    case (EX_fwd1_sel)
+        2'd0:    br_src1 = wb_data_i;
+        2'd2:    br_src1 = MEM_fwd_data_i;
+        default: br_src1 = reg_rd_data1_o;
+    endcase
+    case (EX_fwd2_sel)
+        2'd0:    br_src2 = wb_data_i;
+        2'd2:    br_src2 = MEM_fwd_data_i;
+        default: br_src2 = reg_rd_data2_o;
+    endcase
+end
 wire Br_done;
 BranchUnit m_Branch(
     .is_br(is_br_o),
     .is_j(is_j_o),
     .cmp_op(cmp_op_o),
-    .reg_rd_data1(current_fwd_data1),
-    .reg_rd_data2(current_fwd_data2),
+    .reg_rd_data1(br_src1),
+    .reg_rd_data2(br_src2),
 
+    .eq_o(br_eq_o),
+    .lt_o(br_lt_o),
     .br_taken(br_taken_o),
     .br_taken_pc(br_taken_pc_o)
 );

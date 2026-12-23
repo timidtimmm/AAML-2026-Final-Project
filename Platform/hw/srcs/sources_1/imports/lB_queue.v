@@ -49,9 +49,9 @@ assign is_full = full;
 assign is_empty = empty;
 assign count_o = count;
 
-// Pre-compute next count/rd_ptr off early signals so late pop_i only drives one final mux LUT.
-(* dont_touch = "yes" *) wire [CNT_WIDTH-1:0] count_if_nopop = flush_i ? {CNT_WIDTH{1'b0}} : (push_ok ? (count + 1'b1) : count);
-(* dont_touch = "yes" *) wire [CNT_WIDTH-1:0] count_if_pop   = flush_i ? {CNT_WIDTH{1'b0}} : (push_ok ? count : (count - 1'b1));
+// Pre-compute next count/rd_ptr off early signals so late pop_i and flush_i only drive one final mux LUT.
+(* dont_touch = "yes" *) wire [CNT_WIDTH-1:0] count_if_nopop = push_ok ? (count + 1'b1) : count;
+(* dont_touch = "yes" *) wire [CNT_WIDTH-1:0] count_if_pop   = push_ok ? count : (count - 1'b1);
 (* dont_touch = "yes" *) wire [PTR_WIDTH-1:0] rd_ptr_next_p1 = rd_ptr + 1'b1;
 
 always @(posedge clk_i or negedge rst_n) begin
@@ -65,7 +65,7 @@ always @(posedge clk_i or negedge rst_n) begin
         else if (push_ok) wr_ptr <= wr_ptr + 1'b1;
 
         rd_ptr  <= flush_i ? {PTR_WIDTH{1'b0}} : (pop_ok ? rd_ptr_next_p1 : rd_ptr);
-        count   <= pop_ok ? count_if_pop : count_if_nopop;
+        count   <= flush_i ? {CNT_WIDTH{1'b0}} : (pop_ok ? count_if_pop : count_if_nopop);
         empty_r <= flush_i ? 1'b1 : (pop_ok ? (push_ok ? 1'b0 : (count == 1)) : (push_ok ? 1'b0 : empty_r));
     end
 end
