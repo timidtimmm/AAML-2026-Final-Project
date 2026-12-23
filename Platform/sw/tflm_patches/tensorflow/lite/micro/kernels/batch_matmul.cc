@@ -620,7 +620,7 @@ bool GemvRowInt8(const OpData& data, const RuntimeShape& lhs_s, const int8_t* lh
       for (int h = 0; h < H; ++h) {
         const int32_t pk = lhs[h * ls[2]] - zl;
         const int32_t zp = zr * (K * pk);   // zr * sum_k (P[k] - zl)
-        int8_t* op = out_final + h * N;
+        int32_t* ap = acc + h * N;
         for (int c = 0; c < N; ++c) {
           int32_t colsum;
           if (direct) {
@@ -630,11 +630,17 @@ bool GemvRowInt8(const OpData& data, const RuntimeShape& lhs_s, const int8_t* lh
             const uint32_t s = (j & 1) ? od[w] : ev[w];
             colsum = (int32_t)((j & 2) ? (s >> 16) : (s & 0xffff)) - bias;
           }
-          int32_t v = MultiplyByQuantizedMultiplier(pk * colsum - zp, q.output_multiplier,
+          ap[c] = pk * colsum - zp;
+        }
+      }
+      if (!npu_requant_s8(acc, rrow, q.output_multiplier, q.output_shift, q.output_zero_point,
+                          q.output_activation_min, q.output_activation_max, out_final)) {
+        for (int c = 0; c < rrow; ++c) {
+          int32_t v = MultiplyByQuantizedMultiplier(acc[c], q.output_multiplier,
                                                     q.output_shift) + q.output_zero_point;
           if (v < q.output_activation_min) v = q.output_activation_min;
           if (v > q.output_activation_max) v = q.output_activation_max;
-          op[c] = static_cast<int8_t>(v);
+          out_final[c] = static_cast<int8_t>(v);
         }
       }
       return true;
@@ -923,9 +929,12 @@ TfLiteStatus BatchMatMulEval(TfLiteContext* context, TfLiteNode* node) {
     const int8_t* px = bertplan::PvPaddedP(tflite::micro::GetTensorData<int8_t>(lhs),
                                            H * orig_lhs_shape.Dims(2), K);
     int8_t* pw = px ? bertplan::PvPaddedW(H * D, K) : nullptr;
+    // the padding of px is int8 softmax's zero point; it has to be P's too
+    if (px && op_data->quantization->lhs_zero_point != -128) abort();
     if (pw) {
       const int8_t* v = tflite::micro::GetTensorData<int8_t>(rhs);
-      if ((D & 3) == 0 && ((uintptr_t)v & 3) == 0) {
+      if (npu_transpose_s8(v, H, K, D, pw, Kp)) {
+      } else if ((D & 3) == 0 && ((uintptr_t)v & 3) == 0) {
         if (D == 64 && Kp == 128)
           PadTransposeV<64, 128>(v, pw, H, K, D, Kp);
         else

@@ -100,7 +100,7 @@ int8_t* BmmWritesTransposed(const void* out, int M, int N, int* row_stride);
 void BmmTransposedHead();
 
 // The residual ADD + LayerNorm on the NPU without writing x (fast_ops.h
-// VecState, LnTail): 0 = run the ops one by one.
+// LnChain): 0 = run the ops one by one.
 #ifndef NPU_LN_FUSE
 #define NPU_LN_FUSE 1
 #endif
@@ -114,7 +114,8 @@ void BmmTransposedHead();
 #define NPU_PV_PAD 1
 #endif
 // SOFTMAX running now, output `out` = rows x depth: the buffer to write P to
-// (row r at r * Kp, Kp = depth rounded up to 8, padding zero), or nullptr.
+// (row r at r * Kp, Kp = depth rounded up to 8, padding -128 = P's zero
+// point), or nullptr.
 int8_t* SoftmaxPadsP(const void* out, int rows, int depth);
 // BATCH_MATMUL running now, P = `p`: the padded P written by the SOFTMAX, or nullptr.
 const int8_t* PvPaddedP(const void* p, int rows, int depth);

@@ -63,6 +63,7 @@
 //                       rs1[31:28] = 4 START_B：pass B，依序算每個元素
 //                                    out = clamp(RDBP((scale * expT[max - x] + 2^30) >> 31, exponent) - 128)
 //                                    結果 4 個一組放進 FIFO，CPU 用 VEC READ 拿、VEC STOP 結束
+//                                    rs1[0] = 1：每列補到 4 的倍數；補的 byte 是 0，rs1[1] = 1 時是 -128（softmax 輸出的 zero point）
 //                       rs1[31:28] = 5 SET_TAB：rs1[8] = 0 → expT[rs1[7:0]] = rs2；1 → accT[rs1[7:0]] = rs2
 //                       和 TFLM 的 int8 softmax（gemmlowp）逐位元相同：表格由 CPU 用原本的公式算好，
 //                       d = max - x 超出有效範圍的格子填 0（sum 不加、輸出 -128）
@@ -1017,6 +1018,8 @@ module NPU (
 
     // pass B 管線：1 送出（讀列參數）→ 2 資料到（d）→ 3 查 expT → 4 乘 → 5 乘法管線 → 6 RDBP → 7 -128、打包
     reg        sm_pad4, sm_in_pad4;
+    reg        sm_padm;          // START_B rs1[1]: the padding bytes of pad4 are -128 instead of 0
+    wire [7:0] sm_fill = {sm_padm, 7'd0};
     reg [1:0]  sm_ob;
     wire [9:0] sm_rstep = sm_in_pad4 ? (({1'b0, sm_L} + 10'd3) & ~10'd3) : {1'b0, sm_L};
     reg [1:0]  sb_rj1, sb_rj2;
@@ -1164,10 +1167,10 @@ module NPU (
     wire [7:0]  s_o  = (|sb_r[31:8])  ? 8'd127 : {~sb_r[7],  sb_r[6:0]};
     wire [7:0]  s_o1 = (|sb_r1[31:8]) ? 8'd127 : {~sb_r1[7], sb_r1[6:0]};
     assign s_push = sbv10 && ((sbd10 ? (sbj10 == 2'd2) : (sbj10 == 2'd3)) || sbl10);
-    assign s_word = sbd10 ? ((sbj10 == 2'd0) ? {16'd0, s_o1, s_o} : {s_o1, s_o, sres[15:0]}) :
-                    (sbj10 == 2'd0) ? {24'd0, s_o} :
-                    (sbj10 == 2'd1) ? {16'd0, s_o, sres[7:0]} :
-                    (sbj10 == 2'd2) ? {8'd0, s_o, sres[15:0]} : {s_o, sres[23:0]};
+    assign s_word = sbd10 ? ((sbj10 == 2'd0) ? {sm_fill, sm_fill, s_o1, s_o} : {s_o1, s_o, sres[15:0]}) :
+                    (sbj10 == 2'd0) ? {sm_fill, sm_fill, sm_fill, s_o} :
+                    (sbj10 == 2'd1) ? {sm_fill, sm_fill, s_o, sres[7:0]} :
+                    (sbj10 == 2'd2) ? {sm_fill, s_o, sres[15:0]} : {s_o, sres[23:0]};
 
     // Shared 32x32 pipelined multipliers (no reset so Vivado absorbs qp/qp2 into DSP48E1 MREG/PREG).
     // Mutually exclusive across QSTART (qv3), SMX (sbv5), LayerNorm tail (v_ln), and non-LN VEC.
@@ -1391,7 +1394,7 @@ module NPU (
             q_lut_en <= 1'b0;
             q_mult <= 32'sd0;  q_left <= 5'd0;  q_right <= 5'd0;
             q_off <= 32'sd0;  q_min <= -32'sd128;  q_max <= 32'sd127;  row_en <= 1'b0;
-            sa_active <= 1'b0;  sb_active <= 1'b0;  sm_pad4 <= 1'b0;  sm_in_pad4 <= 1'b0;  sm_ob <= 2'd0;  sm_L <= 9'd1;  sm_rows <= 11'd0;
+            sa_active <= 1'b0;  sb_active <= 1'b0;  sm_pad4 <= 1'b0;  sm_padm <= 1'b0;  sm_in_pad4 <= 1'b0;  sm_ob <= 2'd0;  sm_L <= 9'd1;  sm_rows <= 11'd0;
             sm_ba <= 17'd0;  sm_rs <= 17'd0;  sm_rs_next <= 17'd0;  sm_c <= 9'd0;  sm_c_rem <= 9'd1;  sm_r <= 11'd0;  sm_ph <= 1'b0;
             sa_rem_ge2_r <= 1'b0;  sa_rem_ge4_r <= 1'b0;  sa_rem_hi_z_r <= 1'b1;  sb_rem_hi_z_r <= 1'b1;
             sm_done <= 11'd0;  sm_rd_r <= 11'd0;
@@ -1947,6 +1950,7 @@ module NPU (
                                 end
                                 4'd4: begin   // START_B: capture pad4, init pointers/WB on next cycle off state
                                     sm_pad4          <= rs1_i[0];
+                                    sm_padm          <= rs1_i[1];
                                     state            <= S_SMSTART_B;
                                     npu_state_idle_r <= 1'b0;
                                     npu_state_vpop_r <= 1'b0;

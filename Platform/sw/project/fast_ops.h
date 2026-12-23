@@ -437,40 +437,6 @@ inline VecRowSums& VecRows() {
 }
 
 // ---------------------------------------------------------------------------
-// LayerNorm chain (bert_plan): the residual ADD before a LayerNorm runs in
-// "keep" mode: the NPU writes its int8 results into B_mem (in place of its b
-// input) instead of returning them, so x never goes to memory. The
-// SQUARED_DIFFERENCE then reads x from B_mem ("use B": only the per-row mean
-// is loaded) and returns nothing either; the two MEANs use the row sums
-// (VecRowSums). Finally LnTail runs the last five ops of the LayerNorm in one
-// VEC pass (kind 4) with x still in B_mem. Host check builds (FASTOPS_VERIFY)
-// still write every tensor (from the NPU model) so the reference kernels can
-// compare.
-// ---------------------------------------------------------------------------
-enum { kVecNormal = 0, kVecKeep = 1, kVecUseB = 2 };
-struct VecState {
-  int mode;                 // set by bert_plan around one op
-  bool ran;                 // the last Vec call used `mode`
-  const int8_t* kept;       // tensor whose values are in B_mem (keep)
-  int kept_n, kept_op, kept_inf;
-  bool kept_valid;
-  const void* phantom[2];   // tensors never written (keep / use-B outputs, board builds)
-  long keeps, useb, tails;  // statistics
-};
-inline VecState& VecSt() {
-  static VecState v;   // .bss
-  return v;
-}
-inline bool IsPhantom(const void* p) {
-  const VecState& v = VecSt();
-  return p && (p == v.phantom[0] || p == v.phantom[1]);
-}
-}  // namespace fastops
-#if FASTOPS_VERIFY
-const int8_t* npu_model_vec_last();   // host_npu.cc
-#endif
-namespace fastops {
-
 struct LutShadow {
   const int32_t* vt1;
   const int32_t* vt2;
@@ -498,43 +464,23 @@ inline bool Vec(int kind, const int32_t* t1, const int32_t* t2, int32_t mult,
   if (n < 256) return false;   // small ops: setup would cost more than it saves
   int Ha, Pa, Hb, Pb;
   if (!VecPattern(d1, eo, &Ha, &Pa) || !VecPattern(d2, eo, &Hb, &Pb)) return false;
-  VecState& vs = VecSt();
-  const int mode = vs.mode;
-  if (mode == kVecNormal && kind != 1 && Pb > 65536 && Pa <= 65536) {
+  if (kind != 1 && Pb > 65536 && Pa <= 65536) {
     const int8_t* tp = a; a = b; b = tp;
     const int32_t* tt = t1; t1 = t2; t2 = tt;
     int ti = Ha; Ha = Hb; Hb = ti;
     ti = Pa; Pa = Pb; Pb = ti;
   }
   if (Pa > 131072 || Pb > 65536 || Ha > 131071 || Hb > 131071) return false;
-  vs.ran = false;
   npu_hw::xmem_invalidate();
-  if (mode == kVecUseB) {
-    // b must be the tensor kept in B_mem (operands swapped for symmetric kinds)
-    if (a == vs.kept && b != vs.kept && kind != 1) {
-      const int8_t* tp = a; a = b; b = tp;
-      const int32_t* tt = t1; t1 = t2; t2 = tt;
-      int ti = Ha; Ha = Hb; Hb = ti;
-      ti = Pa; Pa = Pb; Pb = ti;
-    }
-    if (!vs.kept_valid || b != vs.kept || Hb != 1 || Pb != n || n != vs.kept_n) abort();
-  } else if (mode == kVecKeep) {
-    if (Hb != 1 || Pb != n || (n & 3) != 0 || n > 65536) return false;
-  }
-  if (!FASTOPS_VERIFY && (IsPhantom(a) || (mode != kVecUseB && IsPhantom(b)))) abort();
 
   using namespace npu_hw;
   const int8_t* pa = a;
   const int8_t* pb = b;
   if ((uintptr_t)a & 3) { memcpy(VecBuf().a, a, Pa); pa = VecBuf().a; }
   clean_range(pa, Pa);
-  if (mode != kVecUseB) {
-    if ((uintptr_t)b & 3) { memcpy(VecBuf().b, b, Pb); pb = VecBuf().b; }
-    clean_range(pb, Pb);
-    vs.kept_valid = false;   // B_mem is loaded below
-  }
-  const bool use_wb = NPU_AXI_WB && (mode == kVecNormal) &&
-                      (((uintptr_t)out & 3) == 0) && ((n & 3) == 0) && (n > 0);
+  if ((uintptr_t)b & 3) { memcpy(VecBuf().b, b, Pb); pb = VecBuf().b; }
+  clean_range(pb, Pb);
+  const bool use_wb = NPU_AXI_WB && (((uintptr_t)out & 3) == 0) && ((n & 3) == 0) && (n > 0);
   const bool out_ov_pa = use_wb && ((uintptr_t)out < (uintptr_t)pa + Pa) &&
                          ((uintptr_t)pa < (uintptr_t)out + n);
   if (use_wb) inval_for_wb(out, (size_t)n);
@@ -570,12 +516,9 @@ inline bool Vec(int kind, const int32_t* t1, const int32_t* t2, int32_t mult,
   const bool want_rows = NPU_VEC_ROWSUM && rlen >= 8 && rlen <= 65536 && n % rlen == 0 &&
                          n / rlen <= 256 && bertplan::CurrentOp() >= 0;
   op(NPU_SET, 0x5005, want_rows ? (uint32_t)rlen : 0u);
-  op(NPU_SET, 0x5006, mode == kVecKeep ? 3u : (mode == kVecUseB ? 1u : 0u));
+  op(NPU_SET, 0x5006, 0u);
   op(NPU_SET, 0x5007, (uint32_t)n);
   npu_hw::xmem_invalidate();
-  if (mode == kVecUseB) {
-    op(NPU_LOAD_X, after_mem_idle(pa, (uintptr_t)pa), (uintptr_t)((Pa + 3) / 4));
-  } else {
 #if NPU_VEC_STREAM
   // b first (synchronous), then a in the background unless out overlaps pa.
   op(NPU_LOAD_X, use_wb ? mem_idle_barrier((uintptr_t)pb) : after_mem_idle(pb, (uintptr_t)pb),
@@ -586,32 +529,12 @@ inline bool Vec(int kind, const int32_t* t1, const int32_t* t2, int32_t mult,
      (uintptr_t)((Pa + 3) / 4));
   op(NPU_LOAD_X, (uintptr_t)pb, (uintptr_t)((Pb + 3) / 4) | 0x80000000u);
 #endif
-  }
   if (use_wb) wb_setup(out, 0, (uint32_t)(n / 4), 1);
   op(NPU_VEC, 0, 0);
 
-  if (mode != kVecNormal || use_wb) {
-    // no-FIFO or AXI WB: the engine/WB writes all n elements; STOP waits for it
-    op(NPU_VEC, 2, 0);
-  }
-  if (mode != kVecNormal) {
-#if FASTOPS_VERIFY
-    memcpy(out, npu_model_vec_last(), n);   // host check: the tensor gets the values anyway
-#else
-    vs.phantom[mode == kVecKeep ? 0 : 1] = out;
-#endif
-    if (mode == kVecKeep) {
-      vs.kept = out;
-      vs.kept_n = n;
-      vs.kept_op = bertplan::CurrentOp();
-      vs.kept_inf = bertplan::InferenceCount();
-      vs.kept_valid = true;
-      ++vs.keeps;
-    } else {
-      ++vs.useb;
-    }
-    vs.ran = true;
-  } else if (!use_wb) {
+  if (use_wb) {
+    op(NPU_VEC, 2, 0);   // the engine and the writeback handle all n elements; STOP waits for them
+  } else {
   int e = 0;
   if (((uintptr_t)out & 3) == 0) {
     fifo_to_words(reinterpret_cast<uint32_t*>(out), n / 4);
@@ -748,13 +671,11 @@ inline void PrepareScaled(int node, const tflite::ArithmeticParams& p) {
   PreTab()[node] = &pool[i];
   ++TableStats().prep_nodes;
 }
-inline const ScaledTables& ScaledTablesFor(const tflite::ArithmeticParams& p);
-// Tables of another node (LayerNorm tail: the SUB inside the fused ops).
-inline const ScaledTables& ScaledTablesAt(int node, const tflite::ArithmeticParams& p) {
+// The prepared tables of any node (the ops inside a fused chain), or nullptr.
+inline const ScaledTables* PreparedScaled(int node, const tflite::ArithmeticParams& p) {
   const ScaledCacheEntry* e =
       (node >= 0 && node < kMaxNodes) ? static_cast<const ScaledCacheEntry*>(PreTab()[node]) : nullptr;
-  if (e && e->valid && e->key == KeyOf(p)) return e->t;
-  return ScaledTablesFor(p);
+  return (e && e->valid && e->key == KeyOf(p)) ? &e->t : nullptr;
 }
 inline const ScaledTables& ScaledTablesFor(const tflite::ArithmeticParams& p) {
   const ScaledKey k = KeyOf(p);
@@ -936,106 +857,6 @@ inline bool Mul(const tflite::ArithmeticParams& p,
 }
 
 // ---------------------------------------------------------------------------
-// LayerNorm tail on the NPU (VEC kind 4), x in B_mem (kept by the residual ADD):
-//   g = MUL(rs, gamma), xm = MUL(x, g), mm = MUL(mean, g), bb = SUB(beta, mm),
-//   out = ADD(xm, bb)
-// each with its own TFLM parameters; rs / mean: one int8 per row, gamma /
-// beta: one int8 per column. Bit-exact with running the five ops.
-// ---------------------------------------------------------------------------
-struct LnTailArgs {
-  const tflite::ArithmeticParams *g, *xm, *mm, *sb, *add;
-  int sb_node;              // the SUB's node (its prepared tables)
-  const int8_t *gamma, *beta, *rs, *mean;
-  int rows, C;
-  int8_t* out;
-};
-// What the hardware supports (checked before the chain starts).
-inline bool LnTailOk(const LnTailArgs& a) {
-  const tflite::ArithmeticParams* m[3] = {a.g, a.xm, a.mm};
-  for (int k = 0; k < 3; ++k) {
-    if (m[k]->output_shift > 0 || m[k]->output_multiplier <= 0) return false;
-    if (m[k]->input1_offset < -256 || m[k]->input1_offset > 255) return false;
-    if (m[k]->input2_offset < -256 || m[k]->input2_offset > 255) return false;
-  }
-  if (a.sb->output_shift > 0) return false;   // SUB: MultiplyByQuantizedMultiplierSmallerThanOneExp
-  const int n = a.rows * a.C;
-  return a.C >= 4 && a.C <= 512 && (a.C & 3) == 0 && a.rows >= 1 && a.rows <= 256 && n >= 256 &&
-         n <= 65536 && ((uintptr_t)a.out & 3) == 0;
-}
-inline void LnTail(const LnTailArgs& a) {
-  using namespace npu_hw;
-  VecState& vs = VecSt();
-  const int n = a.rows * a.C;
-  if (!vs.kept_valid || vs.kept_n != n || !LnTailOk(a)) abort();
-  const ScaledTables& ts = ScaledTablesAt(a.sb_node, *a.sb);
-  const ScaledTables& to = ScaledTablesFor(*a.add);
-  const int8_t* pg = a.gamma;
-  if ((uintptr_t)pg & 3) { memcpy(VecBuf().a, pg, a.C); pg = VecBuf().a; }
-  clean_range(pg, a.C);
-  // output requant (the ADD) and its two input tables
-  op(NPU_SET, 0x2000, (uint32_t)a.add->output_multiplier);
-  op(NPU_SET, 0x2001, (uint32_t)a.add->output_shift);
-  op(NPU_SET, 0x2002, (uint32_t)a.add->output_offset);
-  op(NPU_SET, 0x2003, (uint32_t)a.add->quantized_activation_min);
-  op(NPU_SET, 0x2004, (uint32_t)a.add->quantized_activation_max);
-  LutShadow& lc = LutCache();
-  const bool load_t1 = (lc.vt1 != to.t1);
-  const bool load_t2 = (lc.vt2 != to.t2);
-  const bool load_lt = (lc.lnt != ts.t2);
-  if (load_t1 || load_t2 || load_lt) {
-    for (int v = 0; v < 256; ++v) {
-      if (load_t1) op(NPU_SET, 0x3000u | (uint32_t)v, (uint32_t)to.t1[v]);
-      if (load_t2) op(NPU_SET, 0x4000u | (uint32_t)v, (uint32_t)to.t2[v]);
-      if (load_lt) op(NPU_SET, 0x7000u | (uint32_t)v, (uint32_t)ts.t2[v]);   // SUB: mm's table
-    }
-    lc.vt1 = to.t1;
-    lc.vt2 = to.t2;
-    lc.lnt = ts.t2;
-  }
-  // the three MULs: mult, shift, off, min, max, offset of input 1, of input 2
-  const tflite::ArithmeticParams* m[3] = {a.g, a.xm, a.mm};
-  for (uint32_t k = 0; k < 3; ++k) {
-    op(NPU_SET, 0x6000u | (8 * k + 0), (uint32_t)m[k]->output_multiplier);
-    op(NPU_SET, 0x6000u | (8 * k + 1), (uint32_t)m[k]->output_shift);
-    op(NPU_SET, 0x6000u | (8 * k + 2), (uint32_t)m[k]->output_offset);
-    op(NPU_SET, 0x6000u | (8 * k + 3), (uint32_t)m[k]->quantized_activation_min);
-    op(NPU_SET, 0x6000u | (8 * k + 4), (uint32_t)m[k]->quantized_activation_max);
-    op(NPU_SET, 0x6000u | (8 * k + 5), (uint32_t)m[k]->input1_offset);
-    op(NPU_SET, 0x6000u | (8 * k + 6), (uint32_t)m[k]->input2_offset);
-  }
-  op(NPU_SET, 0x6018, (uint32_t)a.sb->output_multiplier);
-  op(NPU_SET, 0x6019, (uint32_t)a.sb->output_shift);
-  op(NPU_SET, 0x601a, (uint32_t)a.sb->output_offset);
-  op(NPU_SET, 0x601b, (uint32_t)a.sb->quantized_activation_min);
-  op(NPU_SET, 0x601c, (uint32_t)a.sb->quantized_activation_max);
-  for (int c = 0; c < a.C; ++c)   // SUB: beta's scaled value per column
-    op(NPU_SET, 0x8000u | (uint32_t)c, (uint32_t)ts.t1[a.beta[c] + 128]);
-  for (int r = 0; r < a.rows; ++r)
-    op(NPU_SET, 0x9000u | (uint32_t)r, ((uint32_t)(uint8_t)a.rs[r] << 8) | (uint8_t)a.mean[r]);
-  const bool use_wb = NPU_AXI_WB && (((uintptr_t)a.out & 3) == 0) && ((n & 3) == 0);
-  if (use_wb) inval_for_wb(a.out, (size_t)n);
-  npu_hw::xmem_invalidate();
-  op(NPU_SET, 0x5000, 4);
-  op(NPU_SET, 0x5001, 1);
-  op(NPU_SET, 0x5002, (uint32_t)a.C);
-  op(NPU_SET, 0x5003, 1);
-  op(NPU_SET, 0x5004, (uint32_t)n);
-  op(NPU_SET, 0x5005, 0);
-  op(NPU_SET, 0x5006, 0);
-  op(NPU_SET, 0x5007, (uint32_t)n);
-  op(NPU_LOAD_X, use_wb ? mem_idle_barrier((uintptr_t)pg) : after_mem_idle(pg, (uintptr_t)pg),
-     (uintptr_t)(a.C / 4));
-  if (use_wb) wb_setup(a.out, 0, (uint32_t)(n / 4), 1);
-  op(NPU_VEC, 0, 0);
-  if (!use_wb) fifo_to_words(reinterpret_cast<uint32_t*>(a.out), n / 4);
-  op(NPU_VEC, 2, 0);
-  VecRows().valid = false;
-  vs.kept_valid = false;
-  vs.phantom[0] = vs.phantom[1] = nullptr;
-  ++vs.tails;
-}
-
-// ---------------------------------------------------------------------------
 // TRANSPOSE (1-byte elements): walk the output in order; the innermost output
 // dimension is a memcpy when it is also contiguous in the input.
 // ---------------------------------------------------------------------------
@@ -1144,7 +965,6 @@ inline bool SumLastAxis(const In* in, const int* in_dims, int num_dims,
       out[r] = (Out)(out[r] + (Out)(int32_t)npu_hw::op(NPU_VEC, 3, (uintptr_t)r));
     return true;
   }
-  if (!FASTOPS_VERIFY && IsPhantom(in)) abort();   // never written (LayerNorm chain)
   // int8 rows on the NPU: RUN with W = all ones gives C[.][m] = sum_k X[m][k]
   // (exact integer sums, any order). Rows of whole word pairs, up to 255 per RUN.
   if (NPU_HW_MEAN && sizeof(In) == 1 && (In)-1 < 0 && sizeof(Out) == 4 && (inner & 7) == 0 &&
@@ -1299,6 +1119,182 @@ inline void MeanPrepare(float scale, float bias, int32_t zp, int32_t n) {
 #endif
   ++MeanTablesUsed();
   ++TableStats().prep_builds;
+}
+
+// ---------------------------------------------------------------------------
+// Residual ADD + LayerNorm (11 TFLM ops) as one NPU program:
+//   x  = ADD(a, b)                                  kept in B_mem, row sums
+//   m  = MEAN(x)                                    CPU: row sum -> int8
+//   d  = SQUARED_DIFFERENCE(x, m)                   row sums only
+//   rs = RSQRT(ADD(MEAN(d), eps))                   CPU: row sum -> int8 -> table
+//   g = MUL(rs, gamma), xm = MUL(x, g), mm = MUL(m, g), bb = SUB(beta, mm),
+//   out = ADD(xm, bb)                               VEC kind 4, straight to DDR
+// Every step uses its op's own TFLM parameters and rounding, so `out` is bit-exact
+// with running the ops one by one. x, m, d, ... have no other reader (checked
+// by bert_plan) and are never written to memory. All tables come from Prepare.
+// ---------------------------------------------------------------------------
+struct LnChainArgs {
+  const tflite::ArithmeticParams *add0, *sq, *g, *xm, *mm, *sb, *add;
+  const ScaledTables *t_add0, *t_sq, *t_sb, *t_add;   // input tables of the ADD / SUB / SQDIFF ops
+  bool x_first;             // SQUARED_DIFFERENCE(x, m), else (m, x)
+  const MeanTable *m1, *m2;
+  const int8_t* rs_of;      // [MEAN(d) + 128] -> rs
+  int rs_min;               // smaller MEAN(d): RSQRT of a negative number (the op reports an error)
+  const int8_t *gamma, *beta;
+  // this inference
+  const int8_t *a, *b;      // the ADD's operands: b has all rows * C elements,
+  int na;                   // a as well, or one row of C for every output row
+  const int32_t *ta, *tb;   // their tables (t_add0's, either way round: ADD is symmetric)
+  int rows, C;
+  int8_t* out;
+};
+// What the hardware supports (checked before the chain starts).
+inline bool LnChainOk(const LnChainArgs& a) {
+  const tflite::ArithmeticParams* m[3] = {a.g, a.xm, a.mm};
+  for (int k = 0; k < 3; ++k) {
+    if (m[k]->output_shift > 0 || m[k]->output_multiplier <= 0) return false;
+    if (m[k]->input1_offset < -256 || m[k]->input1_offset > 255) return false;
+    if (m[k]->input2_offset < -256 || m[k]->input2_offset > 255) return false;
+  }
+  if (a.sb->output_shift > 0) return false;   // SUB: MultiplyByQuantizedMultiplierSmallerThanOneExp
+  const int n = a.rows * a.C;
+  return NPU_AXI_WB && a.C >= 8 && a.C <= 512 && (a.C & 3) == 0 && a.rows >= 1 && a.rows <= 256 &&
+         n >= 256 && n <= 65536 &&
+         (((uintptr_t)a.out | (uintptr_t)a.a | (uintptr_t)a.b) & 3) == 0;
+}
+// output requantization of VEC / QSTART
+inline void SetOutput(const tflite::ArithmeticParams& p) {
+  using namespace npu_hw;
+  op(NPU_SET, 0x2000, (uint32_t)p.output_multiplier);
+  op(NPU_SET, 0x2001, (uint32_t)p.output_shift);
+  op(NPU_SET, 0x2002, (uint32_t)p.output_offset);
+  op(NPU_SET, 0x2003, (uint32_t)p.quantized_activation_min);
+  op(NPU_SET, 0x2004, (uint32_t)p.quantized_activation_max);
+}
+// tables of VEC's streams a and b
+inline void SetVecTables(const int32_t* t1, const int32_t* t2) {
+  using namespace npu_hw;
+  LutShadow& lc = LutCache();
+  if (lc.vt1 == t1 && lc.vt2 == t2) return;
+  for (uint32_t v = 0; v < 256; v += 4) {
+    op(NPU_SET, 0x3000u + v, (uint32_t)t1[v]);
+    op(NPU_SET, 0x3001u + v, (uint32_t)t1[v + 1]);
+    op(NPU_SET, 0x3002u + v, (uint32_t)t1[v + 2]);
+    op(NPU_SET, 0x3003u + v, (uint32_t)t1[v + 3]);
+    op(NPU_SET, 0x4000u + v, (uint32_t)t2[v]);
+    op(NPU_SET, 0x4001u + v, (uint32_t)t2[v + 1]);
+    op(NPU_SET, 0x4002u + v, (uint32_t)t2[v + 2]);
+    op(NPU_SET, 0x4003u + v, (uint32_t)t2[v + 3]);
+  }
+  lc.vt1 = t1;
+  lc.vt2 = t2;
+}
+// kind, stream patterns (a: Ha, Pa; b: every element in order), row length for
+// the row sums (0: none), mode (1: no output, 2: results into B_mem)
+inline void SetVecShape(int kind, int Ha, int Pa, int n, int rlen, uint32_t mode) {
+  using namespace npu_hw;
+  op(NPU_SET, 0x5000, (uint32_t)kind);
+  op(NPU_SET, 0x5001, (uint32_t)Ha);
+  op(NPU_SET, 0x5002, (uint32_t)Pa);
+  op(NPU_SET, 0x5003, 1);
+  op(NPU_SET, 0x5004, (uint32_t)n);
+  op(NPU_SET, 0x5005, (uint32_t)rlen);
+  op(NPU_SET, 0x5006, mode);
+  op(NPU_SET, 0x5007, (uint32_t)n);
+}
+// The part of VEC kind 4's set-up that may be written while an earlier VEC runs.
+inline void SetLnTables(const LnChainArgs& a) {
+  using namespace npu_hw;
+  LutShadow& lc = LutCache();
+  if (lc.lnt != a.t_sb->t2) {   // SUB: mm's table
+    const int32_t* t = a.t_sb->t2;
+    for (uint32_t v = 0; v < 256; v += 4) {
+      op(NPU_SET, 0x7000u + v, (uint32_t)t[v]);
+      op(NPU_SET, 0x7001u + v, (uint32_t)t[v + 1]);
+      op(NPU_SET, 0x7002u + v, (uint32_t)t[v + 2]);
+      op(NPU_SET, 0x7003u + v, (uint32_t)t[v + 3]);
+    }
+    lc.lnt = t;
+  }
+  // the three MULs: mult, shift, off, min, max, offset of input 1, of input 2
+  const tflite::ArithmeticParams* m[3] = {a.g, a.xm, a.mm};
+  for (uint32_t k = 0; k < 3; ++k) {
+    op(NPU_SET, 0x6000u | (8 * k + 0), (uint32_t)m[k]->output_multiplier);
+    op(NPU_SET, 0x6000u | (8 * k + 1), (uint32_t)m[k]->output_shift);
+    op(NPU_SET, 0x6000u | (8 * k + 2), (uint32_t)m[k]->output_offset);
+    op(NPU_SET, 0x6000u | (8 * k + 3), (uint32_t)m[k]->quantized_activation_min);
+    op(NPU_SET, 0x6000u | (8 * k + 4), (uint32_t)m[k]->quantized_activation_max);
+    op(NPU_SET, 0x6000u | (8 * k + 5), (uint32_t)m[k]->input1_offset);
+    op(NPU_SET, 0x6000u | (8 * k + 6), (uint32_t)m[k]->input2_offset);
+  }
+  op(NPU_SET, 0x6018, (uint32_t)a.sb->output_multiplier);
+  op(NPU_SET, 0x6019, (uint32_t)a.sb->output_shift);
+  op(NPU_SET, 0x601a, (uint32_t)a.sb->output_offset);
+  op(NPU_SET, 0x601b, (uint32_t)a.sb->quantized_activation_min);
+  op(NPU_SET, 0x601c, (uint32_t)a.sb->quantized_activation_max);
+  const int32_t* tb = a.t_sb->t1 + 128;   // SUB: beta's scaled value per column
+  for (int c = 0; c < a.C; ++c) op(NPU_SET, 0x8000u | (uint32_t)c, (uint32_t)tb[a.beta[c]]);
+}
+// Returns false if RSQRT met a negative input (the reference op fails there).
+inline bool LnChain(const LnChainArgs& c) {
+  using namespace npu_hw;
+  LazyFlush();
+  const int rows = c.rows, C = c.C, n = rows * C;
+  alignas(32) static int8_t mean[256], gbuf[512];
+  const int8_t* pg = c.gamma;
+  if ((uintptr_t)pg & 3) { memcpy(gbuf, pg, C); pg = gbuf; clean_range(gbuf, C); }
+  // a and b written back; `out` dropped from the D-cache (it is only written by
+  // the NPU at the end, and nothing here touches it)
+  if (NPU_WALK_INVAL && n >= NPU_WALK_INVAL_MIN) {
+    clean_all();
+  } else {
+    clean_range(c.a, c.na);
+    clean_range(c.b, n);
+    inval_for_wb(c.out, n);
+  }
+  xmem_invalidate();
+  VecRows().valid = false;
+
+  // x = ADD(a, b): the tables are written while b loads, the LayerNorm
+  // constants while the engine runs.
+  op(NPU_LOAD_X, mem_idle_barrier((uintptr_t)c.b), (uintptr_t)(n / 4) | 0xC0000000u);
+  SetOutput(*c.add0);
+  SetVecTables(c.ta, c.tb);
+  SetVecShape(0, 1, c.na, n, C, 3);
+  op(NPU_LOAD_X, (uintptr_t)c.a, (uintptr_t)(c.na / 4) | (c.na == n ? 0x40000000u : 0u));
+  op(NPU_VEC, 0, 0);
+  SetLnTables(c);
+  op(NPU_VEC, 2, 0);
+
+  for (int r = 0; r < rows; ++r)
+    mean[r] = (int8_t)c.m1->Lookup((int32_t)op(NPU_VEC, 3, (uintptr_t)r));
+  clean_range(mean, rows);
+
+  // d = SQUARED_DIFFERENCE(x, m): (p - q)^2 is symmetric, x is stream b
+  SetOutput(*c.sq);
+  SetVecTables(c.x_first ? c.t_sq->t2 : c.t_sq->t1, c.x_first ? c.t_sq->t1 : c.t_sq->t2);
+  SetVecShape(3, C, rows, n, C, 1);
+  op(NPU_LOAD_X, mem_idle_barrier((uintptr_t)mean), (uintptr_t)((rows + 3) / 4));
+  op(NPU_VEC, 0, 0);
+  op(NPU_VEC, 2, 0);
+
+  bool ok = true;
+  for (int r = 0; r < rows; ++r) {
+    const int q = c.m2->Lookup((int32_t)op(NPU_VEC, 3, (uintptr_t)r));
+    ok &= q >= c.rs_min;
+    op(NPU_SET, 0x9000u | (uint32_t)r,
+       ((uint32_t)(uint8_t)c.rs_of[q + 128] << 8) | (uint8_t)mean[r]);
+  }
+
+  // the last five ops
+  SetOutput(*c.add);
+  SetVecTables(c.t_add->t1, c.t_add->t2);
+  SetVecShape(4, 1, C, n, 0, 0);
+  op(NPU_LOAD_X, (uintptr_t)pg, (uintptr_t)(C / 4));
+  wb_setup(c.out, 0, (uint32_t)(n / 4), 1);
+  op(NPU_VEC, 0, 0);
+  op(NPU_VEC, 2, 0);
+  return ok;
 }
 
 // ---------------------------------------------------------------------------

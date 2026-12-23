@@ -96,10 +96,6 @@ GemmColSums& gemm_colsums() {
   return c;
 }
 
-namespace {
-bool g_padded;   // npu_gemm_s8_padded: rows already Kp bytes, padding zero
-}  // namespace
-
 static bool npu_gemm_impl(const int8_t* W, int N, const int8_t* X, int M, int K,
                           int32_t w_off, int32_t x_off, const int32_t* bias,
                           int32_t mult, int shift, int32_t out_off,
@@ -112,8 +108,8 @@ static bool npu_gemm_impl(const int8_t* W, int N, const int8_t* X, int M, int K,
   if (Kw > kMaxKw) return false;
 
   // Rows must be 4-byte aligned for the NPU's word reads.
-  const bool x_ok = (g_padded || K == Kp) && (((uintptr_t)X & 3) == 0);
-  const bool w_ok = (g_padded || K == Kp) && (((uintptr_t)W & 3) == 0);
+  const bool x_ok = (K == Kp) && (((uintptr_t)X & 3) == 0);
+  const bool w_ok = (K == Kp) && (((uintptr_t)W & 3) == 0);
   if (!x_ok && M * Kp > kPackBytes) return false;
   if (!w_ok && N * Kp > kPackBytes) return false;
 #if !NPU_HW_ROWSUM
@@ -135,9 +131,6 @@ static bool npu_gemm_impl(const int8_t* W, int N, const int8_t* X, int M, int K,
   npu_hw::XmemCache& xc = npu_hw::xmem_cache();
   const bool x_reuse = x_ok && (w_off == 0) && (M <= m_step) && w_const &&
                        xc.valid && xc.ptr == Xp && xc.words == x_words;
-  if (!x_reuse) clean_range(Xp, (size_t)M * Kp);
-  if (!w_const) clean_range(Wp, (size_t)N * Kp);
-
 #if !NPU_HW_ROWSUM
   if (w_off != 0) {   // row sums of X (only BatchMatMul has a weight zero point)
     for (int m = 0; m < M; ++m) {
@@ -252,6 +245,23 @@ static bool npu_gemm_impl(const int8_t* W, int N, const int8_t* X, int M, int K,
     npu(NPU_SET, 0x2006, 0u);
   }
 
+  // Make DDR up to date for the operands the CPU may have written. One walk
+  // covers both and leaves the D-cache empty, so the output needs no further
+  // invalidation: nothing below touches the output buffer before the NPU has
+  // written it.
+  const size_t x_dirty = x_reuse ? 0 : (size_t)M * Kp, w_dirty = w_const ? 0 : (size_t)N * Kp;
+  bool walked = false;
+#if NPU_WALK_INVAL
+  if (use_wb && (x_dirty >= NPU_WALK_INVAL_MIN || w_dirty >= NPU_WALK_INVAL_MIN)) {
+    npu_hw::clean_all();
+    walked = true;
+  }
+#endif
+  if (!walked) {
+    if (x_dirty) clean_range(Xp, x_dirty);
+    if (w_dirty) clean_range(Wp, w_dirty);
+  }
+
   for (int m0 = 0; m0 < M; m0 += m_step) {
     const int mc = (M - m0 < m_step) ? M - m0 : m_step;
     if (!x_reuse) {
@@ -296,8 +306,10 @@ static bool npu_gemm_impl(const int8_t* W, int N, const int8_t* X, int M, int K,
     load_w(0);
     run(0);
 #endif
-    if (m0 == 0 && use_wb) {
-      if (!fused && !fused_bmm) {
+    if (m0 == 0 && use_wb && !walked) {
+      if (NPU_WALK_INVAL && (size_t)M * N >= NPU_WALK_INVAL_MIN) {
+        npu_hw::clean_all();
+      } else if (!fused && !fused_bmm) {
         npu_hw::inval_for_wb(obase, (size_t)M * ors);
       } else if (fused) {
         for (int h = 0; h < N / oD; ++h)
@@ -313,8 +325,8 @@ static bool npu_gemm_impl(const int8_t* W, int N, const int8_t* X, int M, int K,
         for (int m = 0; m < M; ++m)
           npu_hw::inval_for_wb(obase + (size_t)m * ors, (size_t)N);
       }
-      (void)npu(NPU_SET, 0xA001, npu_hw::mem_idle_barrier((uintptr_t)ors));
     }
+    if (m0 == 0 && use_wb) (void)npu(NPU_SET, 0xA001, npu_hw::mem_idle_barrier((uintptr_t)ors));
     for (int t = 0; t < tiles; ++t) {
       const int n0 = tile_n0[t];
       const int nl = tile_nl[t];
@@ -461,15 +473,90 @@ bool npu_gemm_s8(const int8_t* W, int N, const int8_t* X, int M, int K,
 #endif
 }
 
-bool npu_gemm_s8_padded(const int8_t* W, int N, const int8_t* X, int M, int K,
-                        int32_t w_off, int32_t x_off, const int32_t* bias,
-                        int32_t mult, int shift, int32_t out_off,
-                        int32_t act_min, int32_t act_max, int8_t* out) {
-  g_padded = true;
-  const bool ok = npu_gemm_s8(W, N, X, M, K, w_off, x_off, bias, mult, shift, out_off,
-                              act_min, act_max, out);
-  g_padded = false;
-  return ok;
+namespace {
+constexpr int kIdent = 64;
+alignas(32) int8_t g_ident[kIdent * kIdent];   // identity matrix, filled and written back once
+bool g_ident_ready;
+alignas(32) constexpr int8_t kZeroW[kLanes * 16] = {};
+
+void set_requant(int32_t mult, int shift, int32_t out_off, int32_t act_min, int32_t act_max) {
+  npu(NPU_SET, 0x2000, (uint32_t)mult);
+  npu(NPU_SET, 0x2001, (uint32_t)shift);
+  npu(NPU_SET, 0x2002, (uint32_t)out_off);
+  npu(NPU_SET, 0x2003, (uint32_t)act_min);
+  npu(NPU_SET, 0x2004, (uint32_t)act_max);
+  npu(NPU_SET, 0x2005, 0u);   // no per-row term
+  npu(NPU_SET, 0x2006, 0u);   // no output table
+}
+}  // namespace
+
+bool npu_transpose_s8(const int8_t* v, int H, int K, int D, int8_t* out, int Kp) {
+  constexpr int kMaxTiles = 96;
+  const int per = (Kp + kLanes - 1) / kLanes;   // tiles per matrix
+  if (!NPU_AXI_WB || D != kIdent || H < 1 || K < 1 || K > Kp || (Kp & 7) != 0 ||
+      H * per > kMaxTiles || ((((uintptr_t)v) | ((uintptr_t)out)) & 3) != 0)
+    return false;
+  if (!g_ident_ready) {
+    for (int i = 0; i < kIdent; ++i) g_ident[i * (kIdent + 1)] = 1;
+    clean_range(g_ident, sizeof(g_ident));
+    g_ident_ready = true;
+  }
+  npu_hw::sync_for_npu(v, (size_t)H * K * D, out, (size_t)H * D * Kp);
+  npu_hw::xmem_invalidate();
+  // C[lane][m] = sum_k W[lane][k] * I[m][k] = W[lane][m]: lane = row of v, so
+  // each requantized row m lists column m of v.
+  constexpr int Kw = kIdent / 4;
+  npu(NPU_LOAD_X, after_mem_idle(g_ident, (uintptr_t)g_ident), (uintptr_t)(kIdent * Kw));
+  set_requant(0x7fffffff, 0, 0, -128, 127);   // x * (1 - 2^-31), rounded = x
+  for (int l = 0; l < kLanes; ++l) npu(NPU_SET, (uint32_t)l, 0u);
+  const int8_t* tw[kMaxTiles];
+  int8_t* to[kMaxTiles];
+  uint8_t tl[kMaxTiles];
+  int n = 0;
+  for (int h = 0; h < H; ++h)
+    for (int k0 = 0; k0 < Kp; k0 += kLanes, ++n) {
+      tw[n] = v + ((size_t)h * K + k0) * D;
+      to[n] = out + (size_t)h * D * Kp + k0;
+      tl[n] = (uint8_t)(Kp - k0 < kLanes ? Kp - k0 : kLanes);
+    }
+  // same double buffering as npu_gemm_impl
+  auto load_w = [&](int t) {
+    npu(NPU_LOAD_W, (uintptr_t)tw[t], ((uintptr_t)tl[t] << 16) | Kw | ((uintptr_t)(t & 1) << 24));
+  };
+  auto run = [&](int t) {
+    const uintptr_t b = (uintptr_t)(t & 1);
+    npu(NPU_RUN, (uintptr_t)kIdent | (b << 18) | (b << 19), Kw);
+  };
+  load_w(0);
+  run(0);
+  if (n > 1) load_w(1);
+  for (int t = 0; t < n; ++t) {
+    if (t + 1 < n) run(t + 1);
+    if (t + 2 < n) load_w(t + 2);
+    const uint32_t groups = (uint32_t)tl[t] >> 2;
+    npu_hw::wb_setup(to[t], (uint32_t)Kp, groups, (uint32_t)kIdent);
+    npu(NPU_READ_Q, (uintptr_t)kIdent | ((uintptr_t)(t & 1) << 9), groups);
+    npu(NPU_VEC, 2, 0);
+  }
+  return true;
+}
+
+bool npu_requant_s8(const int32_t* v, int n, int32_t mult, int shift, int32_t out_off,
+                    int32_t act_min, int32_t act_max, int8_t* out) {
+  if (n <= 0 || (n & 3) != 0 || ((uintptr_t)out & 3) != 0) return false;
+  // W = 0 gives C[lane][0] = 0; the values then go in as the per-lane constant.
+  npu(NPU_LOAD_W, (uintptr_t)kZeroW, ((uintptr_t)kLanes << 16) | 4u);
+  npu(NPU_RUN, 1u, 4u);
+  set_requant(mult, shift, out_off, act_min, act_max);
+  uint32_t* o = reinterpret_cast<uint32_t*>(out);
+  for (int i = 0; i < n; i += kLanes) {
+    const int nl = n - i < kLanes ? n - i : kLanes;
+    for (int l = 0; l < nl; ++l) npu(NPU_SET, (uint32_t)l, (uint32_t)v[i + l]);
+    npu(NPU_READ_Q, 1u, (uintptr_t)(nl >> 2));
+    for (int g = 0; g < nl >> 2; ++g) *o++ = npu(NPU_VEC, 1, 0);
+    npu(NPU_VEC, 2, 0);
+  }
+  return true;
 }
 
 PvPad& pv_pad() {

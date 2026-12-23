@@ -102,13 +102,6 @@ module dcache_axiBus_bridge(
     parameter USER = 16'd0; // self-def
     parameter STRB = 32'hffff_ffff;
     
-    // Local reset synchronizer to relieve async_default recovery slack.
-    reg rst_n_r;
-    always @(posedge aclk or negedge aresetn) begin
-        if (!aresetn) rst_n_r <= 1'b0;
-        else          rst_n_r <= 1'b1;
-    end
-
     // AW seeting
     // aw parameter
     parameter AW_IDLE = 0;
@@ -116,15 +109,15 @@ module dcache_axiBus_bridge(
     
     reg awcs,awns;
     
-    always@(posedge aclk or negedge rst_n_r)begin
-        if(!rst_n_r)
+    always@(posedge aclk or negedge aresetn)begin
+        if(!aresetn)
             awcs <= 0;
         else
             awcs <= awns;
     end
 
-    always@(posedge aclk or negedge rst_n_r)begin
-        if(!rst_n_r)begin
+    always@(posedge aclk or negedge aresetn)begin
+        if(!aresetn)begin
             M_AXI_AWADDR <= 0;
             M_AXI_AWVALID <= 0;
         end
@@ -169,15 +162,15 @@ module dcache_axiBus_bridge(
     parameter W_COMP = 1;
     
     reg wcs,wns;
-    always@(posedge aclk or negedge rst_n_r)begin
-        if(!rst_n_r)
+    always@(posedge aclk or negedge aresetn)begin
+        if(!aresetn)
             wcs <= 0;
         else
             wcs <= wns;
     end
 
-    always@(posedge aclk or negedge rst_n_r)begin
-        if(!rst_n_r)begin
+    always@(posedge aclk or negedge aresetn)begin
+        if(!aresetn)begin
             M_AXI_WDATA <= 0;
             M_AXI_WVALID <= 0;
             M_AXI_WLAST <= 0;
@@ -228,15 +221,15 @@ module dcache_axiBus_bridge(
     
     reg arcs,arns;
     
-    always@(posedge aclk or negedge rst_n_r)begin
-        if(!rst_n_r)
+    always@(posedge aclk or negedge aresetn)begin
+        if(!aresetn)
             arcs <= 0;
         else
             arcs <= arns;
     end
 
-    always@(posedge aclk or negedge rst_n_r)begin
-        if(!rst_n_r)begin
+    always@(posedge aclk or negedge aresetn)begin
+        if(!aresetn)begin
             M_AXI_ARADDR <= 0;
             M_AXI_ARVALID <= 0;
         end

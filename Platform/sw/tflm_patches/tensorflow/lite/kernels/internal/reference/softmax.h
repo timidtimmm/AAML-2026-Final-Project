@@ -181,13 +181,14 @@ inline bool SoftmaxInt8Fast(const SoftmaxParams& params,
       } else {
         if (int8_t* pp = bertplan::SoftmaxPadsP(output_data, outer_size, depth)) {
           // P for the next P.V BATCH_MATMUL, rows padded to Kp bytes (see
-          // bert_plan.h NPU_PV_PAD); sm_pad4 pads each row to a 4-byte multiple.
+          // bert_plan.h NPU_PV_PAD) with -128, the zero point of an int8
+          // softmax; sm_pad4 pads each row to a 4-byte multiple.
           const int Kp = (depth + 7) & ~7;
           if (NPU_AXI_WB && (((depth + 3) & ~3) == Kp) && (((uintptr_t)pp & 3) == 0)) {
             inval_for_wb(pp, (size_t)outer_size * Kp);
             wb_setup(reinterpret_cast<void*>(mem_idle_barrier(reinterpret_cast<uintptr_t>(pp))),
                      0, static_cast<uint32_t>((size_t)outer_size * (Kp / 4)), 1);
-            op(NPU_SMX, NPU_SMX_START_B | 1u, 0);
+            op(NPU_SMX, NPU_SMX_START_B | 3u, 0);
             op(NPU_VEC, 2, 0);   // drain SMX + AXI WB
           } else {
             op(NPU_SMX, NPU_SMX_START_B, 0);
@@ -208,19 +209,19 @@ inline bool SoftmaxInt8Fast(const SoftmaxParams& params,
                 }
               }
               if (rem) {
-                const uint32_t mask = (1u << (8 * rem)) - 1u;
+                const uint32_t mask = (1u << (8 * rem)) - 1u, fill = 0x80808080u & ~mask;
                 if (cn >= rem) {
-                  *d++ = cw & mask;
+                  *d++ = (cw & mask) | fill;
                   cw >>= 8 * rem;
                   cn -= rem;
                 } else {
                   const uint32_t x = op(NPU_VEC, 1, 0);
-                  *d++ = (cw | (x << (8 * cn))) & mask;
+                  *d++ = ((cw | (x << (8 * cn))) & mask) | fill;
                   cw = x >> (8 * (rem - cn));
                   cn += 4 - rem;
                 }
               }
-              for (int w = 0; w < tail; ++w) *d++ = 0;
+              for (int w = 0; w < tail; ++w) *d++ = 0x80808080u;
             }
             op(NPU_VEC, 2, 0);   // STOP
           }

@@ -43,7 +43,7 @@ module dcache_pro(
 	input flush_i,
 	input writeback_i,
 	input zero_i,            // cbo.zero: the whole line becomes 0 (dirty), without reading memory
-	input clean_all_i,       // fence.i: write back every dirty line (level, held until clean_done_o)
+	input clean_all_i,       // fence.i: write back every dirty line and invalidate all (level, held until clean_done_o)
 	output clean_done_o,     // one-cycle pulse when the whole-cache writeback walk has finished
 	
 	// mem interface //
@@ -156,10 +156,10 @@ module dcache_pro(
 	parameter RMEND = 4;//100
 	parameter EXC = 5;  //101
 	parameter RECOMP = 6;//110  // Recompare when miss
-	parameter CL_SCAN = 7;      // fence.i walk: look for a dirty way at walk_idx
+	parameter CL_SCAN = 7;      // fence.i walk: look for a dirty way at walk_idx, invalidate the set once clean
 	parameter CL_WM = 8;        // fence.i walk: write that line to memory
 	parameter CL_WMEND = 9;     // fence.i walk: wait for the write response, then clear dirty
-	parameter CL_DONE = 10;     // fence.i walk: all 512 sets clean
+	parameter CL_DONE = 10;     // fence.i walk: every set clean and invalid
 	parameter ZFILL = 11;       // cbo.zero miss: install a zero line in the LRU way (after writing back a dirty victim)
 
     reg [3:0]cs, ns;
@@ -522,6 +522,13 @@ module dcache_pro(
 					end
 				    else if(rm_complete & ~rm_success)
 				        {exception_saf,exception_laf} = {hold_cpu_wr,~hold_cpu_wr};
+			// fence.i walk: this set is clean (or was just written back), so drop
+			// both ways. After the walk the D-cache is empty, and software can hand
+			// any buffer to the NPU's AXI writeback without one cbo.inval per line.
+			CL_SCAN: if(!(walk_dty0 | walk_dty1))begin
+						wr_vld          = 2'b11;    // vld_i = 0
+						wr_dty_non_idle = 2'b11;    // dty_i = 0
+					end
 			CL_WM : if(wm_rdy & wb_ok & WB_POST)
 						wr_dty_non_idle = {walk_way, ~walk_way};
 			CL_WMEND: if(wm_complete)   // clear dirty even on a failed write, so the walk always terminates

@@ -121,6 +121,9 @@ uint32_t software_cfu_raw(uint32_t funct3, uint32_t funct7, CfuWord rs1, CfuWord
             for (int r = 0; r < sm_rows; ++r) {
               for (int c = 0; c < sm_L; c += 4) {
                 uint32_t w = 0;
+                if (rs1 & 2)   // padding bytes -128
+                  for (int j = 0; j < 4; ++j)
+                    if (c + j >= sm_L) w |= 0x80u << (8 * j);
                 for (int j = 0; j < 4 && c + j < sm_L; ++j)
                   w |= (uint32_t)(uint8_t)smx_elem(r * sm_L + c + j) << (8 * j);
                 wb_write_word(0, wc++, w);

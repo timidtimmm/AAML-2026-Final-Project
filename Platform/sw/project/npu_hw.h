@@ -43,6 +43,9 @@
 #ifndef NPU_AXI_WB          // NPU writes GEMM/VEC/LN/SMX outputs directly to DDR via AXI4 bursts
 #define NPU_AXI_WB 1
 #endif
+#ifndef NPU_WALK_INVAL      // fence.i also empties the D-cache (needs the bitstream whose CL_SCAN invalidates)
+#define NPU_WALK_INVAL 1
+#endif
 
 namespace npu_hw {
 
@@ -110,10 +113,11 @@ inline void fifo_to_words(uint32_t* o, int n_words) {
 }
 
 // The NPU reads DDR directly: write back anything the CPU still has dirty in the D-cache.
-// fence.i makes the D-cache write back every dirty line (512 sets scanned in
+// fence.i makes the D-cache write back every dirty line (64 sets scanned in
 // hardware, writes posted, then it waits for all of them), so DDR is up to date
 // for any range. From 4 KiB (128 lines) up that beats one cbo.clean per line
 // (measured in the RTL co-sim: 2 K / 4 K / 8 K / 16 K / 32 K thresholds).
+// The same walk also invalidates every line (see inval_for_wb).
 #ifndef NPU_CLEAN_ALL_MIN
 #define NPU_CLEAN_ALL_MIN 4096
 #endif
@@ -162,8 +166,20 @@ inline void cbo_flush_line(const volatile void* addr) {
 // Prepare [p, p + bytes) for direct NPU AXI writeback: flush partial boundary
 // cache lines so unrelated neighbors are preserved, and invalidate fully covered
 // interior lines without writing back stale data.
+// From NPU_WALK_INVAL_MIN bytes up, one fence.i walk (write back everything,
+// then empty the 4 KB D-cache) replaces the per-line loop: same guarantee for
+// this range, and one walk of 64 sets instead of bytes / 32 CBOs.
+#ifndef NPU_WALK_INVAL_MIN
+#define NPU_WALK_INVAL_MIN 1024
+#endif
 inline void inval_for_wb(void* p, size_t bytes) {
   if (bytes == 0) return;
+#if defined(__riscv) && NPU_WALK_INVAL
+  if (bytes >= NPU_WALK_INVAL_MIN) {
+    clean_all();
+    return;
+  }
+#endif
   const uintptr_t start = reinterpret_cast<uintptr_t>(p);
   const uintptr_t end = start + bytes;
   const uintptr_t first = start & ~(kLine - 1);
@@ -195,6 +211,19 @@ inline void inval_for_wb(void* p, size_t bytes) {
   if (tail_partial) {
     cbo_flush_line(reinterpret_cast<const volatile void*>(last));
   }
+}
+
+// Before one NPU command sequence that reads [in, in + in_bytes) and writes
+// [out, out + out_bytes): a single walk covers both when they are large.
+inline void sync_for_npu(const void* in, size_t in_bytes, void* out, size_t out_bytes) {
+#if defined(__riscv) && NPU_WALK_INVAL
+  if (in_bytes >= NPU_WALK_INVAL_MIN && out_bytes >= NPU_WALK_INVAL_MIN) {
+    clean_all();
+    return;
+  }
+#endif
+  clean_range(in, in_bytes);
+  inval_for_wb(out, out_bytes);
 }
 
 // Tracks the resident X_mem slice so back-to-back GEMMs sharing X (e.g. Q -> K)

@@ -265,10 +265,10 @@ inline void BatchMatMul(const FullyConnectedParams& params,
           const int8_t* px = pv.x + (size_t)h * rhs_cols * Kp;
           int8_t* po = reinterpret_cast<int8_t*>(out_ptr);
           ++pv.heads;
-          if (!npu_gemm_s8_padded(pw, lhs_rows, px, rhs_cols, accum_depth, filter_offset,
-                                  input_offset, nullptr, output_multiplier, output_shift,
-                                  output_offset, output_activation_min,
-                                  output_activation_max, po)) {
+          // Kp columns: P's padding is its zero point, so columns K..Kp-1 add 0
+          if (!npu_gemm_s8(pw, lhs_rows, px, rhs_cols, Kp, filter_offset, input_offset,
+                           nullptr, output_multiplier, output_shift, output_offset,
+                           output_activation_min, output_activation_max, po)) {
             for (int j = 0; j < rhs_cols; ++j)
               for (int i = 0; i < lhs_rows; ++i) {
                 int32_t total = 0;
