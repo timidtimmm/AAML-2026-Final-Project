@@ -1223,7 +1223,6 @@ bool LnBuild(int a, LnPre* b) {
   r.t_add = fastops::PreparedScaled(a + 10, b->add);
   if (!r.t_add0 || !r.t_sq || !r.t_sb || !r.t_add) return false;
   const int x = O[a].out;
-  if (T[O[a].in[0]].is_const || T[O[a].in[1]].is_const) return false;
   r.C = T[x].D[T[x].rank - 1];
   r.x_first = O[a + 2].in[0] == x;
   r.m1 = MeanTableOf(a + 1, r.C);

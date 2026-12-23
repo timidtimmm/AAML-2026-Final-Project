@@ -525,10 +525,9 @@ module dcache_pro(
 			// fence.i walk: this set is clean (or was just written back), so drop
 			// both ways. After the walk the D-cache is empty, and software can hand
 			// any buffer to the NPU's AXI writeback without one cbo.inval per line.
-			CL_SCAN: if(!(walk_dty0 | walk_dty1))begin
-						wr_vld          = 2'b11;    // vld_i = 0
-						wr_dty_non_idle = 2'b11;    // dty_i = 0
-					end
+			// (The dirty bits are already 0 here: a line is only ever dirty while valid.)
+			CL_SCAN: if(!(walk_dty0 | walk_dty1))
+						wr_vld = 2'b11;             // vld_i = 0
 			CL_WM : if(wm_rdy & wb_ok & WB_POST)
 						wr_dty_non_idle = {walk_way, ~walk_way};
 			CL_WMEND: if(wm_complete)   // clear dirty even on a failed write, so the walk always terminates

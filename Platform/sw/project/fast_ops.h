@@ -1298,6 +1298,49 @@ inline bool LnChain(const LnChainArgs& c) {
 }
 
 // ---------------------------------------------------------------------------
+// GATHER along axis 0 of an int8 table: out[i] = table[idx[i]] (rows of C
+// bytes). The NPU copies each row: LOAD_X reads it in the background while VEC
+// passes it through (stream a: value v -> v, stream b: 0) and writes it back.
+// ---------------------------------------------------------------------------
+inline bool GatherRows(const int8_t* table, int rows, int C, const int32_t* idx, int n,
+                       int8_t* out) {
+  using namespace npu_hw;
+  static int32_t ids[512], t_same[256], t_zero[256];   // .bss
+  if (!NPU_AXI_WB || C < 64 || C > 65536 || (C & 3) != 0 || n < 1 || n > 512) return false;
+  if ((((uintptr_t)table | (uintptr_t)out) & 3) != 0) return false;
+  // Copied first: idx may share a cache line with the edge of `out`, which the
+  // CPU must not read again before the NPU has written it.
+  for (int i = 0; i < n; ++i) {
+    if (idx[i] < 0 || idx[i] >= rows) return false;
+    ids[i] = idx[i];
+  }
+  if (t_same[0] == 0)
+    for (int v = 0; v < 256; ++v) t_same[v] = v - 128;
+  LazyFlush();
+  sync_for_npu(table, (size_t)rows * C, out, (size_t)n * C);
+  xmem_invalidate();
+  VecRows().valid = false;
+  tflite::ArithmeticParams p = {};   // v * (1 - 2^-31), rounded: v
+  p.output_multiplier = 0x7fffffff;
+  p.quantized_activation_min = -128;
+  p.quantized_activation_max = 127;
+  SetOutput(p);
+  SetVecTables(t_same, t_zero);
+  SetVecShape(0, 1, C, C, 0, 0);
+  uintptr_t src = mem_idle_barrier((uintptr_t)table + (uintptr_t)ids[0] * C);
+  for (int i = 0;;) {
+    op(NPU_LOAD_X, src, (uintptr_t)(C / 4) | 0x40000000u);
+    wb_setup(out + (size_t)i * C, 0, (uint32_t)(C / 4), 1);
+    op(NPU_VEC, 0, 0);
+    if (++i == n) break;
+    src = (uintptr_t)table + (uintptr_t)ids[i] * C;
+    op(NPU_VEC, 2, 0);
+  }
+  op(NPU_VEC, 2, 0);
+  return true;
+}
+
+// ---------------------------------------------------------------------------
 // Verification (host only)
 // ---------------------------------------------------------------------------
 #if FASTOPS_VERIFY

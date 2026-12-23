@@ -60,7 +60,7 @@
 | `5779d81` | 65 MHz | 修復 `linker.ld` `.sbss` 清零；啟動 `bert_plan`（A/B 省略）+ SMX + 非同步雙緩衝 | 單筆 `~9.07 × 10⁷` | `7,008 ms` | `~3.5×` |
 | `d4d2b43` | 65 MHz | D-cache posted write-back + RSQRT/MEAN cache | 單筆 `7.64–7.86 × 10⁷` | `5,951 ms` | `1.18×` |
 | `bb611a3` | 65 MHz | `bert_plan` 分析移到 Prepare；加速 pack/transpose | — | `5,764 ms` | `1.03×` |
-| `ded87f2` | 65 MHz | GEMM 每拍 2 列 DSP48E1 packed MAC（128 MAC/cycle） | 單筆 `6.92–7.09 × 10⁷` | `5,367 ms` | `1.07×` |
+| `ded87f2` | 65 MHz | GEMM 每拍 2 列 DSP48E1 packed MAC（256 MAC/cycle） | 單筆 `6.92–7.09 × 10⁷` | `5,367 ms` | `1.07×` |
 | `37dfb33` | 65 MHz | 8-deep posted WB + `fence.i` 批次寫回 + G1/G2 colsums + 非同步 `LOAD_X` + T1/T2 cache | `292,421,364` | `4,498 ms` | `1.19×` |
 | `6995f4c` | 65 MHz | `FC/BMM -> TRANSPOSE` 零拷貝融合（`FcWritesTransposed` / `LazyTr`） | `270,210,056` | `4,157 ms` | `1.08×` |
 | `27caec1` | 65 MHz | `VEC` 硬體列總和（`READ_RSUM`）取代 MEAN 重讀 | `265,933,721` | `4,091 ms` | `1.02×` |
@@ -79,7 +79,7 @@
 | `7bb3780` | **80 MHz** | `DIV_out` 暫存、`BranchUnit` 簡化、隔離 `WB_fwd_rd` | `148,798,929` | `1,859 ms` | `1.06×` |
 | `3093058` | **85 MHz** | D-cache WE 與 NPU SMX `max_mem` 時序修正 | `149,805,340` | `1,762 ms` | `1.06×` |
 | `228c905` | **90 MHz** | 註冊 `lru_1b`、扁平化 `cs_is_idle`/`data_vld`（16-lane, 32 KB D-cache） | `150,721,708` | **`1,674 ms`** | `1.05×` |
-| `4ff24e9`–`5239bec` | 90→110 MHz | 擴至 **24 lanes**、**256 KiB `X_mem`**、`vec-quad`/`ln-dual`/`smx-dual`、`Q·Kᵀ` chain LUT、硬體 `q_csum`、`sm_pad4`、4 KB LUTRAM D-cache（註：實驗性 AXI WB 已於 `5afec56` 完全移除） | *(AXI WB 版 `100 MHz` 曾達 `947 ms`，因不合規已移除)* | — | — |
+| `4ff24e9`–`5239bec` | 90→110 MHz | 擴至 **24 lanes**、**256 KiB `X_mem`**、`vec-quad`/`ln-dual`/`smx-dual`、`Q·Kᵀ` chain LUT、硬體 `q_csum`、`sm_pad4`、4 KB LUTRAM D-cache（註：AXI WB 於 `5afec56` 暫時移除） | *(AXI WB 版 `100 MHz` 達 `947 ms`；當時為求保守先移除，重新檢視規則後於 `7ec23b9` 恢復)* | — | — |
 | `5afec56`–`3cd0c61` | 115 MHz | 移除 AXI writeback（Read-Only）+ 展開式 FIFO 讀回 + Iterative Divider + 8 KB 同步 I-cache + D-cache posted store-hit write buffer | `197,757,374` | `1,719 ms` | Read-Only `115 MHz` |
 | **`7ec23b9`–`7e7ab43`** | **130 MHz** | **恢復 NPU AXI4 burst writeback（`<=16`-beat, 4 outstanding, 2D stride, 64-entry `vfifo` + `cbo.inval`）** + 4-stage `npu_mul32_qph` + 5-stage `DSP_Multiplier` + posedge `Register` + 8-bank `xpk`/6-bank `ww`/`run_q` 複製 + 切斷 `mem_confirmed_hit_i -> IB_queue` + `BTB` distributed RAM + ID-stage `jalr_target_match`/`EX_is_jalr` + 修復 `v_rend_r` multi-driver | **`104,949,698`** | **`807 ms`** | **`2.13×` vs 115 MHz** |
 
@@ -87,8 +87,8 @@
 
 ## 2. NPU 硬體加速器架構優化（`Platform/hw/srcs/NPU.v`）
 
-1. **GEMM 陣列擴展至 24 Lanes × 2 Rows/Cycle（192 INT8 MAC/cycle）**
-   - 從最初 16 lanes、單列 4 MAC/cycle，擴展為每條 lane 4 組串接 `DSP48E1`（`npu_dsp_pair`），單拍同時算出兩列（row `a` 與 row `b`）各 8 個乘積，**共 192 INT8 MAC/cycle**（理論峰值 **`24.96 GMAC/s` @ 130 MHz**）。
+1. **GEMM 陣列擴展至 24 Lanes × 2 Rows/Cycle（384 INT8 MAC/cycle）**
+   - 從最初 16 lanes、單列 4 MAC/cycle，擴展為每條 lane 4 組串接 `DSP48E1`（`npu_dsp_pair`），單拍同時算出兩列（row `a` 與 row `b`）各 8 個乘積，**共 384 INT8 MAC/cycle**（24 × 2 × 8，理論峰值 **`49.92 GMAC/s` @ 130 MHz**）。
    - `C_mem` 拆為單寫入埠管線（`cw_en`/`cw_addr`/`cw_data`）推入 `RAMB18E1`，減少寫入衝突與邏輯面積。
    - 支援硬體 `ones row`（`rs1[16]`）與 `ones weight`（`rs1[17]`），直接在陣列內完成 zero-point 修正項計算。
 2. **256 KiB 統一 4-Bank `X_mem`（複用為 `B_mem`）**
@@ -200,7 +200,7 @@
 
 | 指標 | `timing-90mhz` (`90 MHz`, RO) | `91ad2b6` (`115 MHz`, RO) | **`7e7ab43` (`130 MHz`, AXI4 WB)** |
 |---|---:|---:|---:|
-| NPU 規模 | 16 lanes / 128 MAC/cyc | 24 lanes / 192 MAC/cyc | **24 lanes / 192 MAC/cyc** |
+| NPU 規模 | 16 lanes / 256 MAC/cyc | 24 lanes / 384 MAC/cyc | **24 lanes / 384 MAC/cyc** |
 | CPU / NPU 時脈 | `90.000 MHz` | `115.000 MHz` | **`130.000 MHz`** |
 | NPU 寫回方式 | CPU FIFO `sw` | CPU FIFO `sw` | **AXI4 Burst WB (`<=16`-beat, 4 outst.)** |
 | 5 筆實板總 cycles | `150,721,708` | `197,757,374` | **`104,949,698`** |

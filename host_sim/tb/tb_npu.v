@@ -734,7 +734,7 @@ module tb_npu;
             reg [63:0] p;
             reg [31:0] h, msk, rres, o, expo;
             schk = 0;
-            for (st = 0; st < 12; st = st + 1) begin
+            for (st = 0; st < 15; st = st + 1) begin
                 case (st)
                     0: begin L = 125; R = 8;    end   // 一個 head 的幾列
                     1: begin L = 1;   R = 5;    end
@@ -743,6 +743,9 @@ module tb_npu;
                     4: begin L = 7;   R = 3;    end
                     10: begin L = 125; R = 8;   end   // sm_pad4 = 1 test (Kp = 128)
                     11: begin L = 125; R = 8;   end   // sm_in_pad4 = 1 + sm_pad4 = 1 test
+                    12: begin L = 125; R = 8;   end   // sm_pad4 = 1, padding bytes -128 (3, 2, 1 of them)
+                    13: begin L = 126; R = 9;   end
+                    14: begin L = 127; R = 8;   end
                     default: begin L = 1 + ($random & 32'h7fffffff) % 200; R = 1 + ($random & 32'h7fffffff) % 60; end
                 endcase
                 sm_in_pad4_on = (st == 11) ? 1 : 0;
@@ -796,7 +799,7 @@ module tb_npu;
                     wr_ok = 1;
                     npu_op(6, 32'hA000, 133120, r);  npu_op(6, 32'hA001, 0, r);
                     npu_op(6, 32'hA002, sw_words, r);  npu_op(6, 32'hA003, 1, r);
-                    npu_op(0, (st >= 10) ? 32'h40000001 : 32'h40000000, 0, r);   // START_B
+                    npu_op(0, (st >= 12) ? 32'h40000003 : (st >= 10) ? 32'h40000001 : 32'h40000000, 0, r);   // START_B
                     npu_op(7, 2, 0, r);                                          // STOP
                     wr_ok = 0;
                     if (st >= 10) begin
@@ -813,7 +816,7 @@ module tb_npu;
                                     rres = (h >> exv[rr]) + (((h & msk) > (msk >> 1)) ? 1 : 0);
                                     o = rres - 128;
                                     if ($signed(o) > 127) o = 127;
-                                end else o = 0;
+                                end else o = (st >= 12) ? -128 : 0;
                                 if (mem[133120 + rr * rkp + c] !== o[7:0]) begin
                                     if (errors < 10) $display("ERROR SMX pad4 r=%0d c=%0d got %0d exp %0d",
                                                               rr, c, $signed(mem[133120 + rr * rkp + c]), $signed(o[7:0]));

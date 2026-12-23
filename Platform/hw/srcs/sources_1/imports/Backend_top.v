@@ -70,6 +70,8 @@ module Backend_top (
 
 wire EX_done, EX_done_no_npu, EX_pc_valid_out, EX_is_br_out, EX_is_j_out, br_taken, br_taken_pc, EX_fetch_invalid_out;
 wire [31:0] ALU_out, EX_pc_out, EX_pc_p4_out;
+wire        ALU_is_add, ALU_is_slt, ALU_slt;
+wire [31:0] ALU_add;
 wire        ID_pred_taken_out, EX_pred_taken_out;
 wire EX_ras_predicted_out;
 wire [31:0] EX_ras_predicted_pc_out;
@@ -437,6 +439,7 @@ Exec m_EX(
     .ras_predicted_o  (EX_ras_predicted_out), .ras_predicted_pc_o (EX_ras_predicted_pc_out),
     .jalr_target_valid_o (EX_jalr_target_valid_out), .jalr_target_o (EX_jalr_target_out),
     .br_taken_o       (br_taken), .br_taken_pc_o    (br_taken_pc), .ALU_sel1_o       (EX_ALU_sel1_out), .ALU_sel2_o       (EX_ALU_sel2_out), .ALU_ctrl_o       (EX_ALU_ctrl_out), .ALU_o            (ALU_out),
+    .ALU_is_add_o     (ALU_is_add), .ALU_add_o        (ALU_add), .ALU_is_slt_o     (ALU_is_slt), .ALU_slt_o        (ALU_slt),
     .is_MUL_DIV_o     (EX_is_MUL_DIV_out), .MUL_DIV_ctrl_o   (EX_MUL_DIV_ctrl_out), .csr_rd_data_o    (csr_rd_data),
     .is_npu_o         (EX_is_npu_out), .bypass_sel_o     (EX_bypass_sel_out), .bypass_o         (bypass_out),
     .fetch_invalid_o  (EX_fetch_invalid_out),
@@ -466,19 +469,25 @@ wire EX_is_mem_op = EX_mem_rd_en_out || EX_mem_wr_en_out ||
 // reg_wr_en_i is forced off for that departure cycle (see below), and the
 // real mem result is picked up later, straight from MEM.v, by the wb_* mux
 // further down instead of ever passing through this register.
-reg [31:0] EX_result_r;
+// The adder's outputs (ADD / SUB, SLT / SLTU) skip this multiplexer and join in
+// the last one below, so the carry chain is followed by one or two LUTs only.
+(* keep = "true" *) reg [31:0] EX_result_rest;
 always @(*) begin
     case (EX_reg_w_sel_out)
-        3'b000:  EX_result_r = EX_pc_p4_out;
-        3'b001:  EX_result_r = ALU_out;
-        3'b010:  EX_result_r = 32'b0; // mem: not ready yet at this cycle, see comment above
-        3'b011:  EX_result_r = csr_rd_data;
-        3'b101:  EX_result_r = bypass_out;
-        3'b110:  EX_result_r = MUL_DIV_out;
-        3'b111:  EX_result_r = NPU_out;
-        default: EX_result_r = 32'b0;
+        3'b000:  EX_result_rest = EX_pc_p4_out;
+        3'b001:  EX_result_rest = ALU_out;
+        3'b010:  EX_result_rest = 32'b0; // mem: not ready yet at this cycle, see comment above
+        3'b011:  EX_result_rest = csr_rd_data;
+        3'b101:  EX_result_rest = bypass_out;
+        3'b110:  EX_result_rest = MUL_DIV_out;
+        3'b111:  EX_result_rest = NPU_out;
+        default: EX_result_rest = 32'b0;
     endcase
 end
+(* keep = "true" *) wire EX_sel_add = (EX_reg_w_sel_out == 3'b001) && ALU_is_add;
+(* keep = "true" *) wire EX_sel_slt = (EX_reg_w_sel_out == 3'b001) && ALU_is_slt;
+(* keep = "true" *) wire EX_slt     = EX_sel_slt && ALU_slt;
+wire [31:0] EX_result_r = EX_sel_add ? ALU_add : {EX_result_rest[31:1], EX_result_rest[0] | EX_slt};
 
 wire        MEM_pc_valid, MEM_is_impl;
 wire [31:0] MEM_pc_p4;

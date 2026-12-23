@@ -111,7 +111,11 @@ module Exec(
     ,output wire        ALU_sel1_o
     ,output wire        ALU_sel2_o
     ,output wire [3:0]  ALU_ctrl_o
-    ,output wire [31:0] ALU_o
+    ,output wire [31:0] ALU_o        // without ADD / SUB / SLT / SLTU (see ALU_top.v)
+    ,output wire        ALU_is_add_o
+    ,output wire [31:0] ALU_add_o
+    ,output wire        ALU_is_slt_o
+    ,output wire        ALU_slt_o
     // Branch
     ,output wire        br_taken_o
     ,output wire        br_taken_pc_o
@@ -388,6 +392,10 @@ ALU_top m_ALU(
     .b(ALU_src2_r),
     .is_imm_i(ALU_sel2_o),
     
+    .is_add_o(ALU_is_add_o),
+    .add_o(ALU_add_o),
+    .is_slt_o(ALU_is_slt_o),
+    .slt_o(ALU_slt_o),
     .out(ALU_o)
 );
 assign ALU_done = ALU_start;
