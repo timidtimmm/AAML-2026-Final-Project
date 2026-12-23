@@ -15,6 +15,8 @@ Please specify any additional comment you want the TAs to know when grading your
 | TANH / RSQRT 查表 | `tflm_patches/.../kernels/tanh.cc` 的 `TanhPrepare`、`tflm_patches/.../kernels/elementwise.cc` 的 `PrepareAbsRsqrt` | int8 TANH 和 RSQRT 的輸出只由輸入的那一個 byte 決定。Prepare 用 TFLM 原本的 int8 kernel 對 256 種輸入各算一次，存成表；`Invoke()` 直接查表。host 驗證版每個元素都和原本的 kernel 比對 |
 | LayerNorm 合併的參數 | `bert_plan.cc` 的 `PrepareFusions()` | 檢查哪些 LayerNorm（11 個 op）可以合併成一段 NPU 程式：接法、形狀、常數、中間張量有沒有別的 op 讀。符合的先把量化參數與查表整理好 |
 | QKᵀ 合併查表 | `bert_plan.cc` 的 `BuildChainLut()` | QKᵀ 之後的 scale、加 mask、softmax 輸入這幾步，對 int8 輸入是一張 256 格的表。Prepare 先依「mask 沒有遮任何位置」（量化後的 0）建好；`Invoke()` 會比對當筆實際的 mask 值，不同就當場重建 |
+| FC 的 bias 預先折疊 | `bert_plan.cc` 的 `StaticInit()`（`FoldedBias`） | FC 公式裡只和權重有關的常數項 `輸入 offset × Σ W[n][k]` 先加進 bias，`Invoke()` 不必每次重算。權重總和由 NPU 計算，使用的都是模型常數 |
+| FFN 第二個 FC 的權重換排列 | `bert_plan.cc` 的 `BuildSkipFcs()` / `TransposeWeights()`（開關 `NPU_FC_SKIP`） | 把 8 個 512 × 2048 的權重另外存一份「同一欄放在一起」的排列（共 8 MiB），讓 `Invoke()` 可以只讀需要的欄。只改變排列順序，數值不變，也不讀任何輸入 |
 | 張量生命週期清單 | `bert_plan.cc` 的 `PrepareFusions()` | 列出 FC 到 TRANSPOSE 之間仍要保留的張量，`Invoke()` 只需比對位址就知道能不能直接寫進後面的 buffer |
 
 - 這些只用到模型本身的資料（graph 結構、shape、常數、量化參數），不讀任何輸入或中間結果的值，所以在 Prepare 做和在第一次 `Invoke()` 做，結果完全一樣。
@@ -23,10 +25,11 @@ Please specify any additional comment you want the TAs to know when grading your
 
 ### 數學等價的計算省略
 
-省略的條件只取決於模型結構和量化參數，不取決於輸入內容，因此對任意輸入，輸出都與完整計算逐位元相同。
+A、B 的條件只取決於模型結構和量化參數；D 依照每次推論的實際數值判斷。對任意輸入，輸出都與完整計算逐位元相同。
 
 - **A：常數 attention**。8 層中有 6 層（0、2、3、5、6、7），attention scale 的 MUL 對 256 種可能的輸入都輸出同一個值，softmax 的每一列都一樣。這些層不計算 Q、K、QKᵀ，P·V 與輸出投影只算一列，再由殘差 ADD 廣播回去。
 - **B：最後一層只算 `[CLS]`**。分類器只讀最後一層輸出的第 0 列，所以最後一層 attention 之後的運算只算這一列（K、V 照常全部計算）。助教已於 12/3 在 Discord 確認可以。
+- **D：FFN 第二個 FC 跳過全零的輸入欄**。輸入的某一欄在每一列都等於 zero point（代表實數 0）時，這一欄對所有輸出的貢獻一定是 0，所以不讀也不算。是不是全零由 NPU 在當次推論檢查每一個值決定，不做猜測，符合助教允許的「執行期依據輸入進行數學等價的動態跳過」。細節見下方「範本以外的修改」。
 - **不跨推論保留任何資料**：查表和 MEAN 門檻都只在 Prepare 依模型參數建立（見上表），`Invoke()` 之間沒有任何依輸入內容累積的快取。
 
 ### 範本以外的修改
@@ -60,7 +63,7 @@ Please specify any additional comment you want the TAs to know when grading your
 - **時脈 130 MHz（單一 clock domain，AXI4 Burst Writeback）**：只改 `Platform/sw/app/platform_config.h` 的 `PLATFORM_CLOCK_HZ`（助教同意以 5 MHz 為單位調整）。`build_SoC.tcl` 依這個值設定 clk_wiz，UART Lite 的頻率參數由 Block Design 自動傳下去；build 時 Vivado 會依新頻率改寫 `Platform/hw/srcs/sources_1/bd/MMIO/` 下的 `.bd`、`.xci`，這些不需要也沒有 commit。為了在 130 MHz 閉合時序並發揮 24-lane NPU 效能：
   - `NPU.v`：擴展至 **24 lanes（384 MAC/cycle）**、**256 KiB 統一 4-bank `X_mem`**（複用為 `B_mem`）、`vec-quad`（4 elem/cyc）、`ln-dual`、`smx-dual`、`Q·Kᵀ` chain LUT、硬體 `q_csum`、`sm_pad4`、**64-entry `vfifo`**、**AXI4 burst writeback（`<=16`-beat, 4 outstanding, 2D stride，寫回前由 CPU 以 `cbo.inval` 或 `fence.i` 維持一致性，未更動既有 AXI 介面/位寬設定）**、4-stage `npu_mul32_qph`、零比較器 RDBP、2-stage SMX max、`S_RC1A` BRAM 隔離與多組暫存器複製（`synth_1` Critical Warnings 歸零）。
   - `CPU` / 快取：D-cache 改為 4 KB（64-set）分散式 LUTRAM 並加入 **1-entry posted store-hit write buffer + 雙埠 `RAM64X1D` `SDPBRAMD`** 與 `LUT6` tag compare；I-cache 縮為 8 KB（128-set）並改為同步暫存輸出與 one-hot FSM；`SRTDivider.v` 改為精簡 1-bit/cycle iterative divider；posedge `Register.v` + WB bypass、5-stage `DSP_Multiplier.v`、融合 `ALU_src1/2_r` + 3-stage barrel shifter、`PipelineCtrl.v` 解耦 `mem_confirmed_hit_i`、`BTB.sv` distributed RAM + `LUT6` chunk compare、ID-stage `jalr_target_match` / `EX_is_jalr` 與 2-stage reset tree。
-- **NPU AXI 讀取最多 2 筆在途**（`NPU.v` 的 loader）：不等前一個 burst 的資料收完就送出下一個 burst 的位址，資料依序回來。NPU 的 AXI 介面、位寬與 AXI 設定都沒有改，只是同時有兩個讀取在途（interconnect 不收時以 ARREADY 擋住）。
+- **NPU AXI 讀取可以多筆在途**（`NPU.v` 的 loader）：不等前一個 burst 的資料收完就送出下一個 burst 的位址，資料依序回來。一般載入最多 2 筆，跳欄的短 burst 最多 8 筆。NPU 的 AXI 介面、位寬與 AXI 設定都沒有改（interconnect 不收時以 ARREADY 擋住）。
 - **NPU 的 VEC READ / READ_RSUM** 在命令到的那一拍就回答（FIFO 有資料時），不再多等一個狀態。
 - **GEMM 提早載入權重**（`npu_gemm.cc`，`NPU_W_PREFETCH`）：W 的兩個 bank 輪流使用，RUN(t) 之後就先發 LOAD_W(t+2)。
 - **第 1、4 層 P·V 的補齊與轉置**（`softmax.h`、`batch_matmul.cc`、`batch_matmul.h`、`npu_gemm.cc`、`bert_plan.cc`，`NPU_PV_PAD`）：
@@ -70,7 +73,8 @@ Please specify any additional comment you want the TAs to know when grading your
 - **FFN 第二個 FC 跳過全零的輸入欄**（`npu_gemm.cc` 的 `npu_gemm_skip_s8`、`bert_plan.cc` 的 `BuildSkipFcs`、`NPU.v` 的 ①b，開關 `NPU_FC_SKIP`）：
   - FFN 的第一個 FC 後面接 ReLU，輸出大部分等於 zero point（−128，代表實數 0）。如果輸入的第 k 欄在每一列都是 zero point，這一欄對每個輸出的貢獻 `W[n][k] × (X[m][k] − zp)` 都是 0，所以這一欄和它的權重都不需要讀，也不需要算。
   - 哪些欄是零，是每次推論時由 NPU 在寫出第一個 FC 的結果時逐一檢查實際數值得到的，不做任何猜測；留下的欄照原本的公式計算。所以對**任何輸入**，結果都和完整計算逐位元相同。零欄少於四分之一時，直接走原本的完整計算。
-  - **Prepare 的處理**：為了只讀需要的權重，在 `AllocateTensors()` 把 8 個 FFN 第二層的權重（各 512 × 2048）另外存一份「一欄放在一起」的排列（`TransposeWeights`，共 8 MiB）。只有改變排列，數值不變，也不依賴任何輸入。
+  - 需要的權重排列在 Prepare 建好（見上方 Prepare 表格）。
+  - 板上 125 MHz 實測：5 筆由 70,353,703 降到 62,527,577 cycles（−11.1%）。
 - **單列 P·V 的 requantize**：結果由 CPU 累加後，交給 NPU 做 requantize（`npu_requant_s8`），公式與 TFLM 相同。
 - FC / BatchMatMul 的 NPU 呼叫除了 `reference/fully_connected.h`、`reference/batch_matmul.h`，也有一部分寫在 `tflm_patches` 的 `micro/kernels/batch_matmul.cc`。
 - **自訂 `Platform/sw/project.mk`（已用 `git add -f` 放進 repo，請用這份編譯）**：模型、arena 等設定和助教的預設相同，只多一行把 Makefile 的 `COMMON_FLAGS` 換成原本的旗標加上 `-flto`，讓應用程式與 TFLM 的所有 object 都做 link-time optimization。只影響編譯器的最佳化，程式邏輯不變，5 筆結果相同。
@@ -100,9 +104,11 @@ Please specify any additional comment you want the TAs to know when grading your
 | 12/18（85 MHz，`3093058`） | 2.99～3.04 × 10⁷ | 約 0.35 s | 1.76 s |
 | 12/18（90 MHz，`228c905`，16-lane / 32 KB D-cache） | 3.01～3.05 × 10⁷ | 約 0.33 s | **1.67 s** |
 | 12/22（115 MHz，`3cd0c61`，24-lane / Read-Only AXI） | 3.93～4.02 × 10⁷ | 約 0.34 s | 1.72 s |
-| **12/23（130 MHz，`7e7ab43`，24-lane / AXI4 Burst WB）** | **2.07～2.17 × 10⁷** | **約 0.16 s** | **0.81 s** |
+| 12/23（130 MHz，`7e7ab43`，24-lane / AXI4 Burst WB） | 2.07～2.17 × 10⁷ | 約 0.16 s | 0.81 s |
+| 12/23（125 MHz，`901d46b`，D-cache 一次清空 / I-cache 預取 / LayerNorm 合併 / NPU 做 GATHER 與轉置） | 1.40～1.41 × 10⁷ | 約 0.11 s | 0.56 s |
+| **12/23（130 MHz，`a30d5a1`，再加上 FC 跳過全零欄）** | **1.20～1.31 × 10⁷** | **約 0.097 s** | **0.485 s** |
 
-5 筆公開測資全部 PASS（**`104,949,698` cycles = `807 ms` @ `130.000 MHz`**，平均 `161.5 ms`/sample；較 `115 MHz` Read-Only AXI 的 `1,719 ms` 加速 **`2.13×`**）。Timing（**130.000 MHz**）：**`WNS +0.123 ns`、`WHS +0.007 ns`、`WPWS +0.206 ns`、`0` `synth_1` CRITICAL WARNINGs**。整體資源：LUT `39,378 (62.11%)`、FF `40,199 (31.70%)`、BRAM `122/135 (90.37%)`、DSP `234/240 (97.50%)`。完整優化演進與 `135/140/150 MHz` Fmax 物理極限分析請見 [`OPTIMIZATIONS.md`](OPTIMIZATIONS.md)。
+5 筆公開測資全部 PASS（**`63,077,392` cycles = `485 ms` @ `130 MHz`**，平均 `97 ms`/sample；較前一版 `807 ms` 加速 **`1.66×`**）。Timing（**130 MHz**）：**`WNS +0.110 ns`、`WHS +0.007 ns`、`WPWS +0.206 ns`，0 條違規**。整體資源：LUT `40,595 (64.03%)`、FF `41,137 (32.44%)`、BRAM `122/135 (90.37%)`、DSP `234/240 (97.50%)`。完整優化演進與 `135/140/150 MHz` Fmax 物理極限分析請見 [`OPTIMIZATIONS.md`](OPTIMIZATIONS.md)。
 
 ## 系統架構
 
