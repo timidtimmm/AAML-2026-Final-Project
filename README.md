@@ -2,6 +2,14 @@
 
 在 TinyRISC-V SoC（Arty A7-100T）上加速 INT8 BERT-Medium（sequence length 125）。CPU 執行 TensorFlow Lite Micro（TFLM），主要運算由 NPU 完成。模型（`.tflite`）沒有修改。
 
+## Additional Comment
+
+- **編譯**：請使用 repo 內的 `Platform/sw/project.mk`（加入 `-flto`），以 `make prog && make run` 執行。Clock 為 130 MHz（`Platform/sw/app/platform_config.h`）。
+- **AXI write channel**：NPU 以原有的 AXI master 介面的 write channel 寫回 DDR，已取得助教同意。AXI 介面、位寬、設定與數量都沒有更動。
+- **計算省略**：A～D 對任何輸入都與完整計算逐位元相同，理由見下方「計算省略」。B 已於 12/3 經助教在 Discord 確認。
+- **Prepare 階段的處理**：在 `AllocateTensors()` 執行、不計入 cycles 的處理全部列在下方「Prepare 階段的處理」，只使用模型本身的資料。
+- **跨 inference 的狀態**：只保留兩個以 attention mask 為 key 的 memo（attention 的計算計畫、QKᵀ 之後的合併查表），key 完全相同才沿用，不同就重算；不保留任何 tensor 值或輸出。詳見「Prepare 階段的處理」最後一段。
+
 ## 成果
 
 以 `make prog && make run` 在板上實測：
@@ -96,7 +104,7 @@
 | Tensor 使用範圍 | `bert_plan.cc`：`PrepareFusions()` | 記錄哪些 tensor 仍會被讀取，用來確認能否直接寫入後面的 buffer |
 
 - 這些處理只使用模型本身的資料（graph、shape、常數、量化參數），不使用任何輸入或中間結果。
-- 不同 inference 之間不保留任何和輸入有關的資料。
+- 不同 inference 之間不保留任何 tensor 值或輸出。只保留兩個由當次 attention mask 決定的 memo：`Finalize()` 的計算計畫（key 為 `PlanKey`，`bert_plan.cc`）與 `BuildChainLut()` 的合併查表（key 為 mask 值）。兩者都是 mask 的純函數，key 完全相同才沿用，不同就重新計算，因此結果與每次重算相同。
 
 ### 其他修改
 
