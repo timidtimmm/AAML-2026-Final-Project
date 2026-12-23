@@ -1,6 +1,6 @@
 # Final Project: BERT-Medium Accelerator
 
-在 TinyRISC-V SoC（Arty A7-100T）上加速 INT8 BERT-Medium（sequence length 125）。CPU 執行 TensorFlow Lite Micro（TFLM），主要運算由 NPU 完成。
+在 TinyRISC-V SoC（Arty A7-100T）上加速 INT8 BERT-Medium（sequence length 125）。CPU 執行 TensorFlow Lite Micro（TFLM），主要運算由 NPU 完成。模型（`.tflite`）沒有修改。
 
 ## 成果
 
@@ -26,54 +26,6 @@
 | LayerNorm 改由 NPU 計算，提高 clock | 90 MHz | 3.0 × 10⁷ | 約 0.33 s |
 | 24 lanes、AXI burst write-back | 130 MHz | 2.1 × 10⁷ | 約 0.16 s |
 | **最終版本** | **130 MHz** | **1.26 × 10⁷** | **0.097 s** |
-
-## Additional Comment
-
-以下是希望助教評分時知道的事項。模型（`.tflite`）沒有修改。
-
-### 1. 在 Prepare 階段做的處理
-
-`tflm_runner` 只計算 `Invoke()` 的 cycles。以下處理在 `AllocateTensors()` 執行一次，不在計時範圍內：
-
-| 處理 | 位置 | 內容 |
-|---|---|---|
-| Graph 分析 | `bert_plan.cc`：`AfterPrepare()` | 找出 8 個 attention block，判斷第 2 節的 A、B 是否成立，並決定每個 op 需要計算的 shape |
-| Element-wise 與 softmax 查表 | `bert_plan.cc`：`PrepareTables()`<br>`fast_ops.h`：`PrepareScaled`、`PrepareSoftmax` | 每個 ADD、SUB、SQUARED_DIFFERENCE node 的輸入換算表，以及每個 SOFTMAX node 的 exp 表 |
-| MEAN 的輸出門檻 | `fast_ops.h`：`MeanPrepare` | 每個 int8 輸出值對應的最小列總和，並建立 1024 格索引 |
-| TANH、RSQRT 查表 | `tanh.cc`：`TanhPrepare`<br>`elementwise.cc`：`PrepareAbsRsqrt` | 以 TFLM 原本的 kernel 計算全部 256 種輸入 |
-| LayerNorm 合併的參數 | `bert_plan.cc`：`PrepareFusions()` | 確認 11 個 op 可以合併，並整理量化參數與查表 |
-| QKᵀ 之後的合併查表 | `bert_plan.cc`：`BuildChainLut()` | 將 scale、mask、softmax 輸入合併成一張 256 格的表。`Invoke()` 會比對當次的 mask，不同就重建 |
-| FC bias 預先計算 | `bert_plan.cc`：`StaticInit()` | 將只和 weight 有關的常數項 `input offset × Σ W[n][k]` 加入 bias |
-| **FFN weight 重新排列** | `bert_plan.cc`：`BuildSkipFcs()`、`TransposeWeights()` | 將 8 個 512 × 2048 的 weight 另存一份 transpose 後的排列（共 8 MiB），數值不變。用於第 2 節的 D |
-| Tensor 使用範圍 | `bert_plan.cc`：`PrepareFusions()` | 記錄哪些 tensor 仍會被讀取，用來確認能否直接寫入後面的 buffer |
-
-- 這些處理只使用模型本身的資料（graph、shape、常數、量化參數），不使用任何輸入或中間結果。
-- 不同 inference 之間不保留任何和輸入有關的資料。
-- 將 `NPU_PLAN_IN_PREPARE` 設為 0，graph 分析就會改在第一次 `Invoke()` 執行。
-
-### 2. 計算省略
-
-以下省略在數學上與完整計算等價，對任何輸入，輸出都逐位元相同。
-
-- **A：Constant attention**。8 層中有 6 層（0、2、3、5、6、7），attention scale 的 MUL 對全部 256 種輸入都輸出同一個值，因此 softmax 的每一列都相同。這些層不計算 Q、K、QKᵀ，P·V 與 output projection 只計算一列，再由 residual ADD 廣播。
-- **B：最後一層只計算 `[CLS]`**。分類器只讀取最後一層的第 0 列，因此最後一層 attention 之後只計算這一列，K、V 仍完整計算。助教已於 12/3 在 Discord 確認可行。
-- **C：Padding truncation**。只有在當次的 int8 mask 能證明 padding 不影響輸出時才會啟用。本模型在公開測資與隨機測試中都沒有觸發，因此實際上計算完整的 125 個 token。
-- **D：FFN 第二個 FC 跳過全零的 column**。輸入的某個 column 在每一列都等於 zero point 時，它對輸出的貢獻一定是 0，因此不讀取也不計算。NPU 在每次 inference 檢查實際數值，不做猜測，屬於助教允許的動態跳過。全零的 column 少於四分之一時，改用完整計算。
-
-### 3. 規定以外的修改
-
-| 位置 | 內容 |
-|---|---|
-| `Platform/sw/app/platform_config.h` | `PLATFORM_CLOCK_HZ` 改為 130 MHz（以 5 MHz 為單位） |
-| `Platform/sw/runtime/linker.ld` | 將 `.sbss`、`.sdata` 加入開機清零的範圍，修正小型全域變數沒有初始化的問題。Memory map 沒有更動 |
-| `Platform/sw/project.mk` | 加入 `-flto`，其餘設定與預設相同。**請使用 repo 內的這份檔案編譯** |
-| `Platform/sw/project/tflm_ops.cc` | 註冊 op 之後呼叫 `bertplan::Install()` |
-| `Platform/sw/tflm_patches/` | 除了 `fully_connected.h`、`batch_matmul.h`，也包含其他 op 的 kernel |
-| CPU、cache（`sources_1/imports/`） | 見下方「CPU 與 cache」 |
-
-- NPU 沿用原有的 AXI master 介面，結果以原有的 write channel 寫回 DDR。**AXI 介面、位寬、設定與數量都沒有更動。**
-- `build_SoC.tcl`、block design、`.xdc`、AXI bridge、memory map 與 `mcycle` 都沒有更動。
-- 變更 clock 後，Vivado 會在 build 時自動改寫 `sources_1/bd/MMIO/` 下的 `.bd` 與 `.xci`，這些變更不需要 commit。
 
 ## 設計
 
@@ -117,6 +69,49 @@
 - **合併運算**：QKᵀ 之後的 scale 與 mask 由 QSTART 的 output LUT 一次完成。
 - **Fast kernels**：MEAN、TANH、RSQRT 等 op 改用查表，不使用浮點運算。
 - 以上合併只在 op 的連接方式、shape 與 tensor 使用範圍都符合條件時啟用，否則使用一般的計算方式。
+
+### 計算省略
+
+以下省略在數學上與完整計算等價，對任何輸入，輸出都逐位元相同。
+
+- **A：Constant attention**。8 層中有 6 層（0、2、3、5、6、7），attention scale 的 MUL 對全部 256 種輸入都輸出同一個值，因此 softmax 的每一列都相同。這些層不計算 Q、K、QKᵀ，P·V 與 output projection 只計算一列，再由 residual ADD 廣播。
+- **B：最後一層只計算 `[CLS]`**。分類器只讀取最後一層的第 0 列，因此最後一層 attention 之後只計算這一列，K、V 仍完整計算。助教已於 12/3 在 Discord 確認可行。
+- **C：Padding truncation**。只有在當次的 int8 mask 能證明 padding 不影響輸出時才會啟用。本模型在公開測資與隨機測試中都沒有觸發，因此實際上計算完整的 125 個 token。
+- **D：FFN 第二個 FC 跳過全零的 column**。輸入的某個 column 在每一列都等於 zero point 時，它對輸出的貢獻一定是 0，因此不讀取也不計算。NPU 在每次 inference 檢查實際數值，不做猜測，屬於助教允許的動態跳過。全零的 column 少於四分之一時，改用完整計算。
+
+### Prepare 階段的處理
+
+`tflm_runner` 只計算 `Invoke()` 的 cycles。以下處理在 `AllocateTensors()` 執行一次，不在計時範圍內：
+
+| 處理 | 位置 | 內容 |
+|---|---|---|
+| Graph 分析 | `bert_plan.cc`：`AfterPrepare()` | 找出 8 個 attention block，判斷「計算省略」的 A、B 是否成立，並決定每個 op 需要計算的 shape |
+| Element-wise 與 softmax 查表 | `bert_plan.cc`：`PrepareTables()`<br>`fast_ops.h`：`PrepareScaled`、`PrepareSoftmax` | 每個 ADD、SUB、SQUARED_DIFFERENCE node 的輸入換算表，以及每個 SOFTMAX node 的 exp 表 |
+| MEAN 的輸出門檻 | `fast_ops.h`：`MeanPrepare` | 每個 int8 輸出值對應的最小列總和，並建立 1024 格索引 |
+| TANH、RSQRT 查表 | `tanh.cc`：`TanhPrepare`<br>`elementwise.cc`：`PrepareAbsRsqrt` | 以 TFLM 原本的 kernel 計算全部 256 種輸入 |
+| LayerNorm 合併的參數 | `bert_plan.cc`：`PrepareFusions()` | 確認 11 個 op 可以合併，並整理量化參數與查表 |
+| QKᵀ 之後的合併查表 | `bert_plan.cc`：`BuildChainLut()` | 將 scale、mask、softmax 輸入合併成一張 256 格的表。`Invoke()` 會比對當次的 mask，不同就重建 |
+| FC bias 預先計算 | `bert_plan.cc`：`StaticInit()` | 將只和 weight 有關的常數項 `input offset × Σ W[n][k]` 加入 bias |
+| **FFN weight 重新排列** | `bert_plan.cc`：`BuildSkipFcs()`、`TransposeWeights()` | 將 8 個 512 × 2048 的 weight 另存一份 transpose 後的排列（共 8 MiB），數值不變。用於「計算省略」的 D |
+| Tensor 使用範圍 | `bert_plan.cc`：`PrepareFusions()` | 記錄哪些 tensor 仍會被讀取，用來確認能否直接寫入後面的 buffer |
+
+- 這些處理只使用模型本身的資料（graph、shape、常數、量化參數），不使用任何輸入或中間結果。
+- 不同 inference 之間不保留任何和輸入有關的資料。
+
+### 其他修改
+
+| 位置 | 內容 |
+|---|---|
+| `Platform/sw/app/platform_config.h` | `PLATFORM_CLOCK_HZ` 改為 130 MHz（以 5 MHz 為單位） |
+| `Platform/sw/runtime/linker.ld` | 將 `.sbss`、`.sdata` 加入開機清零的範圍，修正小型全域變數沒有初始化的問題。Memory map 沒有更動 |
+| `Platform/sw/project.mk` | 加入 `-flto`，其餘設定與預設相同。**請使用 repo 內的這份檔案編譯** |
+| `Platform/sw/project/tflm_ops.cc` | 註冊 op 之後呼叫 `bertplan::Install()` |
+| `Platform/sw/tflm_patches/` | 除了 `fully_connected.h`、`batch_matmul.h`，也包含其他 op 的 kernel |
+| CPU、cache（`sources_1/imports/`） | 見上方「CPU 與 cache」 |
+
+- NPU 沿用原有的 AXI master 介面，結果以原有的 write channel 寫回 DDR。**AXI 介面、位寬、設定與數量都沒有更動。**
+- `build_SoC.tcl`、block design、`.xdc`、AXI bridge、memory map 與 `mcycle` 都沒有更動。
+- 變更 clock 後，Vivado 會在 build 時自動改寫 `sources_1/bd/MMIO/` 下的 `.bd` 與 `.xci`，這些變更不需要 commit。
 
 ## 目錄
 
