@@ -96,6 +96,16 @@ GemmColSums& gemm_colsums() {
   return c;
 }
 
+namespace {
+// Which columns of the last ReLU output are not all zero point (-128).
+struct AliveCols {
+  const int8_t* buf;
+  int op, inf, rows, n;     // op: the FC that reads buf (-1: not valid)
+  uint32_t bm[64];
+};
+AliveCols g_alive = {nullptr, -1, 0, 0, 0, {0}};
+}  // namespace
+
 static bool npu_gemm_impl(const int8_t* W, int N, const int8_t* X, int M, int K,
                           int32_t w_off, int32_t x_off, const int32_t* bias,
                           int32_t mult, int shift, int32_t out_off,
@@ -155,6 +165,17 @@ static bool npu_gemm_impl(const int8_t* W, int N, const int8_t* X, int M, int K,
       cs->n = N;
     }
   }
+  // The next op is an FC that can skip columns of this output: ask the NPU which
+  // output channels were ever different from -128.
+  const int skip_op = NPU_FC_SKIP ? bertplan::OutputFeedsSkipFc(out, N) : -1;
+  g_alive.op = -1;   // valid only once complete
+  if (skip_op >= 0) memset(g_alive.bm, 0, sizeof(g_alive.bm));
+  auto take_alive = [&](int n0) {
+    const uint32_t a = npu(NPU_READ_C, 1u << 10, 31);
+    const int w = n0 >> 5, s = n0 & 31;
+    g_alive.bm[w] |= a << s;
+    if (s > 32 - kLanes && w + 1 < 64) g_alive.bm[w + 1] |= a >> (32 - s);
+  };
   // Where element (m, n) goes: obase + (n / oD) * ohs + m * ors + n % oD.
   // Normally out + m * N + n. Two fusions write a following TRANSPOSE's
   // result instead (bert_plan.h):
@@ -353,6 +374,7 @@ static bool npu_gemm_impl(const int8_t* W, int N, const int8_t* X, int M, int K,
         npu_hw::wb_setup(obase + (size_t)m0 * ors + tile_off[t], (uint32_t)ors, (uint32_t)groups, (uint32_t)mc);
         npu(NPU_READ_Q, (uintptr_t)mc | bank, (uintptr_t)groups);
         npu(NPU_VEC, 2, 0);   // drain QSTART + AXI WB while RUN(t+1) / LOAD_W(t+2) run
+        if (skip_op >= 0) take_alive(n0);
         if (cs) {
           cs->direct = true;
           for (int l = 0; l < nl; ++l)
@@ -425,7 +447,15 @@ static bool npu_gemm_impl(const int8_t* W, int N, const int8_t* X, int M, int K,
         }
       }
       npu(NPU_VEC, 2, 0);   // STOP
+      if (skip_op >= 0) take_alive(n0);
     }
+  }
+  if (skip_op >= 0) {
+    g_alive.buf = out;
+    g_alive.op = skip_op;
+    g_alive.inf = bertplan::InferenceCount();
+    g_alive.rows = M;
+    g_alive.n = N;
   }
   if (fused) {
     bertplan::FcTransposedDone(obase, (size_t)M * N);
@@ -489,6 +519,90 @@ void set_requant(int32_t mult, int shift, int32_t out_off, int32_t act_min, int3
   npu(NPU_SET, 0x2006, 0u);   // no output table
 }
 }  // namespace
+
+FcSkipStats& fc_skip_stats() {
+  static FcSkipStats s = {0, 0, 0, 0};
+  return s;
+}
+
+bool npu_gemm_skip_s8(const int8_t* W, int N, const int8_t* X, int M, int K,
+                      int32_t w_off, int32_t x_off, const int32_t* bias,
+                      int32_t mult, int shift, int32_t out_off,
+                      int32_t act_min, int32_t act_max, int8_t* out) {
+  if (!NPU_FC_SKIP || !NPU_AXI_WB) return false;
+  const int8_t* wt = bertplan::TransposedWeights(W, N, K);
+  if (!wt || w_off != 0 || x_off != 128 || M < 1 || M > kMaxRows - 1 ||
+      g_alive.op != bertplan::CurrentOp() || g_alive.inf != bertplan::InferenceCount() ||
+      g_alive.buf != X || g_alive.rows != M || g_alive.n != K ||
+      ((((uintptr_t)X) | ((uintptr_t)out)) & 3) != 0)
+    return false;
+  g_alive.op = -1;
+  int kept = 0;
+  for (int w = 0; w < K / 32; ++w)
+    for (uint32_t b = g_alive.bm[w]; b != 0; b &= b - 1) ++kept;
+  FcSkipStats& st = fc_skip_stats();
+  st.cols_kept += kept;
+  st.cols_all += K;
+  // few zero columns: the short bursts would cost more than they save
+  if (kept > K - K / 4 || M * 2 * ((kept + 7) / 8) > kXWords) {
+    ++st.dense;
+    return false;
+  }
+  ++st.used;
+  if (kept == 0) {   // the NPU needs at least one column
+    g_alive.bm[0] = 1;
+    kept = 1;
+  }
+  fastops::LazyFlush();
+  npu_hw::clean_all();        // X, WT up to date in DDR; the output range leaves the D-cache
+  npu_hw::xmem_invalidate();
+  for (int w = 0; w < 64; ++w) npu(NPU_SET, 0xC000u | (uint32_t)w, w < K / 32 ? g_alive.bm[w] : 0u);
+  npu(NPU_SET, 0xC040u, (uint32_t)(K / 4 - 1));
+  set_requant(mult, shift, out_off, act_min, act_max);
+  npu(NPU_LOAD_X, after_mem_idle(X, (uintptr_t)X), (uintptr_t)(M * (K / 4)) | (1u << 29));
+
+  // Packed rows are `pairs` word pairs long, so one W bank holds several tiles
+  // of 24 output channels: a group. LOAD_W fills a whole group (one burst per
+  // kept column); groups alternate between the W banks, tiles between the C banks.
+  const int pairs = (kept + 7) / 8;
+  const int tiles = (N + kLanes - 1) / kLanes;
+  int per = 256 / pairs;
+  if (per > 21) per = 21;   // at most 128 beats per column
+  auto load_group = [&](int t0) {
+    if (t0 >= tiles) return;
+    const int n0 = t0 * kLanes;
+    const int n1 = (t0 + per) * kLanes < N ? (t0 + per) * kLanes : N;
+    npu(NPU_LOAD_W, (uintptr_t)(wt + n0),
+        (1u << 31) | ((uint32_t)((t0 / per) & 1) << 24) | ((uint32_t)((n1 - n0) / 4) << 16) | (uint32_t)pairs);
+  };
+  // The all-ones row gives sum_k W[n][k] over the packed columns. The padding
+  // of X is -128 = -x_off, so stale bytes of W there cancel.
+  auto run = [&](int t) {
+    const uint32_t wb = (uint32_t)((t / per) & 1), cb = (uint32_t)(t & 1);
+    npu(NPU_RUN, (uintptr_t)M | (1u << 16) | (wb << 18) | (cb << 19),
+        (uint32_t)(2 * pairs) | ((uint32_t)((t % per) * pairs) << 16));
+  };
+  load_group(0);
+  run(0);
+  load_group(per);
+  for (int t = 0; t < tiles; ++t) {
+    if (t + 1 < tiles) {
+      run(t + 1);   // waits for RUN(t) to finish
+      if ((t + 1) % per == 0) load_group(t + 1 + per);   // the previous group's bank is free now
+    }
+    const int n0 = t * kLanes;
+    const int nl = N - n0 < kLanes ? N - n0 : kLanes;
+    const uint32_t bank = (uint32_t)(t & 1) << 9;
+    for (int l = 0; l < nl; ++l) {
+      const int32_t sw = (int32_t)npu(NPU_READ_C, (uintptr_t)M | bank, (uintptr_t)l);
+      npu(NPU_SET, (uint32_t)l, (uint32_t)((bias ? bias[n0 + l] : 0) + x_off * sw));
+    }
+    npu_hw::wb_setup(out + n0, (uint32_t)N, (uint32_t)(nl >> 2), (uint32_t)M);
+    npu(NPU_READ_Q, (uintptr_t)M | bank, (uintptr_t)(nl >> 2));
+    npu(NPU_VEC, 2, 0);
+  }
+  return true;
+}
 
 bool npu_transpose_s8(const int8_t* v, int H, int K, int D, int8_t* out, int Kp) {
   constexpr int kMaxTiles = 96;

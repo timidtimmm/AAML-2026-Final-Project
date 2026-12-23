@@ -132,6 +132,15 @@ int8_t* BmmFusesChain(const void* out, int M, int N, int* row_stride, const uint
 void BmmChainHead();
 const int8_t* SoftmaxPaddedIn(const void* in, int rows, int depth);
 
+// FC -> FC pairs where the second one can skip all-zero input columns
+// (npu_gemm_skip_s8). OutputFeedsSkipFc: for the op running now (a
+// FULLY_CONNECTED writing `out`, N values per row): index of the next op if it
+// is such an FC and the only reader of `out`, else -1. TransposedWeights: for
+// the op running now, its weights W[n][k] stored as WT[k][n] with 512 bytes per
+// k (built in Prepare), or nullptr.
+int OutputFeedsSkipFc(const void* out, int N);
+const int8_t* TransposedWeights(const int8_t* filter, int N, int K);
+
 // Precomputed int32 bias + x_off * sum_k W[n][k] built once in Prepare/StaticInit.
 const int32_t* FoldedBias(const int8_t* filter, const int32_t* bias, int N, int K,
                           int32_t x_off, int32_t w_off);

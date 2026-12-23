@@ -131,6 +131,19 @@ FoldedEntry g_fb[kMaxOps];
 int16_t g_fb_op[kMaxOps];   // op index -> index in g_fb, or -1
 int g_nfb;
 
+// FCs that can skip all-zero input columns: WT[k][n] copies of their weights
+#if NPU_FC_SKIP
+constexpr int kMaxSkipFc = 8, kSkipN = 512, kSkipK = 2048;
+struct SkipFc {
+  const int8_t* filter;
+  int N, K;
+};
+SkipFc g_sf[kMaxSkipFc];
+alignas(4096) int8_t g_sf_wt[kMaxSkipFc][kSkipK * kSkipN];
+int g_nsf;
+#endif
+int8_t g_sf_op[kMaxOps];   // op index -> index in g_sf, or -1
+
 // Q*K^T -> chain -> SOFTMAX fusion state
 alignas(32) int8_t g_qkt_pad[8 * 128 * 128];
 int g_qkt_inf = -1, g_qkt_blk = -1, g_qkt_h = 0, g_qkt_heads = 0, g_qkt_M = 0, g_qkt_N = 0, g_qkt_smx = -1;
@@ -231,6 +244,64 @@ void RangeBin(int op, int xslot, int8_t y, int* lo, int* hi) {
 #endif
   *lo = mn;
   *hi = mx;
+}
+
+// WT[k][n] = W[n][k], 512 bytes per k. In blocks of 32 x 32 through a local
+// buffer: the rows of W are 2048 bytes apart, which is one D-cache way, so
+// each source and destination line is touched only once.
+#if NPU_FC_SKIP
+void TransposeWeights(const int8_t* w, int N, int K, int8_t* wt) {
+  constexpr int B = 32;
+  alignas(32) uint32_t buf[B][B / 4];
+  for (int n0 = 0; n0 < N; n0 += B) {
+    for (int k0 = 0; k0 < K; k0 += B) {
+      for (int r = 0; r < B; ++r) {
+        const uint32_t* s = reinterpret_cast<const uint32_t*>(w + (size_t)(n0 + r) * K + k0);
+        for (int c = 0; c < B / 4; ++c) buf[r][c] = s[c];
+      }
+      // 4 x 4 bytes at a time: words p, q, r, s (4 rows) -> 4 columns
+      constexpr uint32_t E = 0x00ff00ffu;
+      constexpr int S = kSkipN / 4;
+      for (int c = 0; c < B / 4; ++c) {
+        uint32_t* d = reinterpret_cast<uint32_t*>(wt + (size_t)(k0 + 4 * c) * kSkipN + n0);
+        for (int j = 0; j < 4; ++j) npu_hw::zero_lines(d + j * S, B);
+        for (int i = 0; i < B / 4; ++i, ++d) {
+          const uint32_t p = buf[4 * i][c], q = buf[4 * i + 1][c], r = buf[4 * i + 2][c], s = buf[4 * i + 3][c];
+          const uint32_t pq0 = (p & E) | ((q & E) << 8), pq1 = ((p >> 8) & E) | (q & ~E);
+          const uint32_t rs0 = (r & E) | ((s & E) << 8), rs1 = ((r >> 8) & E) | (s & ~E);
+          d[0] = (pq0 & 0xffffu) | (rs0 << 16);
+          d[S] = (pq1 & 0xffffu) | (rs1 << 16);
+          d[2 * S] = (pq0 >> 16) | (rs0 & 0xffff0000u);
+          d[3 * S] = (pq1 >> 16) | (rs1 & 0xffff0000u);
+        }
+      }
+    }
+  }
+}
+#endif
+
+// Find FC(i-1) -> FC(i) pairs where FC(i) reads nothing else, its input zero
+// point is -128 and its weights are symmetric, and store WT for them.
+void BuildSkipFcs() {
+  for (int i = 0; i < g_nops; ++i) g_sf_op[i] = -1;
+#if NPU_FC_SKIP
+  g_nsf = 0;
+  for (int i = 1; i < g_nops && g_nsf < kMaxSkipFc; ++i) {
+    if (g_fb_op[i] < 0 || O[i - 1].code != BuiltinOperator_FULLY_CONNECTED) continue;
+    const FoldedEntry& e = g_fb[g_fb_op[i]];   // int8, constant symmetric weights
+    const int x = O[i].in[0], y = O[i].out;
+    if (O[i - 1].out != x || g_cons1[x] != i || e.x_off != 128) continue;
+    if (e.K < 1024 || e.K > kSkipK || (e.K & 31) != 0 || e.N > kSkipN || (e.N & 31) != 0 ||
+        ((uintptr_t)e.filter & 3) != 0)
+      continue;
+    // the output goes to the FC's own buffer (no RESHAPE / TRANSPOSE fusion)
+    if (g_cons1[y] >= 0 && O[g_cons1[y]].code == BuiltinOperator_RESHAPE) continue;
+    TransposeWeights(e.filter, e.N, e.K, g_sf_wt[g_nsf]);
+    g_sf[g_nsf] = {e.filter, e.N, e.K};
+    g_sf_op[i] = (int8_t)g_nsf++;
+  }
+  if (g_nsf > 0) npu_hw::clean_all();   // the NPU reads WT from DDR
+#endif
 }
 
 // ---------------------------------------------------------------------------
@@ -457,6 +528,7 @@ bool StaticInit(TfLiteContext* ctx) {
     g_fb_used += N;
   }
 
+  BuildSkipFcs();
   g_stats.init = 1;
   return true;
 }
@@ -1981,6 +2053,26 @@ const int32_t* FoldedBias(const int8_t* filter, const int32_t* bias, int N, int 
 #if FASTOPS_VERIFY
 const int8_t* FusedKeep() { return g_fuse_keep; }
 #endif
+int OutputFeedsSkipFc(const void* out, int N) {
+  if (!g_static_ok || !g_active) return -1;
+  const int i = g_last_idx;
+  if (i < 0 || i + 1 >= g_nops || g_sf_op[i + 1] < 0 || dead[i + 1]) return -1;
+  if (O[i].code != BuiltinOperator_FULLY_CONNECTED || g_evals[O[i].out].data.data != out) return -1;
+#if NPU_FC_SKIP
+  if (g_sf[g_sf_op[i + 1]].K != N) return -1;
+#endif
+  return i + 1;
+}
+const int8_t* TransposedWeights(const int8_t* filter, int N, int K) {
+#if NPU_FC_SKIP
+  if (!g_static_ok || !g_active || g_last_idx < 0 || g_last_idx >= g_nops) return nullptr;
+  const int s = g_sf_op[g_last_idx];
+  if (s < 0 || g_sf[s].filter != filter || g_sf[s].N != N || g_sf[s].K != K) return nullptr;
+  return g_sf_wt[s];
+#else
+  return nullptr;
+#endif
+}
 int InferenceCount() { return g_stats.inferences; }
 int CurrentNode() { return g_cur_node; }
 int CurrentOp() { return (g_static_ok && g_active) ? g_last_idx : -1; }

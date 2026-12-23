@@ -396,15 +396,15 @@ module dcache_pro(
             sb_wofs <= 3'd0;
             sb_mask <= 4'd0;
             sb_data <= 32'd0;
-        end else if (sb_cap) begin
-            sb_vld  <= 1'b1;
+        end else begin
+            // Only looked at in the cycle after sb_cap (sb_vld = 1), so the
+            // payload is captured every cycle: no enable from the tag compare.
+            sb_vld  <= sb_cap;
             sb_way  <= match1;
             sb_idx  <= idx_i;
             sb_wofs <= word_ofs_i;
             sb_mask <= mask_i;
             sb_data <= cpu_data_i;
-        end else begin
-            sb_vld  <= 1'b0;
         end
     end
     wire sb_wr0 = sb_vld & ~sb_way;

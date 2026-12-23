@@ -44,6 +44,9 @@ uint32_t wb_stride = 0, wb_row_words = 0, wb_rows = 0;
 bool wb_en = false, sm_pad4 = false, sm_in_pad4 = false, q_lut_en = false;
 uint8_t qlut[256];
 int32_t q_csum[24];
+uint32_t q_alive;                  // lanes that produced something other than -128 since QSTART
+uint32_t col_bm[64];               // column bitmap (packing LOAD_X, gathering LOAD_W)
+uint32_t xc_words = 512;           // words per X row for the packing LOAD_X
 
 int8_t smx_elem(int e) {
   const int r = e / sm_L, c = e % sm_L;
@@ -74,6 +77,7 @@ uint32_t requant_word(uint32_t m, uint32_t g) {
     uint8_t ob = (uint8_t)o;
     if (q_lut_en) ob = qlut[(uint8_t)(ob + 128)];
     q_csum[l] += (int8_t)ob;
+    if (ob != 0x80) q_alive |= 1u << l;
     w |= (uint32_t)ob << (8 * j);
   }
   return w;
@@ -146,6 +150,18 @@ uint32_t software_cfu_raw(uint32_t funct3, uint32_t funct7, CfuWord rs1, CfuWord
         memcpy(B_mem, (const void*)rs1, n * 4);
         return 0;
       }
+      if (rs2 & 0x20000000u) {   // keep only the columns set in col_bm, pad each row to 8 bytes with -128
+        if (xc_words < 4 || n % xc_words) die("packing LOAD_X: rows");
+        const uint8_t* p = (const uint8_t*)rs1;
+        uint8_t* d = reinterpret_cast<uint8_t*>(X_mem);
+        size_t o = 0;
+        for (uint32_t r = 0; r < n / xc_words; ++r, p += 4 * xc_words) {
+          for (uint32_t k = 0; k < 4 * xc_words; ++k)
+            if (col_bm[k >> 5] >> (k & 31) & 1) { if (o >= sizeof(X_mem)) die("packing LOAD_X"); d[o++] = p[k]; }
+          while (o & 7) d[o++] = 0x80;
+        }
+        return 0;
+      }
       if (n > 65536) die("LOAD_X too long");
       memcpy(X_mem, (const void*)rs1, n * 4);
       return 0;
@@ -153,6 +169,23 @@ uint32_t software_cfu_raw(uint32_t funct3, uint32_t funct7, CfuWord rs1, CfuWord
     case 2: {  // LOAD_W
       if (rs1 & 3) die("LOAD_W unaligned");
       uint32_t kw = rs2 & 0x3ff, lanes = (rs2 >> 16) & 0x1f, wb = (rs2 >> 24) & 1;
+      if (rs2 & 0x80000000u) {   // gather: one burst per column set in col_bm, from WT[k][n] (512 bytes per k)
+        const uint32_t beats = (rs2 >> 16) & 0xff;
+        if (kw == 0 || beats == 0 || beats > 128 || ((beats + 5) / 6) * kw > 256) die("LOAD_W gather size");
+        uint32_t i = 0;
+        for (uint32_t k = 0; k < 2048; ++k) {
+          if (!(col_bm[k >> 5] >> (k & 31) & 1)) continue;
+          const uint8_t* p = (const uint8_t*)rs1 + (size_t)k * 512;
+          if ((((uintptr_t)p & 4095) + beats * 4) > 4096) die("LOAD_W gather crosses 4 KB");
+          if (i / 8 >= kw) die("LOAD_W gather: more columns than pairs");
+          for (uint32_t b = 0; b < beats * 4; ++b) {
+            const uint32_t lane = b % 24, pair = (b / 24) * kw + i / 8;
+            reinterpret_cast<uint8_t*>(&W_mem[wb][lane][2 * pair])[i & 7] = p[b];
+          }
+          ++i;
+        }
+        return 0;
+      }
       if (kw > 512 || lanes > 24) die("LOAD_W too big");
       const uint32_t* p = (const uint32_t*)rs1;
       for (uint32_t l = 0; l < lanes; ++l)
@@ -164,13 +197,15 @@ uint32_t software_cfu_raw(uint32_t funct3, uint32_t funct7, CfuWord rs1, CfuWord
       const uint32_t wb = (rs1 >> 18) & 1, cb = (rs1 >> 19) & 1;
       if (M + ones > 256 || M * kw > 65536) die("RUN too big");
       if (kw & 1) die("RUN Kw must be even (word pairs)");
+      const uint32_t base = 2 * ((rs2 >> 16) & 0xff);
+      if (base + kw > 512) die("RUN base");
       run_cycles += (M + ones) * (kw / 2) + 8;
       for (uint32_t m = 0; m < M + ones; ++m)
         for (int l = 0; l < 24; ++l) {
           int32_t acc = 0;
           for (uint32_t q = 0; q < kw; ++q) {
             uint32_t x = (m == M) ? 0x01010101u : X_mem[m * kw + q];
-            uint32_t w = onesw ? 0x01010101u : W_mem[wb][l][q];
+            uint32_t w = onesw ? 0x01010101u : W_mem[wb][l][base + q];
             for (int i = 0; i < 4; ++i) acc += byte(x, i) * byte(w, i);
           }
           C_mem[cb][l][m] = acc;
@@ -178,12 +213,14 @@ uint32_t software_cfu_raw(uint32_t funct3, uint32_t funct7, CfuWord rs1, CfuWord
       return 0;
     }
     case 4:  // READ_C
+      if ((rs1 & (1u << 10)) && (rs2 & 31) == 31) return q_alive;
       if ((rs2 & 31) >= 24) die("READ_C lane");
       if (rs1 & (1u << 10)) return (uint32_t)q_csum[rs2 & 31];
       return (uint32_t)C_mem[(rs1 >> 9) & 1][rs2 & 31][rs1 & 0x1ff];
     case 5:  // QSTART
       q_rows = rs1 & 0x1ff; q_bank = (rs1 >> 9) & 1; q_groups = rs2 & 7; q_m = q_g = 0; q_mode = true;
       memset(q_csum, 0, sizeof(q_csum));
+      q_alive = 0;
       if (wb_en && q_rows > 0 && q_groups > 0) {
         for (uint32_t m = 0; m < q_rows; ++m)
           for (uint32_t g = 0; g < q_groups; ++g)
@@ -220,6 +257,10 @@ uint32_t software_cfu_raw(uint32_t funct3, uint32_t funct7, CfuWord rs1, CfuWord
           case 2: wb_row_words = (uint32_t)rs2 & 0x1ffffu; break;
           default: wb_rows = (uint32_t)rs2 & 0x3ffu; wb_en = (wb_rows != 0); break;
         }
+      }
+      else if ((sel >> 12 & 15) == 12) {
+        if (sel & 64) xc_words = ((uint32_t)rs2 & 0x1ff) + 1;
+        else col_bm[sel & 63] = (uint32_t)rs2;
       }
       else if ((sel >> 12 & 15) == 11) { qlut[sel & 255] = (uint8_t)rs2; }
       else if ((sel >> 12 & 15) == 2) {

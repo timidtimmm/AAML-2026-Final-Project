@@ -19,6 +19,25 @@ bool npu_gemm_s8(const int8_t* W, int N, const int8_t* X, int M, int K,
                  int32_t mult, int shift, int32_t out_off,
                  int32_t act_min, int32_t act_max, int8_t* out);
 
+// FullyConnected whose input X is the previous FullyConnected's output after a
+// ReLU (the second layer of every feed-forward block). A column k of X that
+// holds the zero point in every row contributes W[n][k] * (X[m][k] + x_off) = 0
+// to every output, so neither that column nor its weights are read: X is packed
+// to the K' remaining columns while it is loaded, and W comes from a copy
+// stored by column (bertplan::TransposedWeights, built in Prepare). Which
+// columns are zero is found by the NPU while it writes X, for every input, so
+// the result equals the full product for any input.
+// Returns false (nothing written) if this does not apply; use npu_gemm_s8 then.
+bool npu_gemm_skip_s8(const int8_t* W, int N, const int8_t* X, int M, int K,
+                      int32_t w_off, int32_t x_off, const int32_t* bias,
+                      int32_t mult, int shift, int32_t out_off,
+                      int32_t act_min, int32_t act_max, int8_t* out);
+struct FcSkipStats {
+  long used, dense;            // calls that skipped / had too few zero columns
+  long cols_kept, cols_all;    // over all calls with a bitmap
+};
+FcSkipStats& fc_skip_stats();
+
 // Transpose H matrices v[h] (K x D, contiguous) into out[h] (D rows of Kp
 // bytes, K <= Kp) on the NPU: v[h] times the identity matrix, with a requant
 // that returns the value unchanged. Bytes K..Kp-1 of each output row are NOT

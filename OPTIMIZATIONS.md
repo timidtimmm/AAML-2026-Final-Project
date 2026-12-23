@@ -117,7 +117,11 @@
 8. **LayerNorm 尾段 5-op 融合管線（`ln-dual`）**
    - `VEC kind=4` 直接於 NPU 內串接最後 5 個 op（`MUL → MUL → MUL → SUB → ADD`），每個中間值均依原 op 量化參數精確 requant 成 int8，並與 `QSTART`/`SMX` 共用 32×32 DSP48E1 乘法器。
    - 支援 dual-issue（2 elements/cycle）。
-9. **低延遲交握（Fast Command Ack）**
+9. **欄跳過（FFN 第二個 FC）**
+   - `QSTART` 輸出時記錄每條 lane 是否出現過 −128 以外的值（`q_alive`），CPU 每個 tile 用一個 `READ_C` 讀回，組成 2048 bit 的欄位 bitmap。
+   - `LOAD_X`（`rs2[29]=1`）整列讀入，但只把 bitmap 標示的欄緊密寫進 `X_mem`，列尾補 −128（zero point，貢獻為 0）。
+   - `LOAD_W`（`rs2[31]=1`）掃描 bitmap，對每個留下的欄發一個短 burst，讀取依欄排列的權重；一個 `W_mem` bank 可同時放多個 tile，`RUN` 以 `rs2[23:16]` 指定起始位置。
+10. **低延遲交握（Fast Command Ack）**
    - 直連 EX-to-NPU dispatch（移除額外暫存層）。
    - `fast_vread`、`fast_vpop`、`fast_set` 透過 1-bit shadow registers（`npu_state_idle_r`、`npu_state_vpop_r`、`vf_ne_r`）實現 **1-cycle 組合邏輯回覆**。
    - 將 `SET`、`LOAD_X`、`RUN`、`vread_slow_cmd`、`rsum_cmd` 自 `cmd_ok` 解耦，切斷高扇出關鍵路徑。
@@ -142,7 +146,10 @@
 6. **A 層 `P·V` 單列 Column Sum（G1/G2 `q_csum`）與 `P·V` 補齊（`NPU_PV_PAD`）**
    - 當 `P` 全列相同時，`P·V` 只需 `V` 的行總和；G2 直接取用 `V` 投影時硬體累加的 `q_csum`，無須重讀 `V`。
    - 第 1、4 層 `P·V` 的 `K=125` 補齊至 128 byte：Softmax 輸出與 `PadTransposeV` 直接寫出補 0 對齊列（結合 `cbo.zero` 與迴圈分塊），免除額外複製與轉置。
-7. **展開式 CPU FIFO 讀回（`npu_gemm.cc`）**
+7. **FFN 第二個 FC 跳過全零輸入欄（`NPU_FC_SKIP`）**
+   - 第一個 FC 經過 ReLU 後，輸出有 75–97% 等於 zero point；同一欄在每一列都為零時，該欄對所有輸出的貢獻為 0，因此輸入與權重都不讀取、不計算。
+   - 判斷依據是每次推論的實際數值（由 NPU 逐一檢查），留下的欄照原公式計算，對任何輸入皆逐位元相同；零欄少於 25% 時改走完整計算。
+8. **展開式 CPU FIFO 讀回（`npu_gemm.cc`）**
    - 以預計算位址指標 `obase + m0*ors + tile_off[t]` 與 stride 遞增，取代迴圈內觸發 RV32M `div`/`rem` 的 `at(m0+m, n0)`，並展開 `nl == 24` 讀回（Verilator `public_test_0` 由 `24.08M` 驟降至 `17.79M` cycles，**-26.1%**）。
 
 ---
@@ -158,6 +165,7 @@
 | `MEAN` 單調門檻與 1024-bucket 索引 | `fast_ops.h` (`MeanPrepare`) | 預先求出每個 int8 輸出的最小總和門檻，切分 1024 格索引，`Invoke()` 查表約 1 次比較即得結果，免浮點運算 |
 | `TANH` / `RSQRT` 256 格查表 | `tflm_patches/.../kernels/` | 於 Prepare 用原 kernel 窮舉 256 種輸入建表，`Invoke()` 直接查表 |
 | FC `bias` 預折疊 | `bert_plan.cc` / `npu_gemm.cc` | 預先折疊 zero-point 相關常數項，減少執行期運算 |
+| FFN 第二個 FC 的權重依欄排列 | `bert_plan.cc`（`BuildSkipFcs`、`TransposeWeights`） | 將 8 個 512 × 2048 的權重另存一份轉置排列（共 8 MiB），供 `Invoke()` 只讀取需要的欄；只改變排列，數值不變 |
 | Softmax 快速 bit-exact 倒數 | `fast_ops.h` / `softmax.h` | 加速 per-row scale 計算，經全範圍比對與原公式逐位元相同 |
 | `-flto` 全專案連結最佳化 | `Platform/sw/project.mk` | 啟用 GCC Link-Time Optimization，額外省 ~3% cycles |
 | `.sbss` / `.sdata` 開機清零 | `Platform/sw/runtime/linker.ld` | 修正小於 8 byte 全域變數未歸零導致板子上規劃器異常之 bug |

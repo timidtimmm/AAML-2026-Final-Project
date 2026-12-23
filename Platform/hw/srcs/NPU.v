@@ -18,12 +18,15 @@
 //   funct3 = 2  LOAD_W：rs1 = W 位址（4 byte 對齊），rs2[15:0] = Kw（每列幾個 word），
 //                       rs2[20:16] = lane 數（1..16），rs2[24] = W bank       → 第 i 個 word 放 lane i/Kw、第 i%Kw 格
 //                       （非同步：馬上回 done，在背景讀）
+//                       rs2[31] = 1（gather，FC 跳欄用，見 ①b）：rs1 = 轉置過的權重 WT + n0（WT[k] 每列 512 byte），
+//                       只讀 bitmap 標為 1 的 k；rs2[9:0] = 每塊幾對 word（= ceil(K'/8)），rs2[23:16] = 每個 k 讀幾個 word
+//                       （= 6 * 塊數，最後一塊可以少），rs2[24] = W bank。第 i 個留下的 k 放第 i 欄，第 t 塊從第 t * rs2[9:0] 對開始
 //   funct3 = 3  RUN   ：rs1[8:0] = M（列數），rs1[16] = 多算一列「全 1」（得到每條 lane 的 ΣW），rs2 = Kw（必須是偶數：
 //                       一拍算一對 word = 8 個 k）
 //                       12/16 起：Kw ≥ 4 時一拍算兩列（第 m、m+1 列共用同一對 W word），每條 lane 8 個 DSP48E1、
 //                       每個 DSP 算 2 個 int8 乘法 → 16 lane × 16 = 256 MAC/拍；Kw = 2 時一拍一列。指令的意思不變。
 //                       rs1[17] = 1：W 全部當成 1 → C[lane][m] = Σ_k X[m][k]（X 每列的總和）
-//                       rs1[18] = 讀哪個 W bank，rs1[19] = 寫哪個 C bank
+//                       rs1[18] = 讀哪個 W bank，rs1[19] = 寫哪個 C bank，rs2[23:16] = W bank 裡從第幾對 word 開始
 //                       → C[lane][m]，m = 0..M-1；若 rs1[16] = 1，C[lane][M] = Σ_k W[lane][k]（M + 全 1 列 ≤ 256）
 //                       （非同步：馬上回 done；那個 W bank 載完才開始算）
 //   funct3 = 4  READ_C：rs1[8:0] = m，rs1[9] = C bank，rs2 = lane → 回傳 C[lane][m]
@@ -46,6 +49,8 @@
 //                       rs1[15:12] = 7 → lnT[rs1[7:0]] = rs2 (table of the SUB's second input in ⑥)
 //                       rs1[15:12] = 8 → lnC[rs1[8:0]] = rs2 (per-column constant in ⑥)
 //                       rs1[15:12] = 9 → lnR[rs1[7:0]] = rs2[15:0] (per-row {rsqrt, mean} in ⑥)
+//                       rs1[15:12] = 12 → rs1[6] = 0: column bitmap word rs1[5:0] = rs2 (bit k = column k is kept, see ①b);
+//                                         rs1[6] = 1: words per X row - 1 (compacting LOAD_X)
 //   funct3 = 7  VEC   ：rs1[1:0] = 0 → START：從第 0 個元素開始，引擎每拍算一個元素，結果放進 16 個 word 的 FIFO
 //                       rs1[1:0] = 1 → READ ：從 FIFO 拿下 4 個結果（4 個 int8，第一個在 [7:0]）
 //                       rs1[1:0] = 2 → STOP ：停下引擎、等管線清空（之後才能用其他指令）
@@ -55,6 +60,8 @@
 //                       ta = vt1[a]、tb = vt2[b]；s = ta+tb / ta-tb / ta*tb / (ta-tb)^2
 //                       out = clamp(MBQM(s, mult, shift) + out_off, act_min, act_max)（和 READ_Q 同一套參數）
 //   LOAD_X 的 rs2[31] = 1：讀進 B_mem（VEC 的 b，最多 16384 word）
+//   LOAD_X 的 rs2[29] = 1：每列只留下 bitmap 標為 1 的欄（見 ①b）
+//   READ_C 的 rs1[10] = 1、rs2 = 31：上一次 QSTART 每條 lane 有沒有輸出過 -128 以外的值（bit l = lane l）
 //   funct3 = 0  SMX（int8 softmax，資料是 X_mem 裡從 byte 0 開始、連續的 rows 列 × 每列 L 個 int8）
 //                       rs1[31:28] = 1 START_A：rs1[8:0] = L（1..511），rs2[10:0] = rows（1..1024）
 //                                    → 背景跑 pass A：每列先找 max，再算 sum = Σ accT[max - x]
@@ -232,6 +239,9 @@ module NPU (
     localparam LD_AR   = 3'd2;
     localparam LD_WMUL = 3'd3;   // 1-cycle registered load_w_words multiply
     localparam LD_NEXT = 3'd4;   // 還要再讀一段嗎？
+    localparam LD_GLD  = 3'd5;   // gather: fetch the first bitmap nibble
+    localparam LD_GAR  = 3'd6;   // gather: one burst per kept column
+    localparam LD_GEND = 3'd7;   // gather: wait for the last burst
     reg [2:0]  ld_state;
     // Read data may still be arriving after the last burst address is sent.
     reg [16:0] r_left;        // words still to receive
@@ -242,6 +252,8 @@ module NPU (
     (* keep = "true" *) reg [4:0]  ww_lane_0, ww_lane_1, ww_lane_2, ww_lane_3, ww_lane_4, ww_lane_5;
     (* keep = "true" *) reg [8:0]  ww_row_0, ww_row_1, ww_row_2, ww_row_3, ww_row_4, ww_row_5;
     (* keep = "true" *) reg [31:0] ww_data_0, ww_data_1, ww_data_2, ww_data_3, ww_data_4, ww_data_5;
+    (* keep = "true" *) reg        ww_gm_0, ww_gm_1, ww_gm_2, ww_gm_3, ww_gm_4, ww_gm_5;   // gather: lanes 4g..4g+3 take one byte each
+    (* keep = "true" *) reg [7:0]  ww_be_0, ww_be_1, ww_be_2, ww_be_3, ww_be_4, ww_be_5;   // byte enables of the word pair {W_hi, W_lo}
     reg        xw_en;
     reg [15:0] xw_idx;
     reg [31:0] xw_data;
@@ -249,7 +261,72 @@ module NPU (
     reg        ld_wb;         // LOAD_W 寫進哪一個 W bank
     reg [9:0]  ld_Kw;         // LOAD_W：每條 lane 幾個 word
     reg [4:0]  ld_lanes;      // LOAD_W：幾條 lane
-    assign M_AXI_RREADY = r_busy;
+
+    // ===================== ①b Column skip (FC whose input is mostly the zero point) =====================
+    // A column k of X that equals the input zero point in every row adds nothing to any
+    // sum_k W[n][k] * (X[m][k] - zp), so neither X[.][k] nor W[.][k] is needed. The CPU sets one bit
+    // per column that has to stay (K' of them). Then
+    //   LOAD_X (rs2[29]) reads whole rows but stores only those columns, packed; each row is padded with
+    //     -128 (the zero point) to a word pair, so whatever W holds in the padded columns cancels out;
+    //   LOAD_W (rs2[31]) reads, from a copy of the weights stored column by column (WT[k][n], 512 bytes
+    //     per k), one short burst per kept column.
+    (* ram_style = "distributed" *) reg [31:0] bm [0:63];
+    reg        bm_we;
+    reg [6:0]  bm_wa;
+    reg [31:0] bm_wd;
+    reg [8:0]  bm_i;              // nibble being looked up: word of the X row, or the scan position of a gather
+    wire [31:0] bm_w   = bm[bm_i[8:3]];
+    wire [3:0]  bm_nib = bm_w[{bm_i[2:0], 2'b00} +: 4];
+    reg [8:0]  xc_last;           // words per X row - 1
+    reg        ld_g;              // this LOAD_W is a gather
+    reg        xc_on;             // this LOAD_X packs columns
+    reg        ld_hold;           // ld_g || xc_on: r_busy is not cleared by r_left
+    // gather
+    reg [31:0] g_base;
+    reg [7:0]  g_nw;              // words per column
+    reg [3:0]  g_nib;             // columns of the current nibble still to request
+    reg [8:0]  g_k;               // its index (k = 4 * g_k + bit)
+    reg        g_lastnib;
+    reg [3:0]  g_ost;             // bursts requested but not finished
+    reg [10:0] g_i;               // receive side: how many columns are complete
+    reg [7:0]  g_tb;              // receive side: first word pair of the current tile
+    wire [1:0] g_bit  = g_nib[0] ? 2'd0 : g_nib[1] ? 2'd1 : g_nib[2] ? 2'd2 : 2'd3;
+    wire [7:0] g_pair = g_tb + g_i[10:3];
+    // packing LOAD_X: p0 = beat and its bits, p1 = kept bytes moved together, then a 3-byte carry-over
+    reg [1:0]  xs_cnt;            // RREADY held low between rows while the padding is written
+    reg        xs_ok;
+    reg        p0_v, p0_l, p1_v, p1_l, fl1, fl2, fl3, fl4;
+    reg [31:0] p0_d, p1_d;
+    reg [3:0]  p0_m;
+    reg [2:0]  p1_n;
+    reg [23:0] pk_b;
+    reg [1:0]  pk_n;
+    reg        pk_odd;            // words written so far in this row are odd
+    reg        pk_we;
+    reg [31:0] pk_d;
+    wire [2:0]  pk_tn = {1'b0, pk_n} + p1_n;
+    wire [55:0] pk_mg = {32'd0, pk_b} | ({24'd0, p1_d} << {pk_n, 3'b000});
+    function [34:0] squeeze(input [31:0] d, input [3:0] m);   // {count, kept bytes from the low end, 0 above}
+        case (m)
+            4'b0000: squeeze = {3'd0, 32'd0};
+            4'b0001: squeeze = {3'd1, 24'd0, d[7:0]};
+            4'b0010: squeeze = {3'd1, 24'd0, d[15:8]};
+            4'b0011: squeeze = {3'd2, 16'd0, d[15:0]};
+            4'b0100: squeeze = {3'd1, 24'd0, d[23:16]};
+            4'b0101: squeeze = {3'd2, 16'd0, d[23:16], d[7:0]};
+            4'b0110: squeeze = {3'd2, 16'd0, d[23:8]};
+            4'b0111: squeeze = {3'd3, 8'd0, d[23:0]};
+            4'b1000: squeeze = {3'd1, 24'd0, d[31:24]};
+            4'b1001: squeeze = {3'd2, 16'd0, d[31:24], d[7:0]};
+            4'b1010: squeeze = {3'd2, 16'd0, d[31:24], d[15:8]};
+            4'b1011: squeeze = {3'd3, 8'd0, d[31:24], d[15:0]};
+            4'b1100: squeeze = {3'd2, 16'd0, d[31:16]};
+            4'b1101: squeeze = {3'd3, 8'd0, d[31:16], d[7:0]};
+            4'b1110: squeeze = {3'd3, 8'd0, d[31:8]};
+            default: squeeze = {3'd4, d};
+        endcase
+    endfunction
+    assign M_AXI_RREADY = r_busy && xs_ok;
 
     // X 寫入位置
     reg [15:0] x_widx, x_widx_m2;
@@ -275,6 +352,7 @@ module NPU (
     reg        run_pend;      // RUN 收下了，等它要用的 W bank 載完
     wire       run_busy = (rs_state != RS_IDLE) || run_pend;
     reg        run_wb;        // RUN 讀哪個 W bank
+    reg [7:0]  run_base;      // first word pair of W to use
     reg        run_cb;        // RUN 寫哪個 C bank
 
     // 管線的「標籤」：跟著資料往下走，告訴後面這拍的資料是什麼
@@ -358,6 +436,7 @@ module NPU (
     reg [7:0]         qlut0 [0:255], qlut1 [0:255], qlut2 [0:255], qlut3 [0:255];
     reg [31:0]        q_word_lut;
     reg signed [16:0] q_csum [0:LANES-1];
+    reg [LANES-1:0]   q_alive;    // lane l has produced something other than -128 since QSTART
     reg signed [31:0] q_c [0:3];
     reg signed [31:0] q_ch [0:3];
     reg signed [31:0] qsum [0:3];
@@ -418,6 +497,10 @@ module NPU (
     wire b_we = M_AXI_RVALID && M_AXI_RREADY && to_X && to_B;
     wire w_we = M_AXI_RVALID && M_AXI_RREADY && !to_X;
 
+    // gather: one byte column (g_i[2:0]) of word pair g_pair; else a whole word
+    wire [8:0] w_row_n = ld_g ? {g_pair, 1'b0} : w_row;
+    wire [7:0] w_be    = ld_g ? (8'd1 << g_i[2:0]) : {{4{w_row[0]}}, {4{!w_row[0]}}};
+
     // Local reset buffer to relieve async_default recovery slack.
     (* max_fanout = 64 *) reg npu_rst_n_r;
     always @(posedge clk or negedge rst_n) begin
@@ -434,7 +517,7 @@ module NPU (
         end else begin
             ww_en_0 <= w_we; ww_en_1 <= w_we; ww_en_2 <= w_we;
             ww_en_3 <= w_we; ww_en_4 <= w_we; ww_en_5 <= w_we;
-            xw_en   <= x_we;
+            xw_en   <= xc_on ? pk_we : x_we;
         end
     end
     always @(posedge clk) begin
@@ -442,12 +525,16 @@ module NPU (
         ww_wb_3   <= ld_wb;       ww_wb_4   <= ld_wb;       ww_wb_5   <= ld_wb;
         ww_lane_0 <= w_lane;      ww_lane_1 <= w_lane;      ww_lane_2 <= w_lane;
         ww_lane_3 <= w_lane;      ww_lane_4 <= w_lane;      ww_lane_5 <= w_lane;
-        ww_row_0  <= w_row;       ww_row_1  <= w_row;       ww_row_2  <= w_row;
-        ww_row_3  <= w_row;       ww_row_4  <= w_row;       ww_row_5  <= w_row;
+        ww_row_0  <= w_row_n;       ww_row_1  <= w_row_n;       ww_row_2  <= w_row_n;
+        ww_row_3  <= w_row_n;       ww_row_4  <= w_row_n;       ww_row_5  <= w_row_n;
         ww_data_0 <= M_AXI_RDATA; ww_data_1 <= M_AXI_RDATA; ww_data_2 <= M_AXI_RDATA;
         ww_data_3 <= M_AXI_RDATA; ww_data_4 <= M_AXI_RDATA; ww_data_5 <= M_AXI_RDATA;
         xw_idx    <= x_widx;
-        xw_data   <= M_AXI_RDATA;
+        xw_data   <= xc_on ? pk_d : M_AXI_RDATA;
+        ww_gm_0   <= ld_g;        ww_gm_1   <= ld_g;        ww_gm_2   <= ld_g;
+        ww_gm_3   <= ld_g;        ww_gm_4   <= ld_g;        ww_gm_5   <= ld_g;
+        ww_be_0   <= w_be;        ww_be_1   <= w_be;        ww_be_2   <= w_be;
+        ww_be_3   <= w_be;        ww_be_4   <= w_be;        ww_be_5   <= w_be;
     end
 
     // ===================== ④ VEC：逐元素運算 =====================
@@ -1233,7 +1320,8 @@ module NPU (
         for (ge = 0; ge < 32; ge = ge + 1) begin : g_ext
             assign c_rd_ext[ge]    = (ge < LANES) ? c_rd[ge] : 32'd0;
             assign c_rd_rc_ext[ge] = (ge < LANES) ? c_rd_rc[ge] : 32'd0;
-            assign q_csum_ext[ge]  = (ge < LANES) ? {{15{q_csum[ge][16]}}, q_csum[ge]} : 32'd0;
+            assign q_csum_ext[ge]  = (ge < LANES) ? {{15{q_csum[ge][16]}}, q_csum[ge]} :
+                                     (ge == 31)   ? {{(32-LANES){1'b0}}, q_alive} : 32'd0;
             assign chan_ext[ge]    = (ge < LANES) ? chan[ge] : 32'sd0;
         end
     endgenerate
@@ -1279,6 +1367,14 @@ module NPU (
                                    (g < 16) ? ww_row_3  : (g < 20) ? ww_row_4  : ww_row_5;
             wire [31:0] w_data_g = (g < 4) ? ww_data_0 : (g < 8) ? ww_data_1 : (g < 12) ? ww_data_2 :
                                    (g < 16) ? ww_data_3 : (g < 20) ? ww_data_4 : ww_data_5;
+            wire        w_gm_g   = (g < 4) ? ww_gm_0   : (g < 8) ? ww_gm_1   : (g < 12) ? ww_gm_2   :
+                                   (g < 16) ? ww_gm_3   : (g < 20) ? ww_gm_4   : ww_gm_5;
+            wire [7:0]  w_be_g   = (g < 4) ? ww_be_0   : (g < 8) ? ww_be_1   : (g < 12) ? ww_be_2   :
+                                   (g < 16) ? ww_be_3   : (g < 20) ? ww_be_4   : ww_be_5;
+            localparam [4:0] GL = g;
+            wire        w_hit    = w_en_g && (w_lane_g[4:2] == GL[4:2]) && (w_gm_g || (w_lane_g[1:0] == GL[1:0]));
+            wire [31:0] w_wd     = w_gm_g ? {4{w_data_g[(g % 4) * 8 +: 8]}} : w_data_g;
+            integer     wbi;
 
             wire [7:0]  run_q_g  = (g < 4) ? run_q_0   : (g < 8) ? run_q_1   : (g < 12) ? run_q_2   :
                                    (g < 16) ? run_q_3   : (g < 20) ? run_q_4   : run_q_5;
@@ -1286,8 +1382,10 @@ module NPU (
             wire        v8_l     = v8_g[g >> 1];
 
             always @(posedge clk) begin
-                if (w_en_g && w_lane_g == g && !w_row_g[0]) W_lo[{w_wb_g, w_row_g[8:1]}] <= w_data_g;
-                if (w_en_g && w_lane_g == g &&  w_row_g[0]) W_hi[{w_wb_g, w_row_g[8:1]}] <= w_data_g;
+                for (wbi = 0; wbi < 4; wbi = wbi + 1) begin
+                    if (w_hit && w_be_g[wbi])     W_lo[{w_wb_g, w_row_g[8:1]}][wbi*8 +: 8] <= w_wd[wbi*8 +: 8];
+                    if (w_hit && w_be_g[wbi + 4]) W_hi[{w_wb_g, w_row_g[8:1]}][wbi*8 +: 8] <= w_wd[wbi*8 +: 8];
+                end
                 wl1 <= W_lo[{run_wb, run_q_g}];
                 wh1 <= W_hi[{run_wb, run_q_g}];
                 wl2 <= wl1;
@@ -1349,6 +1447,21 @@ module NPU (
                    l9 <= l8;  vb9 <= vb8;  m9 <= m8;
     end
 
+    always @(posedge clk) begin
+        bm_we <= set_cmd && (rs1_i[15:12] == 4'd12);
+        bm_wa <= rs1_i[6:0];
+        bm_wd <= rs2_i;
+        if (bm_we && !bm_wa[6]) bm[bm_wa[5:0]] <= bm_wd;
+        if (bm_we &&  bm_wa[6]) xc_last <= bm_wd[8:0];
+        p0_d <= M_AXI_RDATA;
+        p0_m <= bm_nib;
+        {p1_n, p1_d} <= squeeze(p0_d, p0_m);
+        // the bytes above pk_b's pk_n valid ones are 0, so the padding can be OR-ed in
+        pk_d <= p1_v ? pk_mg[31:0]
+              : fl1  ? {8'h80, (pk_n == 2'd3) ? pk_b[23:16] : 8'h80, pk_n[1] ? pk_b[15:8] : 8'h80, pk_b[7:0]}
+                     : 32'h80808080;
+    end
+
     (* use_dsp = "no" *) wire [14:0] load_w_words = ld_Kw * ld_lanes;
 
     always @(posedge clk or negedge npu_rst_n_r) begin
@@ -1388,6 +1501,10 @@ module NPU (
             x_widx <= 16'd0;  x_widx_m2 <= 16'd0;  x_widx_ge2 <= 1'b0;  w_lane <= 5'd0;  w_row <= 9'd0;  Kw_r <= 10'd1;
             ld_state <= LD_IDLE;  ld_wb <= 1'b0;  ld_Kw <= 10'd1;  ld_lanes <= 5'd0;
             r_left <= 17'd0;  r_busy <= 1'b0;  ld_ost <= 2'd0;
+            ld_g <= 1'b0;  xc_on <= 1'b0;  ld_hold <= 1'b0;  bm_i <= 9'd0;  g_nib <= 4'd0;  g_k <= 9'd0;  g_lastnib <= 1'b0;
+            g_ost <= 4'd0;  g_i <= 11'd0;  g_tb <= 8'd0;  g_nw <= 8'd0;  g_base <= 32'd0;  run_base <= 8'd0;  q_alive <= {LANES{1'b0}};
+            xs_cnt <= 2'd0;  xs_ok <= 1'b1;  p0_v <= 1'b0;  p1_v <= 1'b0;  p0_l <= 1'b0;  p1_l <= 1'b0;
+            fl1 <= 1'b0;  fl2 <= 1'b0;  fl3 <= 1'b0;  fl4 <= 1'b0;  pk_we <= 1'b0;  pk_n <= 2'd0;  pk_b <= 24'd0;  pk_odd <= 1'b0;
             rs_state <= RS_IDLE;  run_pend <= 1'b0;  run_wb <= 1'b0;  run_cb <= 1'b0;
             rc_b <= 1'b0;  rc_csum <= 1'b0;  cmd_pend <= 1'b0;
             M_r <= 9'd0;  ones_r <= 1'b0;  onesw_r <= 1'b0;  run_m <= 9'd0;  run_q <= 9'd0;
@@ -1536,6 +1653,7 @@ module NPU (
                     if (qg11 == qi[4:2]) begin
                         q_csum[qi] <= q_csum[qi] +
                                       {{9{q_word_lut[qi[1:0]*8 + 7]}}, q_word_lut[qi[1:0]*8 +: 8]};
+                        if (q_word_lut[qi[1:0]*8 +: 8] != 8'h80) q_alive[qi] <= 1'b1;
                     end
                 end
             end
@@ -1581,13 +1699,55 @@ module NPU (
                 end
                 // At most two bursts in flight.
                 LD_NEXT: if (ld_ost != 2'd2) ld_state <= LD_PREP;
+                // Gather: walk the bitmap, four columns per cycle where none is kept.
+                LD_GLD: begin
+                    g_nib <= bm_nib;  g_k <= bm_i;  g_lastnib <= (bm_i == 9'd511);  bm_i <= bm_i + 1'b1;
+                    ld_state <= LD_GAR;
+                end
+                LD_GAR: begin
+                    if (M_AXI_ARVALID && M_AXI_ARREADY) M_AXI_ARVALID <= 1'b0;
+                    if (g_nib == 4'd0) begin
+                        if (g_lastnib) ld_state <= LD_GEND;
+                        else begin
+                            g_nib <= bm_nib;  g_k <= bm_i;  g_lastnib <= (bm_i == 9'd511);  bm_i <= bm_i + 1'b1;
+                        end
+                    end else if (!M_AXI_ARVALID && !g_ost[3]) begin   // at most 8 bursts in flight
+                        M_AXI_ARADDR  <= g_base + {12'd0, g_k, g_bit, 9'd0};
+                        burst_beats   <= {1'b0, g_nw};
+                        M_AXI_ARVALID <= 1'b1;
+                        g_nib         <= g_nib & (g_nib - 4'd1);
+                    end
+                end
+                LD_GEND: begin
+                    if (M_AXI_ARVALID && M_AXI_ARREADY) M_AXI_ARVALID <= 1'b0;
+                    if (!M_AXI_ARVALID && g_ost == 4'd0) begin
+                        r_busy   <= 1'b0;
+                        ld_g     <= 1'b0;
+                        ld_hold  <= 1'b0;
+                        ld_state <= LD_IDLE;
+                    end
+                end
                 default: ;
             endcase
+            // issued (ARVALID raised) minus finished
+            g_ost <= g_ost + (ld_state == LD_GAR && g_nib != 4'd0 && !M_AXI_ARVALID && !g_ost[3])
+                           - (ld_g && M_AXI_RVALID && M_AXI_RREADY && M_AXI_RLAST);
             if (M_AXI_RVALID && M_AXI_RREADY) begin
                 if (to_X) begin
-                    x_widx     <= x_widx + 1'b1;
-                    x_widx_ge2 <= (x_widx >= 16'd1);
-                    x_widx_m2  <= (x_widx >= 16'd1) ? (x_widx - 16'd1) : 16'd0;
+                    if (xc_on) bm_i <= (bm_i == xc_last) ? 9'd0 : bm_i + 1'b1;
+                    else begin
+                        x_widx     <= x_widx + 1'b1;
+                        x_widx_ge2 <= (x_widx >= 16'd1);
+                        x_widx_m2  <= (x_widx >= 16'd1) ? (x_widx - 16'd1) : 16'd0;
+                    end
+                end else if (ld_g) begin   // columns arrive in order; each lists lanes 0..23 of tile 0, 1, ...
+                    if (M_AXI_RLAST) begin
+                        g_i <= g_i + 1'b1;  g_tb <= 8'd0;  w_lane <= 5'd0;
+                    end else if (w_lane == 5'd20) begin
+                        g_tb <= g_tb + ld_Kw[7:0];  w_lane <= 5'd0;
+                    end else begin
+                        w_lane <= w_lane + 5'd4;
+                    end
                 end else if (w_row == ld_Kw - 1'b1) begin   // 這條 lane 滿了，換下一條
                     w_row  <= 9'd0;
                     w_lane <= w_lane + 1'b1;
@@ -1595,7 +1755,41 @@ module NPU (
                     w_row  <= w_row + 1'b1;
                 end
                 r_left <= r_left - 1'b1;
-                if (r_left == 17'd1) r_busy <= 1'b0;
+                if (r_left == 17'd1 && !ld_hold) r_busy <= 1'b0;
+            end
+            // ===== packing LOAD_X =====
+            p0_v <= xc_on && M_AXI_RVALID && M_AXI_RREADY;
+            p0_l <= (bm_i == xc_last);
+            p1_v <= p0_v;
+            p1_l <= p0_l;
+            fl1  <= p1_v && p1_l;  fl2 <= fl1;  fl3 <= fl2;  fl4 <= fl3;
+            if (xc_on && M_AXI_RVALID && M_AXI_RREADY && bm_i == xc_last) begin   // two free cycles for the padding, one spare
+                xs_cnt <= 2'd2;  xs_ok <= 1'b0;
+            end else if (xs_cnt != 2'd0) begin
+                xs_cnt <= xs_cnt - 1'b1;
+            end else begin
+                xs_ok  <= 1'b1;
+            end
+            pk_we <= 1'b0;
+            if (p1_v) begin
+                pk_we <= pk_tn[2];
+                pk_b  <= pk_tn[2] ? pk_mg[55:32] : pk_mg[23:0];
+                pk_n  <= pk_tn[1:0];
+                pk_odd <= pk_odd ^ pk_tn[2];
+            end else if (fl1) begin          // end of row: finish the word ...
+                pk_we <= (pk_n != 2'd0);
+                pk_b  <= 24'd0;
+                pk_n  <= 2'd0;
+                pk_odd <= pk_odd ^ (pk_n != 2'd0);
+            end else if (fl2) begin          // ... and the word pair
+                pk_we  <= pk_odd;
+                pk_odd <= 1'b0;
+            end
+            if (xc_on && pk_we) x_widx <= x_widx + 1'b1;
+            if (xc_on && fl4 && r_left == 17'd0) begin
+                r_busy  <= 1'b0;
+                xc_on   <= 1'b0;
+                ld_hold <= 1'b0;
             end
             ld_ost <= ld_ost + (M_AXI_ARVALID && M_AXI_ARREADY)
                              - (M_AXI_RVALID && M_AXI_RREADY && M_AXI_RLAST);
@@ -1606,8 +1800,8 @@ module NPU (
                     run_pend <= 1'b0;
                     run_m    <= 9'd0;
                     run_q    <= 9'd0;
-                    run_q_0  <= 8'd0; run_q_1  <= 8'd0; run_q_2  <= 8'd0;
-                    run_q_3  <= 8'd0; run_q_4  <= 8'd0; run_q_5  <= 8'd0;
+                    run_q_0  <= run_base; run_q_1  <= run_base; run_q_2  <= run_base;
+                    run_q_3  <= run_base; run_q_4  <= run_base; run_q_5  <= run_base;
                     run_xa   <= 16'd0;
                     // b 列（第 m+1 列）從 A port 讀：位址 = a 列 + Kw（word）。RUN 時 loader 不寫 X，x_widx 空著
                     x_widx   <= {5'd0, Kw_r, 1'b0};
@@ -1616,8 +1810,8 @@ module NPU (
                 RS_RUN: begin
                     if (run_q == Kw_m1_r) begin
                         run_q  <= 9'd0;
-                        run_q_0 <= 8'd0; run_q_1 <= 8'd0; run_q_2 <= 8'd0;
-                        run_q_3 <= 8'd0; run_q_4 <= 8'd0; run_q_5 <= 8'd0;
+                        run_q_0 <= run_base; run_q_1 <= run_base; run_q_2 <= run_base;
+                        run_q_3 <= run_base; run_q_4 <= run_base; run_q_5 <= run_base;
                         // 換下一列（dual：跳過 b 列，下一對）
                         run_xa <= run_xa + run_inc;
                         x_widx <= x_widx + run_inc;
@@ -1628,8 +1822,8 @@ module NPU (
                         end
                     end else begin
                         run_q  <= run_q + 1'b1;
-                        run_q_0 <= run_q[7:0] + 8'd1; run_q_1 <= run_q[7:0] + 8'd1; run_q_2 <= run_q[7:0] + 8'd1;
-                        run_q_3 <= run_q[7:0] + 8'd1; run_q_4 <= run_q[7:0] + 8'd1; run_q_5 <= run_q[7:0] + 8'd1;
+                        run_q_0 <= run_q_0 + 8'd1; run_q_1 <= run_q_1 + 8'd1; run_q_2 <= run_q_2 + 8'd1;
+                        run_q_3 <= run_q_3 + 8'd1; run_q_4 <= run_q_4 + 8'd1; run_q_5 <= run_q_5 + 8'd1;
                         run_xa <= run_xa + 2'd2;   // 一拍一對 word（X_lo / X_hi 同一個位址）
                         x_widx <= x_widx + 2'd2;
                     end
@@ -1848,6 +2042,9 @@ module NPU (
                 r_busy       <= (rs2_i[16:0] != 17'd0);
                 to_X         <= 1'b1;
                 to_B         <= rs2_i[31];
+                xc_on        <= rs2_i[29];
+                ld_hold      <= rs2_i[29];
+                bm_i         <= 9'd0;
                 x_widx       <= 16'd0;
                 x_widx_m2    <= 16'd0;
                 x_widx_ge2   <= 1'b0;
@@ -1865,6 +2062,7 @@ module NPU (
                 onesw_r    <= rs1_i[17];
                 run_wb     <= rs1_i[18];
                 run_cb     <= rs1_i[19];
+                run_base   <= rs2_i[23:16];
                 Kw_r       <= {1'b0, rs2_i[9:1]};
                 run_pend   <= !(rs2_i[9:1] == 9'd0 || (rs1_i[8:0] + rs1_i[16]) == 9'd0);
                 npu_done_r <= 1'b1;
@@ -1898,7 +2096,17 @@ module NPU (
                             to_X         <= 1'b0;
                             w_lane       <= 5'd0;
                             w_row        <= 9'd0;
-                            if (rs2_i[9:0] != 10'd0 && rs2_i[20:16] != 5'd0) ld_state <= LD_WMUL;
+                            ld_g         <= rs2_i[31];
+                            ld_hold      <= rs2_i[31];
+                            g_base       <= rs1_i;
+                            g_nw         <= rs2_i[23:16];
+                            g_i          <= 11'd0;
+                            g_tb         <= 8'd0;
+                            bm_i         <= 9'd0;
+                            if (rs2_i[31]) begin
+                                r_busy   <= 1'b1;
+                                ld_state <= LD_GLD;
+                            end else if (rs2_i[9:0] != 10'd0 && rs2_i[20:16] != 5'd0) ld_state <= LD_WMUL;
                             npu_done_r   <= 1'b1;
                         end
                         F3_RUN: ;      // handled above via run_cmd
@@ -1986,6 +2194,7 @@ module NPU (
                     rc_m     <= 9'd0;
                     vf_wr    <= 6'd0;  vf_rd <= 6'd0;  vf_cnt <= 7'd0;  vf_ne_r <= 1'b0;
                     for (qi = 0; qi < LANES; qi = qi + 1) q_csum[qi] <= 17'sd0;
+                    q_alive <= {LANES{1'b0}};
                     q_active <= (q_cmd_rs1[8:0] != 9'd0) && (q_cmd_rs2 != 3'd0);
                     if (wb_en && (q_cmd_rs1[8:0] != 9'd0) && (q_cmd_rs2 != 3'd0)) begin
                         wb_active    <= 1'b1;

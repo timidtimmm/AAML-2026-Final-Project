@@ -33,15 +33,15 @@ module tb_npu;
         .M_AXI_RVALID(rvalid), .M_AXI_RREADY(rready)
     );
 
-    // ---- DDR 模型：byte 陣列，512KB ----
-    localparam MEMB = 524288;
+    // ---- DDR 模型：byte 陣列，2MB ----
+    localparam MEMB = 2097152;
     reg [7:0] mem [0:MEMB-1];
 
-    // AXI read slave: accepts up to 3 burst addresses, returns their data in
+    // AXI read slave: accepts up to ar_cap (3, or 8 for the column gather) burst addresses, returns their data in
     // order after a random delay; RVALID also drops at random.
     reg [31:0] cur_addr;  reg [8:0] beats_left;  reg busy;
-    reg [31:0] arq_addr [0:3];  reg [8:0] arq_len [0:3];
-    integer    arq_n = 0, max_ar = 0, ai;
+    reg [31:0] arq_addr [0:9];  reg [8:0] arq_len [0:9];
+    integer    arq_n = 0, max_ar = 0, ai, ar_cap = 3;
     integer errors = 0;
     always @(posedge clk) begin
         if (!rst_n) begin
@@ -72,12 +72,12 @@ module tb_npu;
                 end
             end else if (arq_n > 0 && ($random % 3) == 0) begin
                 cur_addr <= arq_addr[0];  beats_left <= arq_len[0];  busy <= 1;
-                for (ai = 0; ai < 3; ai = ai + 1) begin
+                for (ai = 0; ai < 9; ai = ai + 1) begin
                     arq_addr[ai] = arq_addr[ai+1];  arq_len[ai] = arq_len[ai+1];
                 end
                 arq_n = arq_n - 1;
             end
-            arready <= (arq_n < 3) && ($random & 1);
+            arready <= (arq_n < ar_cap) && ($random & 1);
         end
     end
 
@@ -219,6 +219,7 @@ module tb_npu;
         repeat (5) @(negedge clk);
         rst_n = 1;
 
+        if (!$test$plusargs("skip_only")) begin
         for (t = 0; t < 40; t = t + 1) begin
             // 隨機尺寸（前幾個固定成邊界情況）
             case (t)
@@ -873,6 +874,113 @@ module tb_npu;
                 $display("smx test %0d: L=%0d rows=%0d valid_d=%0d errors=%0d", st, L, R, dd, errors);
             end
             $display("SMX values checked: %0d", schk);
+        end
+        // ================= FC column skip: packing LOAD_X + gathering LOAD_W =================
+        // Same order as npu_gemm_skip_s8: groups of tiles share a W bank, RUN starts at a word pair base.
+        end   // !skip_only
+        begin : skip_tests
+            integer st, T, tt, grp, per, pairs, kept, cb, n1, lanes2, schk, dens, wt, oa, nal, sf, se;
+            reg [2047:0] alv;
+            reg [31:0]   al_exp;
+            reg signed [7:0] ev;
+            integer      kidx [0:2047];
+            schk = 0;  nal = 0;
+            // W must hold something: the unused bytes of the last word pair are read (and cancel)
+            for (s = 0; s < 24 * 2048; s = s + 1) mem[4096 + s] = $random;
+            npu_op(2, 4096, (24 << 16) | 512, r);  npu_op(2, 4096, (1 << 24) | (24 << 16) | 512, r);
+            ar_cap = 8;
+            if (!$value$plusargs("skip_from=%d", sf)) sf = 0;     // +skip_only +skip_from=a +skip_to=b: run a part
+            if (!$value$plusargs("skip_to=%d", se)) se = 26;
+            for (st = sf; st < se; st = st + 1) begin
+                case (st)
+                    0: begin M = 125; K = 2048; N = 28;  dens = 39; end
+                    1: begin M = 1;   K = 2048; N = 512; dens = 6;  end
+                    2: begin M = 3;   K = 2048; N = 56;  dens = 100; end   // nothing dropped: 256 pairs
+                    3: begin M = 2;   K = 64;   N = 512; dens = 0;  end    // one column left
+                    4: begin M = 125; K = 256;  N = 128; dens = 50; end
+                    5: begin M = 126; K = 32;   N = 200; dens = 60; end
+                    default: begin M = 1 + ($random & 32'h7fffffff) % 40; K = 32 * (1 + ($random & 32'h7fffffff) % 16);
+                                   N = 4 * (1 + ($random & 32'h7fffffff) % 128); dens = ($random & 32'h7fffffff) % 101; end
+                endcase
+                xa = 4096;
+                wt = 524288;
+                oa = 2097152 - 65536 - 4096 + 4 * (st % 9);
+                for (s = 0; s < 2048; s = s + 1) alv[s] = (s < K) && (($random & 32'h7fffffff) % 100 < dens);
+                if (alv == 0) alv[($random & 32'h7fffffff) % K] = 1'b1;
+                kept = 0;
+                for (s = 0; s < K; s = s + 1) if (alv[s]) begin kidx[kept] = s;  kept = kept + 1; end
+                for (m = 0; m < M; m = m + 1)
+                    for (k = 0; k < K; k = k + 1) mem[xa + m * K + k] = alv[k] ? $random : 8'h80;
+                for (k = 0; k < K; k = k + 1)
+                    for (s = 0; s < N; s = s + 1) mem[wt + k * 512 + s] = pat(st % 3 == 2 ? 2 : 0, 1);
+                pairs = (kept + 7) / 8;
+                per = 256 / pairs;  if (per > 21) per = 21;
+                T = (N + 23) / 24;
+                for (s = 0; s < 64; s = s + 1) npu_op(6, 32'hC000 | s, alv[s*32 +: 32], r);
+                npu_op(6, 32'hC040, K / 4 - 1, r);
+                q_mult  = 32'sh40000000 + ($random & 32'h3fffffff);
+                q_shift = -(8 + ($random & 32'h7fffffff) % 8);
+                q_off   = (st % 2) ? -128 : $random % 100;  q_min = (st % 2) ? q_off : -128;  q_max = 127;  q_rowen = 0;
+                npu_op(6, 32'h2000, q_mult, r);  npu_op(6, 32'h2001, q_shift, r);
+                npu_op(6, 32'h2002, q_off, r);   npu_op(6, 32'h2003, q_min, r);
+                npu_op(6, 32'h2004, q_max, r);   npu_op(6, 32'h2005, 0, r);  npu_op(6, 32'h2006, 0, r);
+                npu_op(1, xa, (M * (K / 4)) | (1 << 29), r);
+                for (tt = -1; tt < T; tt = tt + 1) begin
+                    // tile tt+1 starts; the first tile of a group also loads the next group
+                    if (tt == -1) begin
+                        n1 = (per * 24 < N) ? per * 24 : N;
+                        npu_op(2, wt, (32'd1 << 31) | ((n1 / 4) << 16) | pairs, r);
+                    end
+                    if (tt + 1 < T) begin
+                        cb = (tt + 1) & 1;  grp = (tt + 1) / per;
+                        if (st % 3 == 1) repeat ($random & 63) @(negedge clk);
+                        npu_op(3, M | (1 << 16) | ((grp & 1) << 18) | (cb << 19), (2 * pairs) | ((((tt + 1) % per) * pairs) << 16), r);
+                        if ((tt + 1) % per == 0 && (grp + 1) * per < T) begin
+                            n0 = (grp + 1) * per * 24;
+                            n1 = (n0 + per * 24 < N) ? n0 + per * 24 : N;
+                            npu_op(2, wt + n0, (32'd1 << 31) | (((grp + 1) & 1) << 24) | (((n1 - n0) / 4) << 16) | pairs, r);
+                        end
+                    end
+                    if (tt >= 0) begin
+                        lanes2 = (N - tt * 24 < 24) ? N - tt * 24 : 24;
+                        for (l = 0; l < lanes2; l = l + 1) begin
+                            chanv[l] = $random % (1 << 16);
+                            npu_op(4, M | ((tt & 1) << 9), l, r);
+                            npu_op(6, l, chanv[l] + 128 * $signed(r), r);
+                        end
+                        wr_ok = 1;
+                        npu_op(6, 32'hA000, oa + tt * 24, r);  npu_op(6, 32'hA001, N, r);
+                        npu_op(6, 32'hA002, lanes2 / 4, r);    npu_op(6, 32'hA003, M, r);
+                        npu_op(5, M | ((tt & 1) << 9), lanes2 / 4, r);
+                        npu_op(7, 2, 0, r);
+                        wr_ok = 0;
+                        npu_op(4, 1 << 10, 31, r);
+                        al_exp = 0;
+                        for (l = 0; l < lanes2; l = l + 1)
+                            for (m = 0; m < M; m = m + 1) begin
+                                sum = chanv[l];     // the dropped columns are all -128: they add 0
+                                for (k = 0; k < kept; k = k + 1)
+                                    sum = sum + ($signed(mem[xa + m * K + kidx[k]]) + 128) * $signed(mem[wt + kidx[k] * 512 + tt * 24 + l]);
+                                ev = ref_q(sum);
+                                if (ev != -8'sd128) al_exp[l] = 1'b1;
+                                schk = schk + 1;
+                                if ($signed(mem[oa + m * N + tt * 24 + l]) !== ev) begin
+                                    if (errors < 10) $display("ERROR SKIP st=%0d tile=%0d m=%0d lane=%0d got %0d exp %0d", st, tt, m, l,
+                                                              $signed(mem[oa + m * N + tt * 24 + l]), ev);
+                                    errors = errors + 1;
+                                end
+                            end
+                        for (l = 0; l < 24; l = l + 1) if (l < lanes2 && !al_exp[l]) nal = nal + 1;
+                        if (r !== al_exp) begin
+                            if (errors < 10) $display("ERROR SKIP alive st=%0d tile=%0d got %h exp %h", st, tt, r, al_exp);
+                            errors = errors + 1;
+                        end
+                    end
+                end
+                $display("skip test %0d: M=%0d K=%0d kept=%0d N=%0d tiles/group=%0d errors=%0d", st, M, K, kept, N, per, errors);
+            end
+            $display("SKIP values checked: %0d, all -128 output channels: %0d", schk, nal);
+            ar_cap = 3;
         end
         $display("WB beats written: %0d, max outstanding writes: %0d", n_wbeats, max_outst);
         $display("max outstanding read bursts: %0d", max_ar);

@@ -10,9 +10,9 @@
 #include "cbo.h"
 #include "cfu.h"
 
-#define NPU_LOAD_X 1   // rs1 = addr, rs2 = words (rs2[31] = 1: into B_mem)
-#define NPU_LOAD_W 2   // rs1 = addr, rs2 = (bank << 24) | (lanes << 16) | Kw   (async)
-#define NPU_RUN    3   // rs1 = M | (ones << 16) | (onesw << 17) | (w bank << 18) | (c bank << 19), rs2 = Kw   (async)
+#define NPU_LOAD_X 1   // rs1 = addr, rs2 = words (rs2[31] = 1: into B_mem; rs2[29] = 1: keep only the columns of the bitmap)
+#define NPU_LOAD_W 2   // rs1 = addr, rs2 = (bank << 24) | (lanes << 16) | Kw   (async; rs2[31] = 1: gather, see FcSkip in npu_gemm.cc)
+#define NPU_RUN    3   // rs1 = M | (ones << 16) | (onesw << 17) | (w bank << 18) | (c bank << 19), rs2 = Kw | (first word pair of W << 16)   (async)
 #define NPU_READ_C 4   // rs1 = m | (c bank << 9), rs2 = lane
 #define NPU_READ_Q 5   // QSTART: rs1 = rows | (c bank << 9), rs2 = groups; results via NPU_VEC read
 #define NPU_SET    6   // rs1 = selector, rs2 = value
@@ -42,6 +42,9 @@
 #endif
 #ifndef NPU_AXI_WB          // NPU writes GEMM/VEC/LN/SMX outputs directly to DDR via AXI4 bursts
 #define NPU_AXI_WB 1
+#endif
+#ifndef NPU_FC_SKIP         // FC after a ReLU: skip input columns that hold only the zero point
+#define NPU_FC_SKIP 1
 #endif
 #ifndef NPU_WALK_INVAL      // fence.i also empties the D-cache (needs the bitstream whose CL_SCAN invalidates)
 #define NPU_WALK_INVAL 1

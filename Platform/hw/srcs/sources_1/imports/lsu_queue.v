@@ -20,17 +20,18 @@ module lsu_queue
     output valid_o                  // Pop success
 );
 
-localparam ADDRSIZE = 32;
+localparam PTR_W = (LENGTH > 1) ? $clog2(LENGTH) : 1;
+localparam CNT_W = $clog2(DEPTH + 1);
 
 reg [DATASIZE-1:0] ram_q[LENGTH-1:0];
-reg [ADDRSIZE-1:0] wr_ptr;
-reg [ADDRSIZE-1:0] rd_ptr;
-reg [ADDRSIZE-1:0] count;
+reg [PTR_W-1:0] wr_ptr;
+reg [PTR_W-1:0] rd_ptr;
+reg [CNT_W-1:0] count;
+// count == 0 / count == DEPTH as registers: valid_o starts the LSU -> stall -> forwarding path
+reg empty_r, full_r;
 
-wire empty = (count == 0);
-wire full  = (count == DEPTH);
-wire accept = ~full;
-wire valid  = ~empty;
+wire accept = ~full_r;
+wire valid  = ~empty_r;
 
 integer i;
 
@@ -43,6 +44,8 @@ always @(posedge clk_i or negedge rst_i) begin
         wr_ptr <= 0;
         rd_ptr <= 0;
         count  <= 0;
+        empty_r <= 1'b1;
+        full_r  <= 1'b0;
         for (i = 0; i < LENGTH; i = i + 1) begin
             ram_q[i] <= 0;
         end
@@ -60,8 +63,16 @@ always @(posedge clk_i or negedge rst_i) begin
 
         // Count Element
         case ({accept && push_i, valid && pop_i})
-            2'b10: count <= count + 1;
-            2'b01: count <= count - 1;
+            2'b10: begin
+                count   <= count + 1'b1;
+                empty_r <= 1'b0;
+                full_r  <= (count == DEPTH - 1);
+            end
+            2'b01: begin
+                count   <= count - 1'b1;
+                empty_r <= (count == 1);
+                full_r  <= 1'b0;
+            end
             default: count <= count;
         endcase
 

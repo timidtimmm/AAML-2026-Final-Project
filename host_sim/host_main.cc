@@ -119,6 +119,7 @@ int main(int argc, char** argv) {
   printf("P.V padded heads %ld\n", pv_pad().heads);
   printf("LayerNorm fused %d checked %d\n", bertplan::GetStats().ln_fused, bertplan::GetStats().ln_checked);
   printf("VEC row sums: captured %ld used %ld\n", fastops::VecRows().captured, fastops::VecRows().used);
+  printf("FC column skip: used %ld dense %ld, columns kept %ld / %ld\n", fc_skip_stats().used, fc_skip_stats().dense, fc_skip_stats().cols_kept, fc_skip_stats().cols_all);
   printf("tables built during Invoke: %ld\n", fastops::TableStats().invoke_builds);
     printf("bucketed requant tables built: %ld, avg buckets %ld\n", fastops::MonoStats()[0], fastops::MonoStats()[1] / (fastops::MonoStats()[0] ? fastops::MonoStats()[0] : 1));
 #endif
@@ -194,6 +195,7 @@ int main(int argc, char** argv) {
   printf("P.V padded heads %ld\n", pv_pad().heads);
   printf("LayerNorm fused %d checked %d\n", bertplan::GetStats().ln_fused, bertplan::GetStats().ln_checked);
   printf("VEC row sums: captured %ld used %ld\n", fastops::VecRows().captured, fastops::VecRows().used);
+  printf("FC column skip: used %ld dense %ld, columns kept %ld / %ld\n", fc_skip_stats().used, fc_skip_stats().dense, fc_skip_stats().cols_kept, fc_skip_stats().cols_all);
   printf("bucketed requant tables built: %ld, avg buckets %ld\n", fastops::MonoStats()[0], fastops::MonoStats()[1] / (fastops::MonoStats()[0] ? fastops::MonoStats()[0] : 1));
 #endif
   return 0;

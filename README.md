@@ -67,6 +67,10 @@ Please specify any additional comment you want the TAs to know when grading your
   - P·V 的 K = 125 不是 8 的倍數，NPU 需要每列補到 128 byte。softmax 寫回 P 時，由 NPU 直接補上 −128（`NPU.v` 的 `sm_padm`）。−128 就是 P 的 zero point，代表機率 0，所以多出來的 3 欄對內積的貢獻是 0，結果逐位元相同。zero point 不是 −128 時程式會直接中止。
   - V 的轉置也交給 NPU：把 V 乘上單位矩陣，輸出的順序就是轉置後的順序（`npu_transpose_s8`）。
   - 只有在 softmax 的輸出唯一的讀者就是這個 BatchMatMul 時才這樣做。
+- **FFN 第二個 FC 跳過全零的輸入欄**（`npu_gemm.cc` 的 `npu_gemm_skip_s8`、`bert_plan.cc` 的 `BuildSkipFcs`、`NPU.v` 的 ①b，開關 `NPU_FC_SKIP`）：
+  - FFN 的第一個 FC 後面接 ReLU，輸出大部分等於 zero point（−128，代表實數 0）。如果輸入的第 k 欄在每一列都是 zero point，這一欄對每個輸出的貢獻 `W[n][k] × (X[m][k] − zp)` 都是 0，所以這一欄和它的權重都不需要讀，也不需要算。
+  - 哪些欄是零，是每次推論時由 NPU 在寫出第一個 FC 的結果時逐一檢查實際數值得到的，不做任何猜測；留下的欄照原本的公式計算。所以對**任何輸入**，結果都和完整計算逐位元相同。零欄少於四分之一時，直接走原本的完整計算。
+  - **Prepare 的處理**：為了只讀需要的權重，在 `AllocateTensors()` 把 8 個 FFN 第二層的權重（各 512 × 2048）另外存一份「一欄放在一起」的排列（`TransposeWeights`，共 8 MiB）。只有改變排列，數值不變，也不依賴任何輸入。
 - **單列 P·V 的 requantize**：結果由 CPU 累加後，交給 NPU 做 requantize（`npu_requant_s8`），公式與 TFLM 相同。
 - FC / BatchMatMul 的 NPU 呼叫除了 `reference/fully_connected.h`、`reference/batch_matmul.h`，也有一部分寫在 `tflm_patches` 的 `micro/kernels/batch_matmul.cc`。
 - **自訂 `Platform/sw/project.mk`（已用 `git add -f` 放進 repo，請用這份編譯）**：模型、arena 等設定和助教的預設相同，只多一行把 Makefile 的 `COMMON_FLAGS` 換成原本的旗標加上 `-flto`，讓應用程式與 TFLM 的所有 object 都做 link-time optimization。只影響編譯器的最佳化，程式邏輯不變，5 筆結果相同。
